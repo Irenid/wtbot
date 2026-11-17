@@ -67,6 +67,46 @@ test('dense rows, the own row frame and a header line above stay out of each oth
   assert.deepEqual(layout?.rows.map((row) => [row.y0, row.y1]), [150, 182, 214, 246, 278, 310, 342, 374].map((y) => [y, y + 15]))
 })
 
+test('column icons at exactly the player pitch do not become a ninth player', () => {
+  const image = syntheticScoreboard([230, 70, 70])
+  for (let y = 118; y < 133; y += 1) {
+    for (let x = 20; x < 780; x += 7) {
+      if (x >= 230 && x < 570) continue
+      for (let dx = 0; dx < 3; dx += 1) image.data.set([230, 70, 70, 255], (y * image.width + x + dx) * 4)
+    }
+  }
+  assert.deepEqual(findScoreboardRows(image)?.rows.map((row) => row.y0), [150, 182, 214, 246, 278, 310, 342, 374])
+})
+
+test('outer-column overlays with a denser pitch do not replace the nickname rows', () => {
+  const image = syntheticScoreboard([230, 70, 70])
+  for (let row = 0; row < 8; row += 1) {
+    for (let y = 166 + row * 32; y < 181 + row * 32; y += 1) {
+      for (let x = 10; x < 790; x += 7) {
+        if (x >= 230 && x < 570) continue
+        for (let dx = 0; dx < 3; dx += 1) image.data.set([230, 70, 70, 255], (y * image.width + x + dx) * 4)
+      }
+    }
+  }
+  assert.deepEqual(findScoreboardRows(image)?.rows.map((row) => row.y0), [150, 182, 214, 246, 278, 310, 342, 374])
+})
+
+test('a crop with no text in its middle falls back to the full width', () => {
+  const image = syntheticScoreboard([230, 70, 70])
+  for (let y = 0; y < image.height; y += 1) {
+    for (let x = 230; x < 570; x += 1) image.data.set([30, 34, 40, 255], (y * image.width + x) * 4)
+  }
+  assert.equal(findScoreboardRows(image)?.rows.length, 8)
+})
+
+test('an obscured middle does not discard the last player rows visible at the sides', () => {
+  const image = syntheticScoreboard([230, 70, 70])
+  for (let y = 340; y < image.height; y += 1) {
+    for (let x = 230; x < 570; x += 1) image.data.set([30, 34, 40, 255], (y * image.width + x) * 4)
+  }
+  assert.equal(findScoreboardRows(image)?.rows.length, 8)
+})
+
 test('PNG decodes; other bytes are refused', () => {
   const png = new PNG({ width: 2, height: 1 })
   png.data.set([255, 0, 0, 255, 0, 0, 255, 255])

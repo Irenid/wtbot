@@ -306,13 +306,13 @@ export type CapSpawns = ReadonlyMap<string, number>
 export const NEW_VEHICLE_FEATURES = ['logShare', 'nationShare', 'classShare', 'seenBefore', 'logBattles', 'notPlayed', 'other'] as const
 /**
  * Conditional logit fitted by `npm run scout:backtest -- <copy.db> --known-team
- * --fit-all --statshark` on the 72,485 new-vehicle events of 2026-07-15 –
- * 10-09 (a player taking a vehicle never seen from them at the cap); the two
- * StatShark weights on the 11 events with a snapshot the reply would have read
+ * --fit-all --statshark --unread-live` on 128,386 new-vehicle events through
+ * 2026-11-07 (a vehicle never seen from the player at the cap); the two
+ * StatShark weights use 93 events with a fresh snapshot available to the reply
  * (before: snapshots read up to 3 days after the battle leaked later games,
  * `notPlayed` −3.82), shrunk by the backtest's SHARK_L2 (docs/opponent-scouting.md).
  */
-export const NEW_VEHICLE_WEIGHTS: readonly number[] = [0.834, 1.279, 0.892, 2.314, 0.786, -0.3, -1.197]
+export const NEW_VEHICLE_WEIGHTS: readonly number[] = [0.807, 1.462, 0.99, 2.272, 0.531, -0.765, -0.925]
 /** Candidates: the cap's most spawned vehicles (the top 150 held 96–97% of the spawns at 10.0 and 9.0). */
 export const NEW_VEHICLE_CANDIDATES = 150
 /**
@@ -711,6 +711,8 @@ export interface KnownTeamInput {
   /** The players' kill columns (`players` order; null — not read) and the screenshot's moment, seconds after the first spawn (null — unknown). */
   kills?: readonly (KillColumns | null)[] | undefined
   killMoment?: number | null | undefined
+  /** Unrecognised rows' columns (`unknownPlayers` order): their roles still inform the setup. */
+  unknownKills?: readonly (KillColumns | null)[] | undefined
   /** The backtest's fits; omitted — the shipped constants. */
   weights?: {
     newVehicle?: readonly number[]
@@ -728,6 +730,9 @@ export interface KillColumns {
   captures: number | null
 }
 
+/** Bump when picture inference changes without changing fitted constants. */
+export const KNOWN_TEAM_MODEL_VERSION = 2
+
 /** Seconds after the battle's first spawn of KILL_LIKELIHOODS' rows. */
 export const KILL_MOMENTS = [60, 120, 180, 300] as const
 /** The row used without the moment (the timer is not read): kills shown count, none shown says nothing. */
@@ -740,15 +745,15 @@ export type KillTable = Readonly<Record<ScoutClass, readonly (readonly number[])
  * How often each class shows each kill pattern by each moment: the stored
  * squadron battles' kill feed by the time since the first spawn (scout drones
  * count as air kills, as on the board; team kills do not count). Fitted by
- * `npm run scout:backtest -- <copy.db> --known-team --fit-all` on the 99,865
- * teams of 2026-07-15 – 10-09.
+ * `npm run scout:backtest -- <copy.db> --known-team --fit-all` on 183,851
+ * teams through 2026-11-07.
  */
 export const KILL_LIKELIHOODS: KillTable = {
-  F: [[0.9734, 0.007, 0.0192, 0.0004], [0.8529, 0.0577, 0.0848, 0.0046], [0.5974, 0.1314, 0.2479, 0.0232], [0.4755, 0.1511, 0.3152, 0.0581]],
-  H: [[0.9557, 0.0027, 0.0414, 0.0003], [0.7749, 0.0474, 0.1712, 0.0065], [0.6309, 0.1011, 0.2484, 0.0196], [0.5317, 0.1181, 0.3084, 0.0418]],
-  T: [[0.9778, 0.0032, 0.0189, 0.0001], [0.8338, 0.0078, 0.1567, 0.0017], [0.6936, 0.0121, 0.2888, 0.0055], [0.5851, 0.0175, 0.3834, 0.014]],
-  L: [[0.9698, 0.0193, 0.0108, 0.0001], [0.8538, 0.0456, 0.0971, 0.0036], [0.7287, 0.0626, 0.1958, 0.0129], [0.6166, 0.0759, 0.2784, 0.0291]],
-  AA: [[0.8716, 0.1264, 0.0019, 0.0001], [0.687, 0.2925, 0.0163, 0.0042], [0.5277, 0.4206, 0.0341, 0.0176], [0.4345, 0.4626, 0.0542, 0.0487]],
+  F: [[0.9604, 0.0141, 0.025, 0.0006], [0.7647, 0.124, 0.1006, 0.0108], [0.571, 0.1962, 0.1954, 0.0374], [0.4797, 0.2099, 0.2374, 0.073]],
+  H: [[0.8745, 0.007, 0.118, 0.0005], [0.6936, 0.0507, 0.2431, 0.0127], [0.5692, 0.0937, 0.3024, 0.0346], [0.4879, 0.1049, 0.3435, 0.0637]],
+  T: [[0.9803, 0.0033, 0.0164, 0.0001], [0.8525, 0.0095, 0.1366, 0.0014], [0.722, 0.0152, 0.2582, 0.0047], [0.6113, 0.0209, 0.3552, 0.0127]],
+  L: [[0.9731, 0.0168, 0.01, 0.0001], [0.8611, 0.0405, 0.0954, 0.0031], [0.738, 0.0567, 0.1939, 0.0114], [0.6288, 0.0692, 0.2761, 0.0259]],
+  AA: [[0.8913, 0.1068, 0.0018, 0.0001], [0.7132, 0.2695, 0.014, 0.0033], [0.5701, 0.3847, 0.0308, 0.0144], [0.4783, 0.4272, 0.0522, 0.0423]],
 }
 /** Zones captured need a ground vehicle (end-of-battle shares: aircraft 0.0%, helicopters 1.0%, tanks 27.8%). */
 export const CAPTURE_LIKELIHOOD: Readonly<Record<ScoutClass, number>> = { F: 0.01, H: 0.1, T: 1, L: 1, AA: 1 }
@@ -756,14 +761,21 @@ export const CAPTURE_LIKELIHOOD: Readonly<Record<ScoutClass, number>> = { F: 0.0
 /** How likely a row's columns are for each class `moment` seconds after the first spawn (null — the timer was not read). */
 export function killLikelihood(columns: KillColumns, moment: number | null, table: KillTable = KILL_LIKELIHOODS): Record<ScoutClass, number> {
   const out: Record<ScoutClass, number> = { F: 1, H: 1, T: 1, L: 1, AA: 1 }
-  const known = columns.air !== null && columns.ground !== null
+  const known = columns.air !== null || columns.ground !== null
   const shown = (columns.air ?? 0) > 0 || (columns.ground ?? 0) > 0
   // Without the moment, "no kill yet" is no evidence: early on every class shows none.
   if (known && (moment !== null || shown)) {
     const at = moment ?? KILL_MOMENT_UNKNOWN
     const row = KILL_MOMENTS.reduce((best, m, i) => (Math.abs(m - at) < Math.abs(KILL_MOMENTS[best]! - at) ? i : best), 0)
-    const pattern = (columns.air! > 0 ? 1 : 0) + (columns.ground! > 0 ? 2 : 0)
-    for (const cls of SCOUT_CLASSES) out[cls] = table[cls][row]![pattern]!
+    for (const cls of SCOUT_CLASSES) {
+      out[cls] = 0
+      // An unread cell may contain either zero or a kill.
+      for (let pattern = 0; pattern < 4; pattern += 1) {
+        if (columns.air !== null && ((pattern & 1) > 0) !== (columns.air > 0)) continue
+        if (columns.ground !== null && ((pattern & 2) > 0) !== (columns.ground > 0)) continue
+        out[cls] += table[cls][row]![pattern]!
+      }
+    }
   }
   if ((columns.captures ?? 0) > 0) for (const cls of SCOUT_CLASSES) out[cls] *= CAPTURE_LIKELIHOOD[cls]
   return out
@@ -802,7 +814,7 @@ export function weighKills(
   player.unseenChance = unnamed / total + chanceSum(player.newVehicles)
 }
 
-/** New vehicles kept per player; the rest joins the unnamed share (each is an option of the flag chain). */
+/** New vehicles kept in the report after kills, flags and setup inference. */
 export const NEW_VEHICLES_KEPT = 30
 
 /**
@@ -810,8 +822,9 @@ export const NEW_VEHICLES_KEPT = 30
  * took SPAA last time keeps it 62% against squadrons spawning under 0.5
  * aircraft a battle, 88% against 3 or more (2026-10-01 – 10-08). Per aircraft
  * a battle above OPPONENT_AIR_MEAN, a class's chances scale by exp(weight).
+ * Refit through 2026-11-07; held-out measurements are in docs/opponent-scouting.md.
  */
-export const OPPONENT_AIR_WEIGHTS: Readonly<Partial<Record<ScoutClass, number>>> = { F: 0.059, H: 0.022, T: -0.079, L: -0.046, AA: 0.348 }
+export const OPPONENT_AIR_WEIGHTS: Readonly<Partial<Record<ScoutClass, number>>> = { F: 0.038, H: -0.064, T: -0.112, L: -0.123, AA: 0.232 }
 export const OPPONENT_AIR_MEAN = 2
 /** The own squadron's battles the habit is read from (the latest). */
 export const OPPONENT_AIR_BATTLES = 20
@@ -820,11 +833,11 @@ export const OPPONENT_AIR_BATTLES = 20
  * Setup calibrations of the picture path, without flags and with them
  * (screenshots 10–120 s after the first spawn): the roster is known, so the
  * raw chances are sharper than /scout squadron's, which overstated the setup
- * and missed the air chance by 24–28 points in 4% of teams. Same fit.
+ * and missed the air chance by 24–28 points in 4% of teams. Refit through 2026-11-07.
  */
 export const KNOWN_TEAM_SETUP_CALIBRATION: Readonly<Record<'flags' | 'noFlags', SetupCalibration>> = {
-  noFlags: { air: [-1.169, 0.64, 1.219], composition: [0.457, 1.136] },
-  flags: { air: [-0.985, 0.904, 0.253], composition: [0.177, 1.125] },
+  noFlags: { air: [-1.134, 0.638, 1.217], composition: [0.639, 1.197] },
+  flags: { air: [-1.023, 0.854, 0.402], composition: [0.378, 1.173] },
 }
 
 /** A monotone map of a chance: (said, happened) knots, linear between them; empty — unchanged. */
@@ -839,24 +852,24 @@ export type AirKnotMode = 'noFlags' | 'flags' | 'flagsAllIn'
  * points off at 65% with flags), and how far depends on how much the flags
  * show. Isotonic over the fitting teams at every screenshot moment, kill
  * columns read; fitted by `npm run scout:backtest -- <copy.db> --known-team
- * --fit-all` on the teams of 2026-07-15 – 10-09.
+ * --fit-all` on 183,851 teams through 2026-11-07.
  */
 export const KNOWN_TEAM_AIR_KNOTS: Readonly<Record<AirKnotMode, ChanceKnots>> = {
   noFlags: [
-    [0.061, 0.0323], [0.087, 0.0523], [0.1117, 0.0783], [0.1416, 0.128], [0.1873, 0.1786], [0.3064, 0.3087],
-    [0.5808, 0.6231], [0.7646, 0.7893], [0.856, 0.8891], [0.9114, 0.9338], [0.9452, 0.9545], [0.9686, 0.9561],
-    [0.9818, 0.9687], [0.9896, 0.9766], [0.9943, 0.9814], [0.9968, 0.9841], [0.9983, 0.9889], [0.9992, 0.992],
-    [0.9996, 0.9974], [0.9998, 0.9989],
+    [0.0706, 0.0384], [0.1103, 0.0802], [0.1551, 0.1322], [0.2385, 0.2324], [0.518, 0.5386], [0.7759, 0.7981],
+    [0.8808, 0.9131], [0.9337, 0.9455], [0.9641, 0.9604], [0.9803, 0.9715], [0.9887, 0.9803], [0.9934, 0.9849],
+    [0.9961, 0.9871], [0.9976, 0.9912], [0.9985, 0.9928], [0.9991, 0.9933], [0.9994, 0.9966], [0.9997, 0.9983],
+    [0.9998, 0.9988], [0.9999, 0.9995],
   ],
   flags: [
-    [0.0179, 0.0093], [0.0369, 0.0237], [0.0581, 0.0504], [0.0911, 0.0916], [0.1545, 0.1533], [0.3154, 0.3119],
-    [0.5986, 0.6182], [0.8102, 0.8386], [0.9237, 0.9226], [0.9722, 0.9543], [0.9916, 0.9722], [0.9974, 0.9848],
-    [0.9992, 0.9944], [0.9998, 0.9973], [0.9999, 0.998], [1, 0.9998], [1, 1], [1, 1],
+    [0.0279, 0.016], [0.0631, 0.0525], [0.1205, 0.1191], [0.2695, 0.2682], [0.6117, 0.633], [0.8484, 0.875],
+    [0.9488, 0.9432], [0.9842, 0.9673], [0.9948, 0.9831], [0.9981, 0.9912], [0.9993, 0.9956], [0.9997, 0.9977],
+    [0.9999, 0.9982], [0.9999, 0.999], [1, 0.9997], [1, 1], [1, 1],
   ],
   flagsAllIn: [
-    [0.0114, 0.0044], [0.0268, 0.0157], [0.0467, 0.0341], [0.0845, 0.0753], [0.182, 0.1761], [0.4453, 0.4545],
-    [0.75, 0.7992], [0.9108, 0.9208], [0.9706, 0.963], [0.9916, 0.9844], [0.9975, 0.9953], [0.9992, 0.9968],
-    [0.9998, 0.9989], [0.9999, 1], [1, 1], [1, 1], [1, 1], [1, 1], [1, 1], [1, 1],
+    [0.0184, 0.0076], [0.0466, 0.0315], [0.0986, 0.08], [0.243, 0.2265], [0.5949, 0.6256], [0.8503, 0.8787],
+    [0.9523, 0.9487], [0.9856, 0.9767], [0.9954, 0.9905], [0.9983, 0.9957], [0.9994, 0.9975], [0.9998, 0.9991],
+    [0.9999, 0.9997], [1, 1], [1, 1],
   ],
 }
 
@@ -969,7 +982,6 @@ export function predictKnownTeam(input: KnownTeamInput): KnownTeamPrediction {
     const background = input.backgrounds?.get(player.userId) ?? null
     const newVehicles = guessing && chances.unseen > 0
       ? newVehicleChances(newVehicleFeatures(input.capSpawns!, background, new Set(features?.vehicles ?? []), info), input.weights?.newVehicle).vehicles
-        .slice(0, NEW_VEHICLES_KEPT)
         .map((vehicle) => ({ vehicleId: vehicle.vehicleId, chance: vehicle.chance * chances.unseen }))
       : []
     const prediction: ScoutPlayerPrediction = {
@@ -1011,7 +1023,12 @@ export function predictKnownTeam(input: KnownTeamInput): KnownTeamPrediction {
   }
   players.sort((a, b) => b.battlesAtCap - a.battlesAtCap || a.nick.localeCompare(b.nick))
   const team = players.map((player) => ({ classChances: classChancesOf(player, input.classOf, killShares.get(player.userId) ?? shares) }))
-  for (let i = 0; i < input.unknownPlayers; i += 1) team.push({ classChances: { ...shares } })
+  for (let i = 0; i < input.unknownPlayers; i += 1) {
+    const columns = input.unknownKills?.[i]
+    team.push({ classChances: columns
+      ? weighShares(shares, killLikelihood(columns, input.killMoment ?? null, input.weights?.kills))
+      : { ...shares } })
+  }
   const lastHadAir = anchor?.players.some((player) => {
     if (!ids.has(player.userId) || !player.vehicle) return false
     const cls = input.classOf(player.vehicle)
@@ -1021,6 +1038,8 @@ export function predictKnownTeam(input: KnownTeamInput): KnownTeamPrediction {
   const setup = calibrateSetup(setupFromPlayers(team), lastHadAir, (input.weights?.setup ?? KNOWN_TEAM_SETUP_CALIBRATION)[mode])
   const allIn = input.flags !== undefined && input.flags.seats.length > 0 && input.flags.seats.every((seat) => seat.inVehicle === IN_VEHICLE_WITHOUT_ICON)
   setup.airChance = mapChance(setup.airChance, (input.weights?.airKnots ?? KNOWN_TEAM_AIR_KNOTS)[posterior ? (allIn ? 'flagsAllIn' : 'flags') : 'noFlags'])
+  // Low-prior options can become likely once their flag or class is known.
+  for (const player of players) player.newVehicles = player.newVehicles.slice(0, NEW_VEHICLES_KEPT)
   return {
     maxBr: stage?.maxBr ?? null,
     lastTogether: anchor ? { endTime: anchor.endTime, players: anchorCount } : null,

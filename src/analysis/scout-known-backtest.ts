@@ -558,7 +558,11 @@ function runKnownWorker(input: KnownWorkerInput): void {
       stages,
       classOf,
       flags: flags && seatOf ? { ...flags, seats: [...recognised, ...unread].map((row) => seatOf.get(row.userId)!) } : flags,
-      ...(kills ? { kills: recognised.map((row) => columnsAt(context, row, kills.moment)), killMoment: kills.known ? kills.moment : null } : {}),
+      ...(kills ? {
+        kills: recognised.map((row) => columnsAt(context, row, kills.moment)),
+        unknownKills: unread.map((row) => columnsAt(context, row, kills.moment)),
+        killMoment: kills.known ? kills.moment : null,
+      } : {}),
     }
     const noKnots = { flags: [], noFlags: [], flagsAllIn: [] }
     if (model === 'before') return predictKnownTeam({ ...base, weights: { setup: SQUADRON_SETUP, airKnots: noKnots } })

@@ -13,12 +13,13 @@ import { readEnemyColumns, type RowColumns } from './scoreboard-columns.js'
 import { decodeImage, encodePgm, findScoreboardRows, scoreboardSheet } from './scoreboard-image.js'
 import { parseTesseractTsv, runTesseract, OCR_PASSES } from './ocr.js'
 import { indexPlayers, matchRows, splitTeams, unreadEnemyRows, type IndexedPlayer, type KnownPlayer, type NickMatch } from './nick-match.js'
+import { enemyNickSheet, readEnemyNickRetries } from './nick-retry.js'
 
 export interface ScoreboardReadResult {
   /** no-table — no evenly spaced rows; one-side — one team read, its side unknown; no-players — nobody known. */
   status: 'ok' | 'no-table' | 'one-side' | 'no-players'
   rows: number
-  /** Each row's OCR text per pass (OCR_PASSES order), for the saved record. */
+  /** OCR_PASSES order, then successful crop retries in that order, for the saved record. */
   ocrRows: string[][]
   enemies: NickMatch[]
   allies: NickMatch[]
@@ -57,13 +58,36 @@ export async function readScoreboard(
   const matchStarted = performance.now()
   const split = splitTeams(matchRows(readings, players))
   ms.match = performance.now() - matchStarted
+  const middle = tableMiddle(split.allyEdge, layout)
+  // Keep the measured full-row scale; only the unread nicks need a larger small-text pass.
+  const retrySource = split.enemyTag && split.enemyRows.some((found) => !found) && layout.textHeight < 42 / 4
+    ? scoreboardSheet(image, layout, 6) : sheet
+  const retrySheet = enemyNickSheet(retrySource, layout, readings, split, middle)
+  if (retrySheet) {
+    const retryStarted = performance.now()
+    const retries = await readEnemyNickRetries(retrySheet, readings, tesseract)
+    ms.ocr += performance.now() - retryStarted
+    if (retries.length > 0) {
+      const retryMatchStarted = performance.now()
+      const retried = splitTeams(matchRows([...readings, ...retries], players))
+      const taken = new Set([...split.enemies, ...split.allies].map((match) => match.userId))
+      for (const match of retried.enemies) {
+        if (split.enemyRows[match.row] || taken.has(match.userId)) continue
+        split.enemies.push(match)
+        split.enemyRows[match.row] = true
+        taken.add(match.userId)
+      }
+      split.enemies.sort((a, b) => a.row - b.row)
+      readings.push(...retries)
+      ms.match += performance.now() - retryMatchStarted
+    }
+  }
   const ocrRows = layout.rows.map((_, index) => readings.map((reading) => reading[index]!.words.map((word) => word.text).join(' ')))
   const base = { rows: layout.rows.length, ocrRows, enemies: split.enemies, allies: split.allies, oneSide: split.oneSide, ms }
   if (split.splitX === null) {
     return { status: split.oneSide.length > 0 ? 'one-side' : 'no-players', unread: [], unreadRows: [], flags: null, enemyIcons: null, enemyColumns: null, ...base }
   }
   const flagsStarted = performance.now()
-  const middle = tableMiddle(split.allyEdge, layout)
   const read = flags ? readScoreboardFlags(image, layout, flags.pack, middle, flags.icons) : null
   const enemyIcons = readEnemyRowIcons(image, layout, middle)
   ms.flags = performance.now() - flagsStarted

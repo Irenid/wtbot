@@ -182,7 +182,7 @@ downscaled to 2000 px), 51 enemies the bot has battles of. Reading, rewritten
   screenshot opened, 4 on a picture where a Discord voice overlay's lines
   (~2.4 table rows apart) made the row run (10 rows through the header and
   every other row), 3 anonymiser names the anonymous guess then named right,
-  8 matcher cases. `truth.json` now holds these 34 too (51 images; on-screen
+  8 matcher cases. `truth.json` now holds these 34 too (42 images; on-screen
   nicks from the stored battle, platform suffix dropped, an anonymised player
   by the fake), and `scout:images` matches a bot-kept image against the
   players stored by its post, as live. Fixed: a row run never steps over a
@@ -202,6 +202,48 @@ downscaled to 2000 px), 51 enemies the bot has battles of. Reading, rewritten
   on-screen player taken out of the candidates (their rows unknown, the rest
   set the split), false enemy finds go 34 → 43 over ~650 such rows; live,
   3 of 272 rows held a player without a stored battle.
+
+**Row detection, 2026-11-12.** On the 12 screenshots posted on 2026-11-11,
+93 of 96 enemies were recognised, but the column icons were also counted as
+12 unread players. The icons align with the player-row pitch, so `trimEnds`
+cannot distinguish them by spacing. Outer columns and Discord voice overlays
+also produced shorter runs or a half-row pitch on other crops.
+`findScoreboardRows` now also finds the bands in the middle 40% of the image
+(the nickname area). This run resolves a disagreement in row counts only
+with at least six rows and 80% of the full-width run's height: a player card
+can obscure the middle of the table. Agreement keeps the original bands and
+OCR scale. OCR still reads the full-width strips, and the layout keeps source
+coordinates for flags, row icons and kill columns.
+
+Comparison on 159 archived screenshots (the 42 labelled images and 117
+recent cases, using the candidates stored by each post): unread enemy rows
+131 → 101, recognised enemies 1,142 → 1,177. The labelled subset keeps
+311/312 known enemies, 317/318 allies and three false finds. Row detection
+was run at both widths; the final selector reuses the corresponding OCR
+result, preserving full-width results on agreement. Four end-to-end checks
+cover the recovered overlay rows, the false header, an obscured crop and
+agreement between the runs.
+
+**Small nicknames, 2026-11-12.** Unread enemy rows get one additional OCR
+wave, using the same models on nickname crops. Visible squadron tags end at
+one x; the crop boundary needs agreement from at least three distinct rows,
+not three models reading one row. Rows without a visible tag keep the wider
+area, so anonymiser names and long nicks are not cut. Tiny text can scale up
+to 6× on this retry; the original full-row pass keeps its measured 4× limit.
+Coordinates and the original tag evidence are restored before matching.
+Retries fill missing enemy rows without replacing existing finds, and a
+failed model leaves the other passes usable. Two-character names containing
+CJK (`F ツ`) are now candidates: exact whole words only, with no adjacent
+nickname suffix, and the existing tag or squadron-column checks. Previously
+the candidate filter discarded them even when OCR read them correctly.
+
+Comparison on the same 60 archived screenshots (42 labelled and 18 from
+2026-11-12, candidates bounded by each post): recognised enemies 451 → 453,
+unread rows 21 → 19. The labelled subset keeps 311/312 known enemies,
+317/318 allies and the same three false finds; icons stay 49/49 and number
+cells 192/192. The recovered rows show `BIG-_-OLO` and `F ツ`. Six regression
+tests cover crop alignment, hidden tags, short-name boundaries, source
+coordinates, scaling and concurrent retry failures.
 
 Candidates take each player's nick from their latest stored battle; a battle
 whose slot the AI drove gives the row's `slot_nick` (the row is named
@@ -600,6 +642,79 @@ unless said otherwise.
   and lineups and rebuild a team's inputs for each pass (keeping them took
   15 GB at 12 threads): 7 GiB on 26 threads, a full `--fit` run 333 s instead
   of 474 s with identical results; `--variants REGEX` scores a subset.
+
+### Refit on 2026-11-07
+
+Refitted on a checked database snapshot containing 186,306 squadron team-battles;
+the picture path used 183,851 complete teams and 128,386 new-vehicle events.
+Validation fits only battles before 2026-11-01 and scores the same 39,190
+later teams as the shipped weights (`--known-team --statshark --unread-live`).
+The replacement constants are then fitted on all available teams.
+
+| Picture evidence | First vehicle, old / refit | Log loss, old / refit |
+|---|---|---|
+| No flags | 83.3% / 83.3% | 0.7012 / 0.7007 |
+| Everyone in a vehicle | 87.2% / 87.2% | 0.4425 / 0.4428 |
+| Kill columns, timer unread, 120 s | 86.6% / 86.7% | 0.4904 / 0.4886 |
+| Kill columns, timer unread, 180 s | 86.0% / 86.0% | 0.5368 / 0.5345 |
+| Kill columns, timer unread, 300 s | 85.3% / 85.3% | 0.5812 / 0.5791 |
+
+The gain is small: mean log loss over these five scenarios falls by 0.00128,
+with a 0.0003 regression when everyone is in a vehicle. Class accuracy gains
+0.1 point without flags and at 180/300 s. The base vehicle weights stay as
+shipped: their held-out log loss was 0.5925 against 0.5924, top-1 unchanged at
+85.0%. Roster weights and the squadron-command setup calibrations also stay.
+
+### Vehicle and role evidence, 2026-11-12
+
+`predictKnownTeam` keeps all `NEW_VEHICLE_CANDIDATES` (150) through the
+opponent-air, kill-column and flag updates and the setup calculation. Only
+then does `NEW_VEHICLES_KEPT` limit the report to 30 new options per player.
+Previously the prior's top 30 were the only named options the evidence could
+recover: a rarer vehicle stayed unnamed even when its flag singled it out.
+The setup also keeps the classes of the tail instead of replacing them with
+the general class shares.
+
+A partially read kill row now sums over the unread cell: an air kill with an
+unread ground column uses both air-only and air-plus-ground likelihoods.
+Without the timer, observed zeros alone remain neutral. Unrecognised players'
+read columns now inform the setup too (`unknownKills`): a capture can rule
+against aircraft without knowing the player's nickname. No extra OCR or
+network requests are needed. `KNOWN_TEAM_MODEL_VERSION` joins the recorded
+model hash so inference changes are distinguishable from weight changes.
+
+Comparison on the checked backup `wtbot-20261112T013000Z.db`, with the same
+weights before and after, no refit: `scout:backtest -- <copy.db> --known-team
+--statshark --unread-live --split 2026-11-08 --threads 8 --variants
+'^full(, (no flags|everyone in a vehicle)| \+ kills, timer not read, (120|180|300) s)'`.
+The 22,050 teams of 2026-11-08–11 are later than the weights' fitting period.
+
+| Picture evidence | First vehicle, before / after | Among three, before / after |
+|---|---|---|
+| No flags | 79.9% / 79.9% | 89.6% / 89.6% |
+| Everyone in a vehicle | 84.6% / 84.8% | 93.4% / 93.8% |
+| Kill columns, timer unread, 120 s | 84.0% / 84.2% | 92.8% / 93.1% |
+| Kill columns, timer unread, 180 s | 83.2% / 83.3% | 92.1% / 92.3% |
+| Kill columns, timer unread, 300 s | 82.2% / 82.3% | 91.3% / 91.5% |
+
+With everyone in a vehicle, players without battles at the cap improve
+29.7% → 31.5%; class accuracy 89.2% → 89.3%, exact setup 51.8% → 52.1%.
+The comparable log loss groups all new vehicles as one outcome: 0.3914 →
+0.3914 with everyone in a vehicle, 0.4300 → 0.4298 at 120 s, 0.4737 →
+0.4735 at 180 s. The raw loss uses the entire unnamed mass when the actual
+vehicle is absent from the report, so changing which vehicles are named
+changes its outcome buckets; it cannot isolate a calibration change here.
+Setup and air-chance calibration do not improve uniformly; this change does
+not refit those probabilities.
+
+The full backtest took 70 → 127 s. On 267 archived pictures with an ongoing
+battle matched and historical inputs restricted to what was stored by the
+post, the first vehicle stays unchanged for 1,971 recognised enemies; two
+more of the 259 with flags enter the top three. Model inference totals
+1.09 → 1.28 s (about 4 → 5 ms per picture); OCR and database reads are outside
+that timing. These archives contain no positive kill cell paired with an
+unread other kill cell, so partial-column handling is covered by regression
+tests, not an observed accuracy gain on that subset.
 
 ## Guessing the enemy from server data
 

@@ -4,6 +4,7 @@ import type { VehicleClass } from '../wrpl/vehicles.js'
 import { dictionaryFlags, IN_VEHICLE_WITHOUT_ICON } from './flag-evidence.js'
 import {
   KILL_MOMENTS,
+  NEW_VEHICLES_KEPT,
   NEW_VEHICLE_FEATURES,
   OPPONENT_AIR_MEAN,
   SESSION_GAP_SEC,
@@ -218,6 +219,50 @@ test('an opponent that flies moves chances to anti-aircraft; its habit is the me
   assert.equal(opponentAir(teams), 2) // the latest 20 only
 })
 
+test('a flag can recover a new vehicle outside the prior shortlist', () => {
+  const tanks = Array.from({ length: NEW_VEHICLES_KEPT }, (_, i) => `tank-${i}`)
+  const base = {
+    players: [{ userId: 'p1', nick: 'one' }], unknownPlayers: 0, battles: [],
+    now: STAGE_START + 2 * DAY, stages,
+    classOf: (id: string): VehicleClass => id === 'spaa' ? 'AA' : 'T',
+    capSpawns: new Map([...tanks.map((id): [string, number] => [id, 50]), ['spaa', 1]]),
+    nationOf: (id: string) => id === 'spaa' ? 'china' : 'ussr',
+    weights: { newVehicle: [1, 0, 0, 0, 0, 0, -12] },
+  }
+  assert.ok(!predictKnownTeam(base).players[0]!.newVehicles.some((v) => v.vehicleId === 'spaa'))
+  const prediction = predictKnownTeam({
+    ...base,
+    flags: {
+      flags: [[{ icon: 'china', likelihood: 1 }]],
+      seats: [{ place: 0, inVehicle: IN_VEHICLE_WITHOUT_ICON }],
+      flagsOf: (id) => {
+        const icon = base.nationOf(id)
+        return { operator: icon, tree: [{ icon, share: 1 }] }
+      },
+    },
+  })
+  const player = prediction.players[0]!
+  assert.equal(player.newVehicles[0]!.vehicleId, 'spaa')
+  assert.ok(player.newVehicles[0]!.chance > 0.9)
+  assert.ok(player.newVehicles.length <= NEW_VEHICLES_KEPT)
+  assert.ok(Math.abs(sum(player.vehicles.map((v) => v.chance)) + player.unseenChance - 1) < 1e-9)
+  assert.ok(prediction.setup.expected.AA > 0.9)
+})
+
+test('setup keeps the classes of candidates beyond the report shortlist', () => {
+  const planes = Array.from({ length: NEW_VEHICLES_KEPT + 20 }, (_, i) => `plane-${i}`)
+  const prediction = predictKnownTeam({
+    players: [{ userId: 'p1', nick: 'one' }], unknownPlayers: 0, battles: [],
+    now: STAGE_START + 2 * DAY, stages,
+    classOf: () => 'F', nationOf: () => 'ussr',
+    capSpawns: new Map(planes.map((id) => [id, 1])),
+    weights: { newVehicle: [1, 0, 0, 0, 0, 0, -12] },
+  })
+  assert.equal(prediction.players[0]!.newVehicles.length, NEW_VEHICLES_KEPT)
+  assert.ok(prediction.setup.expected.F > 0.99)
+  assert.ok(Math.abs(sum(Object.values(prediction.setup.expected)) - 1) < 1e-9)
+})
+
 test('the last battle together is the latest a group of them played, not an older one with more of them', () => {
   const now = STAGE_START + 2 * DAY
   const players = ['p1', 'p2', 'p3', 'p4', 'p5', 'p6'].map((userId) => ({ userId, nick: userId }))
@@ -254,6 +299,26 @@ test('kill columns: an air kill points to anti-air, a capture rules out aircraft
   assert.ok(captured.F < 0.05 && captured.T === 1)
 })
 
+test('partly read kill columns marginalise the missing cell instead of losing the evidence', () => {
+  for (const moment of [180, null]) {
+    const air = killLikelihood({ air: 1, ground: null, captures: null }, moment, killTable)
+    assert.equal(air.AA, 0.45 + 0.02)
+    assert.equal(air.T, 0.01 + 0.01)
+    const ground = killLikelihood({ air: null, ground: 1, captures: null }, moment, killTable)
+    assert.equal(ground.T, 0.29 + 0.01)
+    assert.equal(ground.AA, 0.03 + 0.02)
+  }
+  // A read zero only excludes that column's kills when the moment is known.
+  assert.equal(killLikelihood({ air: 0, ground: null, captures: null }, 180, killTable).AA, 0.5 + 0.03)
+  assert.equal(killLikelihood({ air: null, ground: 0, captures: null }, 180, killTable).T, 0.69 + 0.01)
+  for (const columns of [{ air: 0, ground: null }, { air: null, ground: 0 }, { air: null, ground: null }]) {
+    assert.deepEqual(killLikelihood({ ...columns, captures: null }, null, killTable), { F: 1, H: 1, T: 1, L: 1, AA: 1 })
+  }
+  const captured = killLikelihood({ air: 1, ground: null, captures: 1 }, null, killTable)
+  assert.ok(captured.F < 0.01)
+  assert.equal(captured.T, 0.01 + 0.01)
+})
+
 test('an air kill moves a tanker who also plays anti-air to the anti-air; no columns change nothing', () => {
   const now = STAGE_START + 2 * DAY
   // p1 played the tank three times, the SPAA once.
@@ -283,4 +348,24 @@ test('a capture on a player with no battles at this BR takes aircraft out of the
   // p2's aircraft share (the team's class shares, ~0.27) goes; p1's plane stays.
   assert.ok(plain.setup.expected.F - captured.setup.expected.F > 0.2, `F ${plain.setup.expected.F} → ${captured.setup.expected.F}`)
   assert.ok(captured.setup.expected.F > 0.7, `F ${captured.setup.expected.F}`)
+})
+
+test('unrecognised rows still inform the setup through air kills and captures', () => {
+  const base = {
+    players: [], unknownPlayers: 1, battles: [], now: STAGE_START + 2 * DAY, stages, classOf,
+    weights: { kills: killTable },
+  }
+  const plain = predictKnownTeam(base)
+  assert.deepEqual(predictKnownTeam({ ...base, unknownKills: [null] }), plain)
+  assert.deepEqual(predictKnownTeam({ ...base, unknownKills: [{ air: 0, ground: null, captures: null }] }), plain)
+  const air = predictKnownTeam({ ...base, unknownKills: [{ air: 1, ground: null, captures: null }] })
+  assert.ok(air.setup.expected.AA > plain.setup.expected.AA + 0.3)
+  const capture = predictKnownTeam({ ...base, unknownKills: [{ air: null, ground: null, captures: 1 }] })
+  assert.ok(capture.setup.expected.F < plain.setup.expected.F / 10)
+  assert.equal(capture.players.length, 0)
+  for (const prediction of [air, capture]) {
+    assert.ok(Math.abs(sum(Object.values(prediction.setup.expected)) - 1) < 1e-9)
+  }
+  // Extra evidence must not add a player to the team.
+  assert.deepEqual(predictKnownTeam({ ...base, unknownKills: [null, { air: 1, ground: null, captures: 1 }] }), plain)
 })

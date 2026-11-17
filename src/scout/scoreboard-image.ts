@@ -41,17 +41,18 @@ export function decodeImage(bytes: Uint8Array): RgbaImage {
 
 /**
  * Per pixel row, the pixels whose colour differs from the pixel `step` px to
- * the right by more than `threshold` (any hue). Text strokes give many; gaps
- * between rows, the own row's frame line and smooth backgrounds give none. A
+ * the right by more than `threshold` (any hue), excluding `margin` px on each
+ * side. Text strokes give many; gaps between rows, the own row's frame line
+ * and smooth backgrounds give none. A
  * local-mean mask haloed dense CJK text and merged three rows into one band.
  */
-export function edgeProfile(image: RgbaImage, step: number, threshold = 40): number[] {
+export function edgeProfile(image: RgbaImage, step: number, threshold = 40, margin = 0): number[] {
   const { width, height, data } = image
   const t2 = threshold * threshold
   const profile = new Array<number>(height).fill(0)
   for (let y = 0; y < height; y += 1) {
     let count = 0
-    for (let i = y * width * 4, end = i + (width - step) * 4; i < end; i += 4) {
+    for (let i = (y * width + margin) * 4, end = (y * width + width - margin - step) * 4; i < end; i += 4) {
       const j = i + step * 4
       const dr = data[i]! - data[j]!
       const dg = data[i + 1]! - data[j + 1]!
@@ -170,12 +171,11 @@ export interface ScoreboardRows {
   textHeight: number
 }
 
-/** Table rows: the edge step and threshold giving the longest evenly spaced run (3–16 rows). */
-export function findScoreboardRows(image: RgbaImage): ScoreboardRows | null {
+function findRowBands(image: RgbaImage, margin: number): Band[] {
   let best: Band[] = []
   // Step 2 also catches the soft edges of an upscaled, blurred crop.
   for (const step of [1, 2]) {
-    const profile = edgeProfile(image, step)
+    const profile = edgeProfile(image, step, 40, margin)
     const top = [...profile].sort((a, b) => a - b)[Math.floor(profile.length * 0.995)] ?? 0
     // Highest first: on a tie its bands hug the letters (the sheet's scale) rather than the taller icons.
     for (const fraction of [0.4, 0.3, 0.2, 0.1, 0.05]) {
@@ -184,6 +184,19 @@ export function findScoreboardRows(image: RgbaImage): ScoreboardRows | null {
     }
     if (best.length >= 6) break
   }
+  return best
+}
+
+/** Table rows (3–16): the nickname area resolves conflicting runs from the outer columns. */
+export function findScoreboardRows(image: RgbaImage): ScoreboardRows | null {
+  // Score icons can align with the row pitch, adding a ninth player. Outer
+  // columns and voice overlays can split the run. The middle 40% keeps the nicknames.
+  const full = findRowBands(image, 0)
+  const central = findRowBands(image, Math.round(image.width * 0.3))
+  const span = (rows: readonly Band[]) => rows.length < 2 ? 0 : rows.at(-1)!.y1 - rows[0]!.y0
+  // Preserve the original OCR scale on agreement. An obscuring player card can
+  // leave six central rows: require at least 80% of the full run's height.
+  const best = central.length >= 6 && central.length !== full.length && span(central) >= span(full) * 0.8 ? central : full
   if (best.length < 3) return null
   const heights = best.map((band) => band.y1 - band.y0).sort((a, b) => a - b)
   return { rows: best.slice(0, 16), textHeight: heights[Math.floor(heights.length / 2)]! }
@@ -218,11 +231,11 @@ function channelMedian(values: Uint32Array, count: number): number {
  * median colour of its row strip in windows four text heights wide (a local
  * box blur would hollow out dense CJK strokes), scaled to SHEET_TEXT_PX.
  */
-export function scoreboardSheet(image: RgbaImage, layout: ScoreboardRows): ScoreboardSheet {
+export function scoreboardSheet(image: RgbaImage, layout: ScoreboardRows, scaleLimit: 4 | 6 = 4): ScoreboardSheet {
   const th = layout.textHeight
   const pad = Math.round(th * 0.5)
   const window = Math.max(8, th * 4)
-  const scale = Math.max(1, Math.min(4, SHEET_TEXT_PX / th))
+  const scale = Math.max(1, Math.min(scaleLimit, SHEET_TEXT_PX / th))
   const strips = layout.rows.map(({ y0, y1 }) => {
     const top = Math.max(0, y0 - pad)
     const bottom = Math.min(image.height, y1 + pad)

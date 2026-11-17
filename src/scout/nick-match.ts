@@ -174,9 +174,10 @@ const bigramsOf = (chars: readonly string[]): string[] => {
 /** The game shows a nick without the platform suffix ("@psn", "@live") the replays carry. */
 export const displayedNick = (nick: string): string => nick.replace(/@\w+$/u, '')
 
-/** Too short, digits only or under 3 distinct characters ("ooooooox" matched score zeros read as Cyrillic о): noise matches it anywhere. */
+/** Two-character CJK nicks ("F ツ") need whole words below; other short or repetitive patterns match score noise. */
 const matchable = (chars: readonly string[]): boolean =>
-  chars.length >= 3 && chars.some((char) => /\p{L}/u.test(char)) && new Set(chars).size >= 3
+  chars.some((char) => /\p{L}/u.test(char)) && (chars.length >= 3 && new Set(chars).size >= 3
+    || chars.length === 2 && new Set(chars).size === 2 && chars.some(isWide))
 
 const pattern = (chars: string[]): NickPattern => ({ chars, weight: nickWeight(chars), bigrams: bigramsOf(chars) })
 
@@ -262,7 +263,7 @@ export function matchRows(readings: readonly (readonly OcrRow[])[], players: rea
       const row = reading[rowIndex]
       if (!row) continue
       const { chars, xs, words } = readingText(row)
-      if (chars.length < 3) continue
+      if (chars.length < 2) continue
       const rowBigrams = new Set(bigramsOf(chars))
       for (const player of players) {
         let found: { nick: NickPattern; hit: ReturnType<typeof approximateFind>; before: string[]; tagSeen: boolean } | null = null
@@ -275,6 +276,14 @@ export function matchRows(readings: readonly (readonly OcrRow[])[], players: rea
           if (shared === 0 || shared < nick.bigrams.length - 2 * withTag) continue
           const hit = approximateFind(nick.chars, chars)
           if (hit.distance > withTag) continue
+          if (nick.chars.length === 2) {
+            // A tiny nick must explain whole words, never two letters inside another name or tag.
+            const last = Math.max(hit.start, hit.end - 1)
+            if (hit.start > 0 && words[hit.start - 1] === words[hit.start] || hit.end < chars.length && words[hit.end] === words[last]) continue
+            const tail = row.words[words[last]!]
+            const next = row.words[words[hit.end]!]
+            if (tail && next && hasLetter(next.text) && next.x0 - tail.x1 <= NICK_GAP_CHARS * (tail.x1 - tail.x0) / Math.max(1, [...tail.text].length)) continue
+          }
           const before = chars.slice(Math.max(0, hit.start - BEFORE_CHARS), hit.start + 1)
           const tagSeen = tagJustBefore(player.tagChars, before)
           // The extra edit needs the tag read exactly ("Millу" of 1PAW took the own tag "WLILY" behind its frame read "MaW")

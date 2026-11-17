@@ -29,6 +29,7 @@ import {
   KILL_MOMENT_UNKNOWN,
   KILL_MOMENTS,
   KNOWN_TEAM_AIR_KNOTS,
+  KNOWN_TEAM_MODEL_VERSION,
   KNOWN_TEAM_SETUP_CALIBRATION,
   NEW_VEHICLE_CANDIDATES,
   NEW_VEHICLE_WEIGHTS,
@@ -43,6 +44,7 @@ import {
   playerBackground,
   predictKnownTeam,
   predictScout,
+  type KillColumns,
   type KnownTeamPrediction,
   type ScoutBattle,
   type ScoutPrediction,
@@ -414,6 +416,10 @@ export async function scoutFromImage(
       rowsOf.set(row.userId, list)
     }
     const sharkOf = new Map(shark.map((entry) => [entry.userId, { battles: new Map(entry.vehicles), fresh: nowSec - entry.fetchedAt <= STATSHARK_FRESH_SEC }]))
+    const columnsAt = (row: number): KillColumns | null => {
+      const columns = read.enemyColumns?.[row]
+      return columns ? { air: columns.air, ground: columns.ground, captures: columns.captures } : null
+    }
     const prediction = predictKnownTeam({
       players: enemies.map((m) => ({ userId: m.userId, nick: displayedNick(m.nick) })),
       unknownPlayers: unread.length,
@@ -429,10 +435,8 @@ export async function scoutFromImage(
       })),
       nationOf: (id) => vehicleInfo(vehicles, id).country,
       opponentAir: allyAir(allyRows, vehicles),
-      kills: read.enemyColumns === null ? undefined : enemies.map((m) => {
-        const columns = read.enemyColumns![m.row]
-        return columns ? { air: columns.air, ground: columns.ground, captures: columns.captures } : null
-      }),
+      kills: enemies.map((m) => columnsAt(m.row)),
+      unknownKills: unreadRows.map(columnsAt),
     })
     return {
       squadron: enemySquadron,
@@ -495,7 +499,7 @@ export function scoutModelHash(): string {
     VEHICLE_WEIGHTS, NEW_VEHICLE_WEIGHTS, NEW_VEHICLE_CANDIDATES, NEW_VEHICLES_KEPT, OPPONENT_AIR_WEIGHTS, OPPONENT_AIR_MEAN,
     OPPONENT_AIR_BATTLES, KNOWN_TEAM_SETUP_CALIBRATION, DEFAULT_CLASS_SHARES, STATSHARK_FRESH_SEC, IN_VEHICLE_WITH_ICON,
     IN_VEHICLE_WITHOUT_ICON, DEFAULT_OPERATOR_FLAGS_PRIOR, NATION_FLAG_SHARE, KILL_LIKELIHOODS, KILL_MOMENTS, KILL_MOMENT_UNKNOWN,
-    CAPTURE_LIKELIHOOD, KNOWN_TEAM_AIR_KNOTS, GROUP_MIN_SHARED,
+    CAPTURE_LIKELIHOOD, KNOWN_TEAM_AIR_KNOTS, GROUP_MIN_SHARED, KNOWN_TEAM_MODEL_VERSION,
   ])).digest('hex').slice(0, 12)
   return modelHash
 }
