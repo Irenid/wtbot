@@ -183,7 +183,14 @@ try {
   })
   await new Promise((resolve) => setTimeout(resolve, 10))
   assert.equal(getVoicePresence().length, 1)
+  assert.equal(getVoicePresence()[0]?.wtNick, 'SmokePlayer', 'the snapshot extracts the nick before spaced parentheses')
   assert.ok(changes >= 1)
+
+  const compactState = { ...state, member: { ...member, displayName: 'SmokePlayer(Tester)' } }
+  client.emit('voiceStateUpdate', state, compactState)
+  const compactPresence = getVoicePresence()[0]
+  assert.equal(compactPresence?.displayName, 'SmokePlayer(Tester)')
+  assert.equal(compactPresence?.wtNick, 'SmokePlayer', 'voice updates extract the same nick without a separating space')
 
   const leftState = { ...state, channelId: null, channel: null, member }
   guild.voiceStates.cache.delete(member.id)

@@ -33,18 +33,16 @@ function isExpiredInteraction(err: unknown): boolean {
 }
 
 /**
- * Whether the application may receive message content (Developer Portal →
- * Bot → Message Content Intent). Asking for the intent without it makes the
- * gateway refuse the login (4014), so it is checked first.
+ * Read privileged intent availability before login: asking without the
+ * Developer Portal's approval makes the gateway refuse it (4014). A failed
+ * lookup must fail startup instead of silently disabling a feature.
  */
-async function messageContentAllowed(): Promise<boolean> {
+async function applicationFlags(): Promise<ApplicationFlagsBitField> {
   try {
     const application = await new REST().setToken(config.token).get(Routes.currentApplication()) as { flags?: number }
-    const flags = new ApplicationFlagsBitField(application.flags ?? 0)
-    return flags.has('GatewayMessageContent') || flags.has('GatewayMessageContentLimited')
+    return new ApplicationFlagsBitField(application.flags ?? 0)
   } catch (error) {
-    console.warn('[bot] Could not read the application flags; message content stays off:', error)
-    return false
+    throw new Error('Could not read Discord application flags; startup cannot determine privileged Gateway intents', { cause: error })
   }
 }
 
@@ -59,7 +57,8 @@ export async function startBot(options: BotOptions = {}): Promise<Client> {
   // GuildMessages — scoreboard screenshots in /settings scout channels (none
   // is privileged); MessageContent only when the portal allows it.
   const intents = [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates, GatewayIntentBits.GuildMessages]
-  if (await messageContentAllowed()) {
+  const flags = await applicationFlags()
+  if (flags.has('GatewayMessageContent') || flags.has('GatewayMessageContentLimited')) {
     intents.push(GatewayIntentBits.MessageContent)
   } else {
     console.warn('[bot] Message Content Intent is off in the Developer Portal: /scout screenshots are read only when the message mentions the bot')

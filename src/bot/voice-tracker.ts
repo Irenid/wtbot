@@ -14,8 +14,8 @@ import { onGuildChannelsChange, watchedVoiceChannels } from './guild-settings.js
  * voice_presence (the player board and /api/voice read it).
  *
  * The WT nick comes from the member's server nickname, usually written
- * «WTNick (Name)», e.g. «Venukbr (ИванЧай)»; without brackets the whole
- * nickname is the WT nick.
+ * «WTNick (Name)» or «WTNick(Name)»; without parentheses the whole nickname
+ * is the WT nick.
  *
  * Each server picks its channels with /settings voice (guild-settings.ts); a
  * category stands for every voice channel in it, so the rooms a join-to-create
@@ -36,7 +36,7 @@ const RATINGS_REFRESH_MS = 10 * 60_000
 const FORCE_THROTTLE_MS = 15_000
 const MEMBER_FETCH_CONCURRENCY = 4
 
-/** «Venukbr (ИванЧай)» → «Venukbr»; без скобок — весь ник целиком */
+/** Take the nick before the first parenthesis, with or without a separating space. */
 export function parseWtNick(displayName: string): string {
   const m = /^(.+?)\s*\(/.exec(displayName)
   return (m?.[1] ?? displayName).trim()
