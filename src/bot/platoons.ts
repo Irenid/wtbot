@@ -6,6 +6,7 @@ import {
   escapeMarkdown,
   type APIEmbed,
   type Client,
+  type ClientEvents,
   type Guild,
   type GuildMember,
   type NewsChannel,
@@ -53,7 +54,7 @@ import { parseWtNick } from './voice-tracker.js'
  * useful, plan.ts the advice for every case). The bot moves nobody and
  * creates no room: the field commander decides. Ratings are never shown.
  *
- * A pass runs PASS_DEBOUNCE_MS after a voice change in the lobby or beside
+ * A pass runs PASS_DEBOUNCE_MS after a voice or channel change in the lobby or beside
  * it, every TICK_MS (nick changes, the BR stage) and after a stored battle
  * (new strengths); passes of one server never overlap. Strengths are read in
  * worker task `read-platoon-players` and kept RATE_TTL_MS per member. State
@@ -203,6 +204,7 @@ export function startPlatoons(readyClient: Client): void {
   client = readyClient
   stopping = false
   readyClient.on('voiceStateUpdate', onVoice)
+  readyClient.on('channelUpdate', onChannelUpdate)
   tickTimer = setInterval(() => {
     for (const guildId of configuredGuilds()) schedule(guildId, 0)
   }, TICK_MS)
@@ -223,6 +225,7 @@ export function startPlatoons(readyClient: Client): void {
 export async function stopPlatoons(): Promise<void> {
   stopping = true
   client?.off('voiceStateUpdate', onVoice)
+  client?.off('channelUpdate', onChannelUpdate)
   if (tickTimer) clearInterval(tickTimer)
   tickTimer = null
   if (battleTimer) clearTimeout(battleTimer)
@@ -247,6 +250,17 @@ function onVoice(before: VoiceState, after: VoiceState): void {
   const watched = (channel: VoiceBasedChannel | null) =>
     channel !== null && (channel.id === settings.lobbyId || (parentId !== null && channel.parentId === parentId))
   if (watched(before.channel) || watched(after.channel)) schedule(after.guild.id, PASS_DEBOUNCE_MS)
+}
+
+function onChannelUpdate(...[before, after]: ClientEvents['channelUpdate']): void {
+  if (stopping || before.isDMBased() || after.isDMBased()) return
+  const settings = read(after.guild.id)?.settings
+  if (!settings) return
+  const parentId = after.guild.channels.cache.get(settings.lobbyId)?.parentId ?? null
+  // Channel IDs survive renames; moves and visibility edits can change the room list too.
+  const watched = (channel: typeof before) => channel.id === parentId || (channel.type === ChannelType.GuildVoice
+    && (channel.id === settings.lobbyId || (parentId !== null && channel.parentId === parentId)))
+  if (watched(before) || watched(after)) schedule(after.guild.id, PASS_DEBOUNCE_MS)
 }
 
 function schedule(guildId: string, delayMs: number): void {

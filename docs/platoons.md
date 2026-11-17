@@ -105,6 +105,7 @@ players: the lobby's, not deafened, and a room's players beyond eight.
 | an unknown nick | after every member; never offered as a swap |
 | a nick with a typo | taken for the one roster nick it matches whole (`src/nick-search.ts`), shown |
 | a room the bot cannot see | left out |
+| a renamed lobby or room | still identified by channel ID and category, with its current name; a channel update redraws after the voice debounce, without a ready-button response |
 | a stored battle | strengths are read again (30 s debounce) |
 | the BR stage changes (14:00 UTC) | strengths at the new cap at the next read (10 min cache) |
 | other messages came after the post (a gathering's replies, screenshots) | its next change, while someone is in voice, is sent anew at the channel's bottom and the old post deleted (`sinksPost`); with nobody in voice it is edited where it is |
