@@ -67,15 +67,12 @@ let selectIngestStatsStatement: StatementSync | null = null
 let selectBattlePostSummaryStatement: StatementSync | null = null
 let selectSquadronPlaceStatement: StatementSync | null = null
 let selectSquadronResultsStatement: StatementSync | null = null
-let selectPsrSnapshotsStatement: StatementSync | null = null
-let selectPsrRosterReadStatement: StatementSync | null = null
-let selectPlayerBattleResultsStatement: StatementSync | null = null
-let selectBattleTeamPsrStatement: StatementSync | null = null
 /**
  * getBattleTeamPsr by session, least recently used first. Readings up to a
  * battle's start never change after it, so entries need no data_version check.
  */
 const battleTeamPsrCache = new Map<string, Map<number, number>>()
+const connectionBattleTeamPsrCaches = new WeakMap<DatabaseSync, Map<string, Map<number, number>>>()
 const BATTLE_TEAM_PSR_CACHE_MAX = 8_192
 let selectDataVersionStatement: StatementSync | null = null
 let commandStatsCache: VersionedCache<CommandStats> | null = null
@@ -109,10 +106,6 @@ function resetPreparedStatements(): void {
   selectBattlePostSummaryStatement = null
   selectSquadronPlaceStatement = null
   selectSquadronResultsStatement = null
-  selectPsrSnapshotsStatement = null
-  selectPsrRosterReadStatement = null
-  selectPlayerBattleResultsStatement = null
-  selectBattleTeamPsrStatement = null
   battleTeamPsrCache.clear()
   selectDataVersionStatement = null
   commandStatsCache = null
@@ -5068,27 +5061,17 @@ export interface PsrReading {
  * first seen (clan_rating_snapshots keeps changes only) and, when the roster
  * was read later, that read with the latest value (clan_roster).
  */
-export function getPsrReadings(clanTag: string, nick: string, since: number): PsrReading[] {
-  const database = getDb()
-  // Covering idx_snapshots_clan_latest: one member's rows, no table reads.
-  selectPsrSnapshotsStatement ??= database.prepare(`
-    SELECT rating, seen_at FROM clan_rating_snapshots
-    WHERE clan_tag = ? AND nick = ? AND seen_at >= ?
-    ORDER BY id
-  `)
-  selectPsrRosterReadStatement ??= database.prepare(
-    'SELECT last_present_at FROM clan_roster WHERE clan_core = ? AND nick = ?',
-  )
-  const rows = selectPsrSnapshotsStatement.all(clanTag, nick, since) as unknown as { rating: number; seen_at: number }[]
+export function getPsrReadings(clanTag: string, nick: string, since: number, database?: DatabaseSync): PsrReading[] {
+  const rows = siteStatementOn(database, 'psrSnapshots').all(clanTag, nick, since) as unknown as { rating: number; seen_at: number }[]
   const readings: PsrReading[] = []
   for (const row of rows) {
     const last = readings.at(-1)
-    // Rows of one second: a page listing the nick twice, once with 0 (fetchClanMembers keeps one since 2026-10-07).
+    // A page can list the same console account twice, once with zero.
     if (last?.at === row.seen_at) last.psr = Math.max(last.psr, row.rating)
     else readings.push({ at: row.seen_at, psr: row.rating })
   }
   const latest = readings.at(-1)
-  const roster = selectPsrRosterReadStatement.get(clanCoreOf(clanTag), nick) as { last_present_at: number } | undefined
+  const roster = siteStatementOn(database, 'psrRosterRead').get(clanCoreOf(clanTag), nick) as { last_present_at: number } | undefined
   if (latest && roster && roster.last_present_at > latest.at) readings.push({ at: roster.last_present_at, psr: latest.psr })
   return readings
 }
@@ -5107,15 +5090,8 @@ export interface PlayerBattleResult {
  * Reads every idx_bp_user_id row of the player with a battles lookup each:
  * the heaviest player, 748 rows (436 this season), 0.9 ms (2026-10-07).
  */
-export function getPlayerBattleResults(userId: string, since: number): PlayerBattleResult[] {
-  selectPlayerBattleResultsStatement ??= getDb().prepare(`
-    SELECT b.session_id, b.start_time, b.start_time + b.duration_sec AS end_at, b.team_won, bp.team
-    FROM battle_players bp
-    JOIN battles b ON b.session_id = bp.session_id
-    WHERE bp.user_id = ? AND b.start_time >= ?
-    ORDER BY end_at, b.session_id
-  `)
-  const rows = selectPlayerBattleResultsStatement.all(userId, since) as unknown as {
+export function getPlayerBattleResults(userId: string, since: number, database?: DatabaseSync): PlayerBattleResult[] {
+  const rows = siteStatementOn(database, 'playerBattleResults').all(userId, since) as unknown as {
     session_id: string
     start_time: number
     end_at: number
@@ -5137,27 +5113,19 @@ export function getPlayerBattleResults(userId: string, since: number): PlayerBat
  * their last battles), players without one left out; a team without readings
  * is absent. One indexed lookup per player (idx_snapshots_clan_latest).
  */
-export function getBattleTeamPsr(sessionId: string, startAt: number, since: number): Map<number, number> {
-  const cached = battleTeamPsrCache.get(sessionId)
+export function getBattleTeamPsr(sessionId: string, startAt: number, since: number, database?: DatabaseSync): Map<number, number> {
+  let cache = database === undefined ? battleTeamPsrCache : connectionBattleTeamPsrCaches.get(database)
+  if (!cache) {
+    cache = new Map()
+    connectionBattleTeamPsrCaches.set(database!, cache)
+  }
+  const cached = cache.get(sessionId)
   if (cached) {
-    battleTeamPsrCache.delete(sessionId)
-    battleTeamPsrCache.set(sessionId, cached)
+    cache.delete(sessionId)
+    cache.set(sessionId, cached)
     return cached
   }
-  // The page lists a console player with or without the platform suffix.
-  selectBattleTeamPsrStatement ??= getDb().prepare(`
-    SELECT bp.team, COALESCE(
-      (SELECT s.rating FROM clan_rating_snapshots s
-       WHERE s.clan_tag = bp.clan_tag AND s.nick = bp.nick AND s.seen_at BETWEEN ?2 AND ?3
-       ORDER BY s.id DESC LIMIT 1),
-      (SELECT s.rating FROM clan_rating_snapshots s
-       WHERE s.clan_tag = bp.clan_tag AND s.nick = bp.nick_base AND s.seen_at BETWEEN ?2 AND ?3
-       ORDER BY s.id DESC LIMIT 1)
-    ) AS psr
-    FROM battle_players bp
-    WHERE bp.session_id = ?1 AND bp.team > 0 AND bp.clan_tag <> ''
-  `)
-  const rows = selectBattleTeamPsrStatement.all(sessionId, since, startAt) as unknown as { team: number; psr: number | null }[]
+  const rows = siteStatementOn(database, 'battleTeamPsr').all(sessionId, since, startAt) as unknown as { team: number; psr: number | null }[]
   const sums = new Map<number, { total: number; count: number }>()
   for (const row of rows) {
     if (row.psr === null) continue
@@ -5169,9 +5137,9 @@ export function getBattleTeamPsr(sessionId: string, startAt: number, since: numb
   const teams = new Map([...sums].map(([team, sum]) => [team, sum.total / sum.count]))
   // A battle not stored yet has no rows: asked again once ingest commits it.
   if (rows.length === 0) return teams
-  battleTeamPsrCache.set(sessionId, teams)
-  if (battleTeamPsrCache.size > BATTLE_TEAM_PSR_CACHE_MAX) {
-    battleTeamPsrCache.delete(battleTeamPsrCache.keys().next().value!)
+  cache.set(sessionId, teams)
+  if (cache.size > BATTLE_TEAM_PSR_CACHE_MAX) {
+    cache.delete(cache.keys().next().value!)
   }
   return teams
 }
@@ -6217,6 +6185,39 @@ export const SITE_SQL = {
   `,
   scoutStages: `
     SELECT starts_at, ends_at, max_br FROM clan_season_stages ORDER BY starts_at
+  `,
+  psrSnapshots: `
+    SELECT rating, seen_at FROM clan_rating_snapshots
+    WHERE clan_tag = ? AND nick = ? AND seen_at >= ? ORDER BY id
+  `,
+  psrRosterRead: 'SELECT last_present_at FROM clan_roster WHERE clan_core = ? AND nick = ?',
+  playerBattleResults: `
+    SELECT b.session_id, b.start_time, b.start_time + b.duration_sec AS end_at, b.team_won, bp.team
+    FROM battle_players bp JOIN battles b ON b.session_id = bp.session_id
+    WHERE bp.user_id = ? AND b.start_time >= ? ORDER BY end_at, b.session_id
+  `,
+  battleTeamPsr: `
+    SELECT bp.team, COALESCE(
+      (SELECT s.rating FROM clan_rating_snapshots s
+       WHERE s.clan_tag = bp.clan_tag AND s.nick = bp.nick AND s.seen_at BETWEEN ?2 AND ?3
+       ORDER BY s.id DESC LIMIT 1),
+      (SELECT s.rating FROM clan_rating_snapshots s
+       WHERE s.clan_tag = bp.clan_tag AND s.nick = bp.nick_base AND s.seen_at BETWEEN ?2 AND ?3
+       ORDER BY s.id DESC LIMIT 1)
+    ) AS psr
+    FROM battle_players bp
+    WHERE bp.session_id = ?1 AND bp.team > 0 AND bp.clan_tag <> ''
+  `,
+  squadronDayBattles: `
+    SELECT b.session_id
+    FROM battles b
+    WHERE b.start_time >= ? AND b.start_time < ?
+      AND EXISTS (
+        SELECT 1 FROM battle_players bp
+        WHERE bp.session_id = b.session_id AND bp.clan_tag IN (${siteInSlots(SITE_IN_SLOTS)})
+          AND bp.team > 0 AND bp.squad_id IN (4096, 4097)
+      )
+    ORDER BY b.start_time, b.session_id LIMIT ?
   `,
   clanBattleTeams: `
     SELECT
@@ -7622,6 +7623,19 @@ export interface SiteBattleListFilter {
   limit?: number | undefined
 }
 
+/** One UTC day's candidate squadron battles, oldest first; the caller validates every team's markers. */
+export function getSquadronDayBattleIds(rawTags: readonly string[], fromTs: number, toTs: number, limit: number, database?: DatabaseSync): string[] {
+  if (!Number.isSafeInteger(fromTs) || !Number.isSafeInteger(toTs) || fromTs < 0 || toTs <= fromTs || toTs - fromTs > 86_400) {
+    throw new RangeError('Squadron day must be a positive interval of at most 24 hours')
+  }
+  const tags = [...new Set(rawTags.filter(Boolean))]
+  if (tags.length === 0) return []
+  const rows = siteStatementOn(database, 'squadronDayBattles').all(
+    fromTs, toTs, ...padSiteList(tags.slice(0, SITE_IN_SLOTS), SITE_IN_SLOTS), siteLimit(limit, 501, 'Squadron day limit'),
+  ) as { session_id: string }[]
+  return rows.map(row => row.session_id)
+}
+
 /** Лента боёв: общая, по игроку (с его результатом) или по клану. */
 export function listSiteBattles(filter: SiteBattleListFilter = {}): SiteBattleListRow[] {
   const from = replayPeriodBoundary(filter.from, 'from')
@@ -7715,10 +7729,10 @@ export function resolveSiteSessionId(key: string): string | null {
 }
 
 /** Скорборд боя строго по PRIMARY KEY (без OR session_hex). */
-export function getSiteBattleSummary(sessionId: string): BattleSummaryForRender | null {
-  const battle = siteStatement('battleById').get(sessionId) as BattleRow | undefined
+export function getSiteBattleSummary(sessionId: string, database?: DatabaseSync): BattleSummaryForRender | null {
+  const battle = siteStatementOn(database, 'battleById').get(sessionId) as BattleRow | undefined
   if (!battle) return null
-  const players = siteStatement('battlePlayersBySession')
+  const players = siteStatementOn(database, 'battlePlayersBySession')
     .all(battle.session_id) as unknown as BattlePlayerRow[]
   return { battle, players }
 }

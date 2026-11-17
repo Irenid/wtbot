@@ -8,6 +8,7 @@ import { apiRoutes } from './routes/api.js'
 import { pageRoutes } from './routes/pages.js'
 import { playerStatsRoutes } from './routes/player-stats.js'
 import { siteRoutes, type SiteRoutesOptions } from './routes/site.js'
+import { squadronDayRoutes } from './routes/squadron-day.js'
 import { legacySpaRoutes, spaDistAvailable, spaRoutes } from './routes/spa.js'
 
 declare module 'fastify' {
@@ -196,6 +197,7 @@ export function buildServer(
   })
   app.register(pageRoutes)
   app.register(apiRoutes, { deps })
+  app.register(squadronDayRoutes)
   // The public site: every route registered in this context, its plugins'
   // included, is flagged publicSite and needs no WEB_TOKEN (isProtectedRequest).
   // The SPA is served only from a built frontend/dist: without it the bot,

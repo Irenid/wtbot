@@ -511,6 +511,21 @@ async function warmSqlite(
   }
 }
 
+/** Daily squadron results and PSR chains on a consistent read-only snapshot. */
+async function readSquadronDayTask(
+  input: Extract<AnyWorkerTask, { kind: 'read-squadron-day' }>['input'],
+): Promise<{ value: WorkerTaskResult<'read-squadron-day'>; transfer: [] }> {
+  if (!existsSync(input.dbPath)) throw new Error(`Database not found: ${input.dbPath}`)
+  const [{ DatabaseSync }, { readSquadronDay }] = await Promise.all([import('node:sqlite'), import('../web/squadron-day.js')])
+  const database = new DatabaseSync(input.dbPath, { readOnly: true })
+  try {
+    database.exec('PRAGMA busy_timeout = 5000; PRAGMA cache_size = -65536; BEGIN;')
+    return { value: readSquadronDay(input.clan, input.day, input.now, database), transfer: [] }
+  } finally {
+    database.close()
+  }
+}
+
 /** The site's squadron ranking (web/clan-snapshot.ts) on its own read-only connection. */
 async function buildClanSnapshotTask(
   input: Extract<AnyWorkerTask, { kind: 'build-clan-snapshot' }>['input'],
@@ -1249,6 +1264,8 @@ async function composeTacticalMapTask(input: Extract<AnyWorkerTask, { kind: 'com
 
 async function execute(task: AnyWorkerTask): Promise<{ value: unknown; transfer: ArrayBuffer[] }> {
   switch (task.kind) {
+    case 'read-squadron-day':
+      return readSquadronDayTask(task.input)
     case 'parse-results':
       return { value: await parseResults(task.input), transfer: [] }
     case 'parse-battle':

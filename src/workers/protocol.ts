@@ -18,6 +18,7 @@ import type { ScoreboardReadResult } from '../scout/scoreboard-read.js'
 import type { AnonymousGuess } from '../scout/anonymous.js'
 import type { ClanSnapshot } from '../web/clan-snapshot.js'
 import type { RateInput, RateOutput } from '../platoons/rate.js'
+import type { SquadronDay } from '../web/squadron-day.js'
 
 /** Короткая сводка событий, которую можно вернуть без клонирования траекторий. */
 export interface BattleEventSummary {
@@ -178,6 +179,10 @@ export interface RenderedMediaKindResult {
 }
 
 export interface WorkerTaskMap {
+  'read-squadron-day': {
+    input: { dbPath: string; clan: string; day: string; now: number }
+    output: SquadronDay | null
+  }
   'parse-results': {
     input: { part: ArrayBuffer; realNames: [string, string][] }
     output: { header: WrplHeader; results: ReplayResults } | null

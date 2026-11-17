@@ -1,3 +1,4 @@
+import type { DatabaseSync } from 'node:sqlite'
 import {
   getBattleTeamPsr,
   getClanSeasonContext,
@@ -254,27 +255,27 @@ const average = (values: readonly number[]): number | null =>
  * battles the paths reach (0.03 ms each, cached): 3.7 ms a battle on average,
  * 14 ms at most (600 battles of 2026-10-06, production database).
  */
-export function battlePsr(input: BattlePsrInput): Map<string, BattlePsr> {
-  const season = getClanSeasonContext(input.startTime).season
+export function battlePsr(input: BattlePsrInput, database?: DatabaseSync): Map<string, BattlePsr> {
+  const season = getClanSeasonContext(input.startTime, database).season
   const since = season?.startsAt ?? 0
   // Every PSR starts a season at 0; between seasons nothing anchors it.
   const seasonStart = season !== null && input.startTime < season.endsAt ? season.startsAt : null
   const endAt = input.startTime + input.duration
   // Until the players' own estimates are in, the drawn battle's enemy is their readings before it.
-  const readTeams = getBattleTeamPsr(input.sessionId, input.startTime, since)
+  const readTeams = getBattleTeamPsr(input.sessionId, input.startTime, since, database)
   const enemyTeam = (team: number): number => (team === 1 ? 2 : 1)
 
   const estimates: { userId: string; team: number; won: boolean | null; estimate: PsrEstimate }[] = []
   for (const player of input.players) {
     if (player.userId === '' || player.clanTag === '' || player.name.startsWith('coop/')) continue
     // The squadron page lists a console player with or without the platform suffix.
-    let readings = getPsrReadings(player.clanTag, player.name, since)
+    let readings = getPsrReadings(player.clanTag, player.name, since, database)
     const base = normalizeWtNick(player.name)
-    if (readings.length === 0 && base !== player.name) readings = getPsrReadings(player.clanTag, base, since)
+    if (readings.length === 0 && base !== player.name) readings = getPsrReadings(player.clanTag, base, since, database)
     if (readings.length === 0) continue
 
     const battles: PsrBattle[] = []
-    for (const row of getPlayerBattleResults(player.userId, since)) {
+    for (const row of getPlayerBattleResults(player.userId, since, database)) {
       if (row.sessionId === input.sessionId) continue
       // Looked up on first use: the path reaches only the battles near its readings.
       let enemyPsr: number | null | undefined
@@ -284,7 +285,7 @@ export function battlePsr(input: BattlePsrInput): Map<string, BattlePsr> {
         get enemyPsr() {
           if (enemyPsr === undefined) {
             enemyPsr = row.team > 0
-              ? getBattleTeamPsr(row.sessionId, row.startAt, since).get(enemyTeam(row.team)) ?? null
+              ? getBattleTeamPsr(row.sessionId, row.startAt, since, database).get(enemyTeam(row.team)) ?? null
               : null
           }
           return enemyPsr
