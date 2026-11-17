@@ -1,6 +1,7 @@
-import type { Page, Response as PlaywrightResponse, Route } from 'playwright-core'
+import type { Frame, Page, Response as PlaywrightResponse, Route } from 'playwright-core'
 import { config } from '../config.js'
 import { withEdgeBrowserPage } from '../parsers/sources/wt-browser.js'
+import { clickStatSharkChallenge } from './statshark-challenge.js'
 
 const STATSHARK_ORIGIN = 'https://statshark.net'
 const DEFAULT_MAX_RESPONSE_BYTES = 24 * 1024 * 1024
@@ -8,6 +9,7 @@ const TOKEN_MAX_AGE_MS = 30 * 60 * 1_000
 const TOKEN_POLL_MS = 250
 const AUTOMATIC_RESPONSE_GRACE_MS = 1_500
 const MANUAL_WINDOW_DELAY_MS = 8_000
+const MAX_CHALLENGE_CLICKS = 2
 
 type StatSharkEndpoint =
   | 'profile'
@@ -193,10 +195,21 @@ async function waitForToken(
   page: Page,
   deadline: number,
   revealAt: number,
+  challenged: boolean,
 ): Promise<boolean> {
   let revealed = false
+  const attempted = new Set<Frame>()
+  let nextChallengeCheck = 0
   while (Date.now() < deadline) {
-    if (await validStoredToken(page)) return true
+    // A stored application token does not clear an interstitial challenge.
+    const challengeVisible = challenged && await page.title() === 'Just a moment...'
+    if (!challengeVisible && await validStoredToken(page)) return true
+    if (challengeVisible && attempted.size < MAX_CHALLENGE_CLICKS && Date.now() >= nextChallengeCheck) {
+      nextChallengeCheck = Date.now() + 1_000
+      if (await clickStatSharkChallenge(page, attempted).catch(() => false)) {
+        console.log('[statshark] Clicked the Cloudflare verification checkbox')
+      }
+    }
     if (!revealed && Date.now() >= revealAt) {
       revealed = true
       await showBrowserWindow(page)
@@ -277,8 +290,7 @@ async function fetchOnPage(
   const captureErrors = new Map<StatSharkEndpoint, unknown>()
   const pending = new Set<Promise<void>>()
   const routeHandler = (route: Route): void => {
-    // Отказ abort (страницу уже закрыли) не должен стать необработанным
-    // rejection: он запускает аварийный shutdown всего бота (src/index.ts).
+    // Closing a tab may reject abort; an unhandled rejection would stop the bot.
     void route.abort('blockedbyclient').catch(() => undefined)
   }
   const responseHandler = (response: PlaywrightResponse): void => {
@@ -304,15 +316,17 @@ async function fetchOnPage(
     const deadline = Date.now() + timeoutMs
     let turnstileRetried = false
     for (let attempt = 1; attempt <= 2; attempt += 1) {
-      await page.goto(pageUrl, { waitUntil: 'domcontentloaded' })
+      const navigation = await page.goto(pageUrl, { waitUntil: 'domcontentloaded' })
       const revealAt = Math.min(
         deadline,
         Date.now() + Math.min(MANUAL_WINDOW_DELAY_MS, Math.floor(timeoutMs / 3)),
       )
-      const tokenReady = await waitForToken(page, deadline, revealAt)
+      const tokenReady = await waitForToken(
+        page, deadline, revealAt, navigation?.headers()['cf-mitigated'] === 'challenge',
+      )
       if (!tokenReady) {
         throw new StatSharkClientError(
-          `StatShark: Turnstile не пройден за ${timeoutMs} мс`,
+          `StatShark: Turnstile verification did not complete within ${timeoutMs} ms`,
           406,
           'profile',
         )
@@ -325,8 +339,7 @@ async function fetchOnPage(
       await settlePending(pending)
 
       let retryTurnstile = false
-      // Fallback-запросы используют один Turnstile token последовательно:
-      // первый 406 обязан остановить batch, очистить token и перезапустить страницу.
+      // Requests share one token: the first 406 stops the batch and reloads with a fresh token.
       for (const endpoint of Object.keys(requests) as StatSharkEndpoint[]) {
         if (captured.has(endpoint)) continue
         let result: InPageResult
@@ -334,7 +347,7 @@ async function fetchOnPage(
           result = await requestInPage(page, requests[endpoint], maxBytes)
         } catch (error) {
           throw new StatSharkClientError(
-            `StatShark ${endpoint}: запрос в странице не выполнен`,
+            `StatShark ${endpoint}: in-page request failed`,
             null,
             endpoint,
             { cause: error },
@@ -342,7 +355,7 @@ async function fetchOnPage(
         }
         if (result.tooLarge) {
           throw new StatSharkClientError(
-            `StatShark ${endpoint}: ответ превышает лимит ${maxBytes} байт`,
+            `StatShark ${endpoint}: response exceeds the ${maxBytes}-byte limit`,
             result.status,
             endpoint,
           )
@@ -363,7 +376,7 @@ async function fetchOnPage(
       await clearStoredToken(page)
       if (attempt === 2 || Date.now() >= deadline) {
         throw new StatSharkClientError(
-          'StatShark: сервер отклонил повторную проверку Turnstile',
+          'StatShark: the server rejected the renewed Turnstile verification',
           406,
           'profile',
         )
@@ -376,7 +389,7 @@ async function fetchOnPage(
       const cause = captureErrors.get(endpoint)
       if (cause instanceof StatSharkClientError) throw cause
       throw new StatSharkClientError(
-        `StatShark ${endpoint}: ответ не получен`,
+        `StatShark ${endpoint}: no response received`,
         null,
         endpoint,
         cause === undefined ? undefined : { cause },
@@ -398,9 +411,8 @@ async function fetchOnPage(
 }
 
 /**
- * Получает ровно те публичные документы, которые использует страница игрока
- * StatShark. Turnstile-токен остаётся внутри origin/localStorage и никогда не
- * возвращается в Node, БД или логи.
+ * Fetch the public documents used by StatShark's player page. The Turnstile
+ * token stays in the browser and never reaches Node, SQLite or logs.
  */
 export async function fetchStatSharkBundle(
   rawPlayerId: string,
@@ -419,5 +431,24 @@ export async function fetchStatSharkBundle(
   )
   const requests = endpointRequests(playerId, options.update ?? true)
   const withPage = options.withPage ?? withEdgeBrowserPage
-  return withPage((page) => fetchOnPage(page, playerId, requests, timeoutMs, maxBytes))
+  return withPage(async (page) => {
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const deadline = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        // Abort navigation, response bodies and in-page fetches as well as token
+        // polling. A timed-out operation must never keep using a pooled tab.
+        void page.close().catch(() => undefined).finally(() => {
+          reject(new StatSharkClientError(`StatShark request timed out after ${timeoutMs} ms`))
+        })
+      }, timeoutMs)
+    })
+    try {
+      return await Promise.race([
+        fetchOnPage(page, playerId, requests, timeoutMs, maxBytes),
+        deadline,
+      ])
+    } finally {
+      clearTimeout(timer)
+    }
+  })
 }
