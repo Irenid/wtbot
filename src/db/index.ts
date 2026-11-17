@@ -5726,6 +5726,34 @@ export function markBattleIngest(sessionId: string, status: BattleIngestStatus, 
   ingestStatsCache = null
 }
 
+const MAX_INGEST_REQUEUE_BATCH = 500
+
+/** Operator retry after checking replay availability; only exhausted ingests without stored battle data qualify. */
+export function requeueFailedBattleIngest(sessionIds: readonly string[]): number {
+  if (sessionIds.length > MAX_INGEST_REQUEUE_BATCH) {
+    throw new RangeError(`At most ${MAX_INGEST_REQUEUE_BATCH} failed battles can be requeued at once`)
+  }
+  if (sessionIds.length === 0) return 0
+  const database = getDb()
+  const remove = database.prepare(`
+    DELETE FROM battle_ingest
+    WHERE session_id = ? AND status = 'error' AND attempts >= ?
+      AND NOT EXISTS (SELECT 1 FROM battles b WHERE b.session_id = battle_ingest.session_id)
+      AND EXISTS (
+        SELECT 1 FROM items i
+        WHERE i.source = 'wt-replays' AND i.external_id = battle_ingest.session_id
+      )
+  `)
+  let changed = 0
+  runImmediateTransaction(database, () => {
+    for (const sessionId of new Set(sessionIds)) {
+      changed += Number(remove.run(sessionId, BATTLE_INGEST_MAX_ATTEMPTS).changes)
+    }
+  })
+  if (changed > 0) ingestStatsCache = null
+  return changed
+}
+
 /**
  * Атомарная запись успешного ingest для отдельного SQLite connection.
  * CPU worker использует её, чтобы fsync/checkpoint не блокировали event loop.
