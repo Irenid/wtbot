@@ -214,7 +214,10 @@ test('fetchRatingsForTags with freshAfter re-reads a page read before that momen
   }
 })
 
-test('fetchRatingsForTags ставит страницы кланов на паузу после 404 у трёх кланов подряд', async () => {
+test('fetchRatingsForTags pauses after three squadron 404s and retries after ten minutes', async () => {
+  const originalNow = Date.now
+  let now = originalNow()
+  Date.now = () => now
   const originalFetch = globalThis.fetch
   const originalWarn = console.warn
   const warnings: string[] = []
@@ -241,10 +244,17 @@ test('fetchRatingsForTags ставит страницы кланов на пау
     assert.equal(calls, 3)
     const ratings = await fetchRatingsForTags(['D'])
 
-    assert.equal(calls, 3, 'во время паузы страницы кланов не запрашиваются')
+    now += 10 * 60_000 - 1
+    await fetchRatingsForTags(['D'])
+    assert.equal(calls, 3, 'requests remain paused for ten minutes')
     assert.equal(ratings.get('Stored')?.rating, 900, 'ПКР берётся из сохранённых снимков')
-    assert.equal(warnings.filter((line) => line.includes('страницы кланов отдают 404')).length, 1)
+    assert.equal(warnings.filter((line) => line.includes('squadron pages return 404')).length, 1)
+    assert.ok(warnings.some((line) => line.includes('retry in 10 min')))
+    now += 2
+    await fetchRatingsForTags(['A'])
+    assert.equal(calls, 4, 'a failed squadron is retried once both cooldowns expire')
   } finally {
+    Date.now = originalNow
     console.warn = originalWarn
     closeDb()
     globalThis.fetch = originalFetch

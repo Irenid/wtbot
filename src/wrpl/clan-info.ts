@@ -41,7 +41,7 @@ const FAILURE_COOLDOWN_MS = 10 * 60_000
  * а каждый рендер боя берёт ПКР из сохранённых снимков.
  */
 const PAGES_DOWN_THRESHOLD = 3
-const PAGES_DOWN_PAUSE_MS = 60 * 60_000
+const PAGES_DOWN_PAUSE_MS = FAILURE_COOLDOWN_MS
 const CLAN_FETCH_CONCURRENCY = 4
 
 /** Очередь запросов к warthunder.com: слот перед запросом и пауза после 429. */
@@ -264,8 +264,8 @@ export async function fetchClanMembers(clanName: string): Promise<ClanPageMember
 }
 
 /**
- * Пауза для клана после сбоя; 404 у нескольких разных кланов подряд ставит
- * на паузу все страницы кланов — предупреждение пишется один раз на паузу.
+ * Pause all squadron pages after 404s from several different squadrons.
+ * Log once per pause; retry after the per-squadron failure cooldown.
  */
 function noteClanPageFailure(tag: string, err: unknown): void {
   const now = Date.now()
@@ -276,8 +276,8 @@ function noteClanPageFailure(tag: string, err: unknown): void {
   pagesDownUntil = now + PAGES_DOWN_PAUSE_MS
   notFoundTags.clear()
   console.warn(
-    `[clan-info] страницы кланов отдают 404 (${PAGES_DOWN_THRESHOLD} клана подряд) — ` +
-      `ПКР берётся из сохранённых снимков, повтор через ${PAGES_DOWN_PAUSE_MS / 60_000} мин`,
+    `[clan-info] squadron pages return 404 (${PAGES_DOWN_THRESHOLD} different squadrons); ` +
+      `using stored PSR, retry in ${PAGES_DOWN_PAUSE_MS / 60_000} min`,
   )
 }
 
