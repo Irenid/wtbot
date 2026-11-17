@@ -16,17 +16,22 @@ export function sampleFrame(
   size: number,
   background: [number, number, number, number] = [0, 0, 0, 255],
   colorMult: [number, number, number, number] = [255, 255, 255, 255],
+  height = size,
 ): RgbaImage {
-  const texelsPerPixel = ((frame.x1 - frame.x0) / (textureRect.x1 - textureRect.x0)) * texture.width / size
-  const source = texelsPerPixel > 1.5 ? boxDownscale(texture, Math.floor(texelsPerPixel)) : texture
+  const texelsPerPixel = Math.max(
+    ((frame.x1 - frame.x0) / (textureRect.x1 - textureRect.x0)) * texture.width / size,
+    ((frame.z1 - frame.z0) / (textureRect.z1 - textureRect.z0)) * texture.height / height,
+  )
+  const factor = Math.min(Math.floor(texelsPerPixel), texture.width, texture.height)
+  const source = factor > 1 ? boxDownscale(texture, factor) : texture
   const { width: tw, height: th, data: src } = source
-  const out = Buffer.alloc(size * size * 4)
+  const out = Buffer.alloc(size * height * 4)
   const mult = colorMult.map((c) => c / 255)
   const sx = (frame.x1 - frame.x0) / size
-  const sz = (frame.z1 - frame.z0) / size
+  const sz = (frame.z1 - frame.z0) / height
   const tx = tw / (textureRect.x1 - textureRect.x0)
   const tz = th / (textureRect.z1 - textureRect.z0)
-  for (let py = 0; py < size; py++) {
+  for (let py = 0; py < height; py++) {
     const z = frame.z1 - (py + 0.5) * sz
     const v = (textureRect.z1 - z) * tz - 0.5
     for (let px = 0; px < size; px++) {
@@ -59,7 +64,62 @@ export function sampleFrame(
       }
     }
   }
-  return { width: size, height: size, data: out }
+  return { width: size, height, data: out }
+}
+
+/** World-aligned detail, feathered inside 5% of its shorter side to soften the texture boundary. */
+export function applyTextureDetail(
+  base: RgbaImage,
+  detail: RgbaImage,
+  detailRect: WorldRect,
+  frame: WorldRect,
+  colorMult: [number, number, number, number] = [255, 255, 255, 255],
+): void {
+  const width = detailRect.x1 - detailRect.x0
+  const height = detailRect.z1 - detailRect.z0
+  const frameWidth = frame.x1 - frame.x0
+  const frameHeight = frame.z1 - frame.z0
+  if (width <= 0 || height <= 0 || frameWidth <= 0 || frameHeight <= 0 || base.width <= 0 || base.height <= 0) return
+  const x0 = Math.max(frame.x0, detailRect.x0)
+  const x1 = Math.min(frame.x1, detailRect.x1)
+  const z0 = Math.max(frame.z0, detailRect.z0)
+  const z1 = Math.min(frame.z1, detailRect.z1)
+  if (x0 >= x1 || z0 >= z1) return
+
+  const sx = frameWidth / base.width
+  const sz = frameHeight / base.height
+  const left = Math.max(0, Math.ceil((x0 - frame.x0) / sx - 0.5))
+  const right = Math.min(base.width, Math.floor((x1 - frame.x0) / sx - 0.5) + 1)
+  const top = Math.max(0, Math.ceil((frame.z1 - z1) / sz - 0.5))
+  const bottom = Math.min(base.height, Math.floor((frame.z1 - z0) / sz - 0.5) + 1)
+  if (left >= right || top >= bottom) return
+
+  const croppedFrame = {
+    x0: frame.x0 + left * sx,
+    x1: frame.x0 + right * sx,
+    z0: frame.z1 - bottom * sz,
+    z1: frame.z1 - top * sz,
+  }
+  const sampled = sampleFrame(detail, detailRect, croppedFrame, right - left, [0, 0, 0, 0], colorMult, bottom - top)
+  const feather = Math.min(width, height) * 0.05
+  for (let py = top; py < bottom; py++) {
+    const z = frame.z1 - (py + 0.5) * sz
+    for (let px = left; px < right; px++) {
+      const x = frame.x0 + (px + 0.5) * sx
+      const edge = Math.min(x - detailRect.x0, detailRect.x1 - x, z - detailRect.z0, detailRect.z1 - z)
+      const t = Math.max(0, Math.min(1, edge / feather))
+      const source = ((py - top) * sampled.width + px - left) * 4
+      const alpha = sampled.data[source + 3]! / 255 * t * t * (3 - 2 * t)
+      if (alpha === 0) continue
+      const target = (py * base.width + px) * 4
+      const remaining = base.data[target + 3]! / 255 * (1 - alpha)
+      const combined = alpha + remaining
+      for (let c = 0; c < 3; c++) {
+        base.data[target + c] = Math.round((sampled.data[source + c]! * alpha + base.data[target + c]! * remaining) / combined)
+      }
+      base.data[target + 3] = Math.round(combined * 255)
+    }
+  }
 }
 
 /** An integer-factor box filter (a mip level `factor` times smaller). */

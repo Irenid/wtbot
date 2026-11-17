@@ -7,6 +7,7 @@ import {
   transferableCopy,
 } from '../workers/pool.js'
 import type { ParsedBattleResult } from '../workers/protocol.js'
+import type { BattleItemMeta } from '../wrpl/battle-transform.js'
 import { readCachedEcsHashesJson } from '../wrpl/ecs.js'
 import { inflateEventsBlob, isColumnarEventsBlob } from '../wrpl/events-codec.js'
 
@@ -40,6 +41,7 @@ interface CorpusCase {
   category: string
   directory: string
   files: CorpusFile[]
+  meta?: Pick<BattleItemMeta, 'gameVersion' | 'listedUserIds'>
   expected: SuccessExpectation | ErrorExpectation
 }
 
@@ -108,7 +110,7 @@ async function verifyCase(
         input: {
           parts,
           realNames: [],
-          meta: {},
+          meta: corpusCase.meta ?? {},
           ecsHashesJson,
         },
       },

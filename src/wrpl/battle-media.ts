@@ -178,7 +178,9 @@ export async function cachedBattleHeatmap2x(
 // 62: the map keeps the game's colours (no tint or shade) and the palette is searched again against it
 // (tracks ΔE ≥ 0.15 from the ground, 0.112 apart at worst); the out-of-bounds hatch as thin red lines,
 // their lightness set against the ground under them (TACTICAL_MAP_VERSION 8).
-const BATTLE_MEDIA_VERSION = 62
+// 63: refreshed game 2.61.0.11 maps, vehicle silhouettes, names and clan-tag font.
+// 64: air heatmaps blend the detailed ground texture (TACTICAL_MAP_VERSION 9).
+const BATTLE_MEDIA_VERSION = 64
 /** What the artifacts depend on beyond the version and their language: a changed heatmap option redraws them. */
 const BATTLE_MEDIA_RENDER_OPTIONS = JSON.stringify({ heatmap: config.heatmapOptions })
 const BATTLE_MEDIA_RENDER_VARIANT = createHash('sha256')

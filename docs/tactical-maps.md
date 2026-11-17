@@ -157,7 +157,7 @@ unverified.
 `ensureGameAirMap` caches a mission's air map as its spec
 (`src/tactical-map/spec.ts`: frame, grid, zones, bases, the icons' SVG), built
 once per game version and rank bucket; the worker that needs a view draws it
-(`composeTacticalMap`) with only the texture read from the pack:
+(`composeTacticalMap`) with only the air and ground-detail textures read from the packs:
 
 - Air heatmaps: the view of the heatmap's map square (the flights plus the
   battle area, 6% margin, `WT_HEATMAP_AIR_*`) at 1400 px (2800 for HD), in the
@@ -174,6 +174,22 @@ once per game version and rank bucket; the worker that needs a view draws it
 A spec is cached only when its texture is installed, and the worker falls back
 to the level map captured from port 8111 when drawing fails. An unreadable HQ
 pack is skipped for the base pack.
+
+Air views blend the higher-density ground texture inside its world rectangle
+before drawing the air grid, bases and capture markers. The spec carries its
+name, `tankMapCoord0/1` rectangle (including alternative mission coordinates)
+and colour multiplier; composition needs no archive unpacking. The boundary
+fades over 5% of the rectangle's shorter side. Missing, unreadable,
+out-of-view or lower-density detail leaves the air texture in place.
+
+Measured on 2026-11-12, client 2.61.0.11: the HQ air textures of Sun City,
+American Desert, Berlin and Poland are 2048² over 65,536 m (32 m/texel);
+their HQ ground textures are 2048² over 2,048–4,096 m (1–2 m/texel).
+The ground battle area spans only 41–84 native air texels versus 850–1,350
+ground texels. Larger output images alone cannot recover those missing
+details; blending improves only the ground texture's installed coverage.
+The decoded-texture cache holds both views for repeated perspectives, at
+most two images / 64 MiB per worker, with the existing idle release.
 
 Flights span a median 27% of the air map's side (p90 49%, 400 battles,
 2026-10-12): the whole map would leave them a quarter of the image.

@@ -8,7 +8,7 @@ import type { RgbaImage } from './dxp.js'
 import { GameFiles, TACTICAL_MAP_SOURCES } from './game-files.js'
 import { buildTacticalMapModel, type MapKind, type SpawnKind, type Team, type WorldRect } from './model.js'
 import { balanceBucketRange } from './perspective.js'
-import { applyHatch, applyTone, sampleFrame } from './raster.js'
+import { applyHatch, applyTextureDetail, applyTone, sampleFrame } from './raster.js'
 import { GAME_MAP_STYLE, hatchStyle, MAP_SPAWN_KINDS, mergeSpawns, renderGeometry, tacticalMapOverlaySvg } from './render.js'
 import { LABEL_FONT_FILE, TACTICAL_MAP_VERSION, tacticalMapSpec, type TacticalMapMeta, type TacticalMapSpec } from './spec.js'
 
@@ -110,7 +110,9 @@ export function buildTacticalMapSpec(input: TacticalMapSpecInput): TacticalMapSp
   }
   if (!files.hasMapTexture(model.texture.name)) throw new Error(`no texture ${model.texture.name} in ${TACTICAL_MAP_SOURCES.maps}`)
   labelFont(files, input.fontDir)
-  return tacticalMapSpec(model, input.balanceLevel, (name) => files.file(TACTICAL_MAP_SOURCES.icons, `gameuiskin/${name}.svg`)?.toString('utf8'))
+  const spec = tacticalMapSpec(model, input.balanceLevel, (name) => files.file(TACTICAL_MAP_SOURCES.icons, `gameuiskin/${name}.svg`)?.toString('utf8'))
+  if (spec.detailTexture && !files.hasMapTexture(spec.detailTexture.name)) delete spec.detailTexture
+  return spec
 }
 
 /** One view of a map as RGBA: the texture (the HQ pack's when installed), tone, hatch, overlay. */
@@ -123,6 +125,22 @@ export function composeTacticalMap(spec: TacticalMapSpec, options: ComposeOption
   const style = GAME_MAP_STYLE
 
   const base = sampleFrame(texture, spec.texture.rect, geometry.view, size, [0, 0, 0, 255], spec.texture.colorMult)
+  const detail = spec.kind === 'air' ? spec.detailTexture : undefined
+  if (detail && detail.name !== spec.texture.name &&
+    detail.rect.x0 < geometry.view.x1 && detail.rect.x1 > geometry.view.x0 &&
+    detail.rect.z0 < geometry.view.z1 && detail.rect.z1 > geometry.view.z0) {
+    try {
+      const image = files.mapTexture(detail.name)
+      // More pixels per metre in both axes; a larger file can still cover much more world space.
+      if (image && image.width / (detail.rect.x1 - detail.rect.x0) > texture.width / (spec.texture.rect.x1 - spec.texture.rect.x0) &&
+        image.height / (detail.rect.z1 - detail.rect.z0) > texture.height / (spec.texture.rect.z1 - spec.texture.rect.z0)) {
+        applyTextureDetail(base, image, detail.rect, geometry.view, detail.colorMult)
+      }
+    } catch (error) {
+      // Optional detail must not make an otherwise readable air map unavailable.
+      console.warn(`[maps] ground detail ${detail.name}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
   applyTone(base, style.tone)
   if (spec.battleAreaPreset !== null) {
     const metres = size / (geometry.view.x1 - geometry.view.x0)

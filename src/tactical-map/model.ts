@@ -88,6 +88,8 @@ export interface TacticalMapModel {
   view: WorldRect
   /** The texture's world rect (tankMapCoord0/1, mapCoord0/1). */
   texture: { name: string; rect: WorldRect; colorMult: [number, number, number, number] }
+  /** The air view's detailed ground texture, registered by tankMapCoord0/1. */
+  detailTexture?: TacticalMapModel['texture']
   /** Grid lattice: lines at zero.x + k·step and zero.z − k·step. */
   grid: { zeroX: number; zeroZ: number; step: number; sizeX: number; sizeZ: number }
   showCellSize: boolean
@@ -280,6 +282,26 @@ const RECORD_KEYS: Record<MapKind, {
   air: { coord0: 'mapCoord0', coord1: 'mapCoord1', zero: 'gridZeroPoint', steps: 'gridSteps', size: null, defaultSteps: 2000, colorMult: 'mapColorMult', texture: 'customLevelMap', suffix: '_map' },
 }
 
+function levelTexture(
+  settings: BlkMap,
+  get: (key: string) => [number, number] | null,
+  level: string,
+  kind: MapKind,
+): TacticalMapModel['texture'] | null {
+  const keys = RECORD_KEYS[kind]
+  const min: [number, number] = get(keys.coord0) ?? [-15000, -15000]
+  const max: [number, number] = get(keys.coord1) ?? [15000, 15000]
+  if (![...min, ...max].every(Number.isFinite) || !(max[0] > min[0] && max[1] > min[1])) return null
+  const name = (typeof settings[keys.texture] === 'string' ? settings[keys.texture] as string : `${level}${keys.suffix}`)
+    .replace(/[*$?].*$/, '')
+  const mult = settings[keys.colorMult]
+  const colorMult: [number, number, number, number] = Array.isArray(mult) && mult.length === 4 && mult.every((x) => typeof x === 'number')
+    // BLK colours are E3DCOLOR bytes: blue, green, red, alpha.
+    ? [mult[2] as number, mult[1] as number, mult[0] as number, mult[3] as number]
+    : [255, 255, 255, 255]
+  return { name, rect: { x0: min[0], z0: min[1], x1: max[0], z1: max[1] }, colorMult }
+}
+
 export function buildTacticalMapModel(
   missionRel: string,
   source: BlkSource,
@@ -305,10 +327,12 @@ export function buildTacticalMapModel(
     ? settings['alternativeMapCoord']
     : null
   const get = (key: string): [number, number] | null => point2(alternative?.[key]) ?? point2(settings[key])
-  const mapMin = get(keys.coord0) ?? [-15000, -15000]
-  const mapMax = get(keys.coord1) ?? [15000, 15000]
-  if (mapMax[0] <= mapMin[0] || mapMax[1] <= mapMin[1]) throw new Error(`level ${level} has an empty ${kind} map rect`)
-  const textureRect = { x0: mapMin[0], z0: mapMin[1], x1: mapMax[0], z1: mapMax[1] }
+  const texture = levelTexture(settings, get, level, kind)
+  if (!texture) throw new Error(`level ${level} has an empty ${kind} map rect`)
+  const textureRect = texture.rect
+  const mapMin: [number, number] = [textureRect.x0, textureRect.z0]
+  const mapMax: [number, number] = [textureRect.x1, textureRect.z1]
+  const detailTexture = kind === 'air' ? levelTexture(settings, get, level, 'tank') : null
   const zero = get(keys.zero)
   const size = (keys.size === null ? null : get(keys.size)) ?? [mapMax[0] - mapMin[0], mapMax[1] - mapMin[1]]
   const levelStep = (get(keys.steps) ?? [keys.defaultSteps, keys.defaultSteps])[0]
@@ -333,14 +357,6 @@ export function buildTacticalMapModel(
     grid = { zeroX: x0, zeroZ: z1, sizeX: x1 - x0, sizeZ: z1 - z0, step: gridStep(x1 - x0, z1 - z0, cells, grid.step, cellCount, stepDiv) }
   }
   const view = viewRect(grid, textureRect)
-
-  const textureName = (typeof settings[keys.texture] === 'string' ? settings[keys.texture] as string : `${level}${keys.suffix}`)
-    .replace(/[*$?].*$/, '')
-  const mult = settings[keys.colorMult]
-  const colorMult: [number, number, number, number] = Array.isArray(mult) && mult.length === 4 && mult.every((x) => typeof x === 'number')
-    // BLK colours are E3DCOLOR bytes: blue, green, red, alpha.
-    ? [mult[2] as number, mult[1] as number, mult[0] as number, mult[3] as number]
-    : [255, 255, 255, 255]
 
   // A team's battle areas of the map's unit class: ground areas on the tank map, air areas on the air map.
   const areasFor = (team: Team): MapBattleAreas => {
@@ -375,7 +391,8 @@ export function buildTacticalMapModel(
     kind,
     difficulty,
     view,
-    texture: { name: textureName, rect: textureRect, colorMult },
+    texture,
+    ...(detailTexture ? { detailTexture } : {}),
     grid,
     showCellSize: missionMap.settings['showTacticalMapCellSize'] === true,
     battleAreaPreset: typeof missionMap.settings['battleAreaColorPreset'] === 'string' ? missionMap.settings['battleAreaColorPreset'] : null,

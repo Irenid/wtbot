@@ -8,7 +8,7 @@ import { decodeDdsxTexture, dxpIndexSize, readDxpIndex, unpackDdsxData, type Dxp
  * Read access to a War Thunder install for the tactical map builder. Runs in
  * a CPU worker with synchronous I/O. Archives are unpacked once per worker and
  * reused while their size and mtime stay the same (a game patch replaces them),
- * then released, with the last decoded map texture, after ARCHIVE_IDLE_MS
+ * then released, with the decoded map textures, after ARCHIVE_IDLE_MS
  * unused: aces.vromfs.bin alone takes ~130 MB unpacked, and every worker of
  * the pool may build a map.
  */
@@ -46,8 +46,11 @@ interface PackIndex {
 
 const archives = new Map<string, Archive>()
 const packs = new Map<string, PackIndex>()
-/** The last decoded map texture: an air heatmap draws its map once per perspective. */
-let lastTexture: { key: string; image: RgbaImage } | null = null
+/** Air and ground textures reused across perspectives, bounded per worker. */
+const mapTextures = new Map<string, RgbaImage>()
+const MAX_MAP_TEXTURES = 2
+const MAX_MAP_TEXTURE_BYTES = 64 * 1024 * 1024
+let mapTextureBytes = 0
 const ARCHIVE_IDLE_MS = 60_000
 let usedAt = 0
 let releaseTimer: NodeJS.Timeout | null = null
@@ -64,7 +67,8 @@ function releaseIdleCaches(): void {
   const idle = Date.now() - usedAt
   if (idle >= ARCHIVE_IDLE_MS) {
     archives.clear()
-    lastTexture = null
+    mapTextures.clear()
+    mapTextureBytes = 0
     releaseTimer = null
     return
   }
@@ -75,6 +79,18 @@ function releaseIdleCaches(): void {
 function fileStamp(file: string): string {
   const info = statSync(file)
   return `${info.size}:${Math.round(info.mtimeMs)}`
+}
+
+function cacheMapTexture(key: string, image: RgbaImage): void {
+  const bytes = image.data.byteLength
+  if (bytes > MAX_MAP_TEXTURE_BYTES) return
+  while (mapTextures.size >= MAX_MAP_TEXTURES || mapTextureBytes + bytes > MAX_MAP_TEXTURE_BYTES) {
+    const oldest = mapTextures.entries().next().value!
+    mapTextures.delete(oldest[0])
+    mapTextureBytes -= oldest[1].data.byteLength
+  }
+  mapTextures.set(key, image)
+  mapTextureBytes += bytes
 }
 
 export class GameFiles {
@@ -136,8 +152,15 @@ export class GameFiles {
       ? [TACTICAL_MAP_OPTIONAL_SOURCES.mapsHq, hq] as const
       : [TACTICAL_MAP_SOURCES.maps, base] as const
     if (!entry) return null
-    const key = `${this.resolve(pack)}:${packs.get(this.resolve(pack))?.stamp}:${name}`
-    if (lastTexture?.key === key) return lastTexture.image
+    // A failed HQ decode may use the base texture: either source changing invalidates it.
+    const baseStamp = packs.get(this.resolve(TACTICAL_MAP_SOURCES.maps))?.stamp
+    const key = `${this.resolve(pack)}:${packs.get(this.resolve(pack))?.stamp}:${baseStamp}:${name}`
+    const cached = mapTextures.get(key)
+    if (cached) {
+      mapTextures.delete(key)
+      mapTextures.set(key, cached)
+      return cached
+    }
     let image: RgbaImage
     try {
       image = this.decode(pack, entry)
@@ -145,7 +168,7 @@ export class GameFiles {
       if (pack === TACTICAL_MAP_SOURCES.maps || !base) throw error
       image = this.decode(TACTICAL_MAP_SOURCES.maps, base)
     }
-    lastTexture = { key, image }
+    cacheMapTexture(key, image)
     return image
   }
 

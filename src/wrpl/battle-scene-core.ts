@@ -16,7 +16,9 @@ import type { ReplayEvents, SpaceTime } from './replay-events.js'
 // 8: the air view's bases where squadron battles spawn (runways, bombers' air spawns, the rank's airfields).
 // 9: a stage's first night window keeps the previous cap's maps (battleBalanceLevel by stageAt).
 // 10: ground maps outline the spawn detection zones (map.png?v= renews the cached image).
-export const BATTLE_SCENE_VERSION = 10
+// 11: rebuild map views and vehicle metadata from the refreshed game 2.61.0.11 assets.
+// 12: the air view blends the detailed ground texture (TACTICAL_MAP_VERSION 9).
+export const BATTLE_SCENE_VERSION = 12
 
 /** Прореживание по времени: точка не чаще, чем раз в секунду. */
 const TIME_STEP_MS = 1_000

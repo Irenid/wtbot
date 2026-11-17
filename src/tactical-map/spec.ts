@@ -19,14 +19,15 @@ export const LABEL_FONT_FILE = 'pt_sans-web-regular-reducedheight.ttf'
  * 6: detection outlines without the grey halo, thinner.
  * 7: out-of-bounds hatch red, lightness set against the map's mean.
  * 8: out-of-bounds hatch as thin red lines, lightness set against the ground under each line.
+ * 9: air views blend the detailed ground texture at its world coordinates.
  */
-export const TACTICAL_MAP_VERSION = 8
+export const TACTICAL_MAP_VERSION = 9
 
 /**
  * A map without its texture's pixels: what composeTacticalMap (build.ts) draws
  * any view of. The air map's cache entry: built once per mission and rank from
  * the archives (~170 MB unpacked), drawn for each heatmap's view with only the
- * texture read from its pack.
+ * air and optional ground-detail textures read from their packs.
  */
 export interface TacticalMapSpec {
   version: number
@@ -35,6 +36,8 @@ export interface TacticalMapSpec {
   level: string
   balanceLevel: number
   texture: TacticalMapModel['texture']
+  /** Optional higher-density ground imagery inside the air texture's world rect. */
+  detailTexture?: TacticalMapModel['texture']
   /** The map's own view (the respawn screen's frame): grid labels count from its first cell. */
   view: WorldRect
   grid: { zeroX: number; zeroZ: number; step: number }
@@ -61,6 +64,7 @@ export function tacticalMapSpec(model: TacticalMapModel, balanceLevel: number, i
     level: model.level,
     balanceLevel,
     texture: model.texture,
+    ...(model.detailTexture ? { detailTexture: model.detailTexture } : {}),
     view: model.view,
     grid: { zeroX: model.grid.zeroX, zeroZ: model.grid.zeroZ, step: model.grid.step },
     showCellSize: model.showCellSize,

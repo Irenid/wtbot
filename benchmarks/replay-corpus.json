@@ -263,6 +263,76 @@
         "trajectories": 36,
         "airTrajectories": 7
       }
+    },
+    {
+      "id": "game-2.61-zstd",
+      "category": "game-2.61",
+      "directory": "benchmarks/fixtures/replays/2b315cb70032e95f",
+      "meta": {
+        "gameVersion": "2.61.0.11",
+        "listedUserIds": [
+          "106330748",
+          "138482486",
+          "40705013",
+          "4429200",
+          "48509657",
+          "50440254",
+          "57837545",
+          "80724342",
+          "107317649",
+          "145024059",
+          "146346301",
+          "165803377",
+          "23721261",
+          "33559066",
+          "44505100",
+          "51447992"
+        ]
+      },
+      "files": [
+        {
+          "name": "0000.wrpl",
+          "bytes": 17733,
+          "sha256": "965495e38309b4cf7a2d19d1183507a1c7019ee7c8fb313420c4d834507196c6"
+        },
+        {
+          "name": "0001.wrpl",
+          "bytes": 1304391,
+          "sha256": "00577b7fa89967ad8090f84b645ed45a9099e186ebc6a1872dee77b792d861a6"
+        },
+        {
+          "name": "0002.wrpl",
+          "bytes": 17722,
+          "sha256": "20298b8a90cde971f3a3edf0dbb4341f3addfa7bd47c0f9a5428bf748a5ef01d"
+        },
+        {
+          "name": "0003.wrpl",
+          "bytes": 1639599,
+          "sha256": "a9e5516ea3e1ccb4dbb01d571f8ccf21a0d5c964db1816ee3222644fe7043479"
+        },
+        {
+          "name": "0004.wrpl",
+          "bytes": 26201,
+          "sha256": "1b0def2f83213cea519de965a224ea44710b9d9da550d54f4352ba77a34ebaf0"
+        },
+        {
+          "name": "0005.wrpl",
+          "bytes": 29879,
+          "sha256": "7ef5e0df9b69778909f4a1e8801f8be09caf75465e2fa830405271b4056cbf38"
+        }
+      ],
+      "expected": {
+        "outcome": "success",
+        "sessionIdHex": "2b315cb70032e95f",
+        "inputBytes": 3035525,
+        "eventsJsonBytes": 288857,
+        "eventsJsonSha256": "d9fe0e5954814efdcb5261d6e8a1fa692a940fa7e387eb7a16e716fb9b8a00d8",
+        "players": 16,
+        "kills": 11,
+        "chatCount": 0,
+        "trajectories": 43,
+        "airTrajectories": 9
+      }
     }
   ]
 }
