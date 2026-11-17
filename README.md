@@ -66,8 +66,8 @@ Discord bot token and an authorized warthunder.com session (`WT_COOKIE`).
    start the bot registers its slash commands on every server it is in (invite
    it with the `bot` and `applications.commands` scopes and the permissions
    View Channels, Send Messages, Embed Links, Attach Files, Read Message
-   History: `permissions=117760` in the invite link; it needs no other
-   permission, so do not give it Administrator). On each server, members with
+   History: `permissions=117760` in the invite link; optional features below
+   need additional permissions, never Administrator). On each server, members with
    Manage Server set it up themselves: `/settings battles add` (battle posts,
    one squadron's or every squadron's), `/settings scout add` (scoreboard
    screenshots),
@@ -81,6 +81,8 @@ Discord bot token and an authorized warthunder.com session (`WT_COOKIE`).
    the bot opens a command to other roles (a staff role without Manage
    Server) or closes it to some roles and channels. Anyone can add the bot
    once the Developer Portal marks it Public Bot (Bot tab).
+
+   Server nickname formatting and its `/nicknames` controls belong to rulebot.
 4. Site — `http://127.0.0.1:3000/` on the server itself, the bot dashboard —
    `/statistics`: any user name, password — `WEB_TOKEN`; the site itself needs no password. Old `/app/…` links
    redirect to the same page at the root. For network access put a reverse proxy with TLS
@@ -95,6 +97,11 @@ Discord bot token and an authorized warthunder.com session (`WT_COOKIE`).
    renewal cannot work (`[wt-cookies] The WT session cannot renew itself`);
    `/api/stats` → `wtTransport.session` shows when the current sign-in ends.
    The same VNC session passes a Cloudflare check by hand.
+
+StatShark automatically clicks the standard checkbox on a confirmed Cloudflare
+challenge page, at most twice per navigation and within the browser timeout.
+If verification still fails, the browser window is shown for a manual check.
+The application token remains in the browser.
 
 `wtbot` restarts after a crash (`restart: unless-stopped`);
 `docker compose stop` is a clean shutdown (SIGTERM). The `backup` service puts

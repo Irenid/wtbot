@@ -124,7 +124,7 @@ worker-task producers have stopped.
 | `WEB_TRUST_PROXY` | `false`/`true`, or a list of IP/CIDR and `loopback`/`linklocal`/`uniquelocal`, for `X-Forwarded-For`; Fastify 5.12 has no hop count |
 | `WTBOT_API_URL`, `WTBOT_API_TOKEN` | Vite dev proxy only (`frontend/vite.config.ts`): `/api` to the production server with Bearer, POSTs included; the bot does not read them, the token never reaches the bundle |
 | `WT_VOICE_CHANNELS`, `WT_BATTLES_CHANNEL` + `WT_CLAN_TAG`, `WT_SCOUT_CHANNEL` | imported once per value into the per-server `/settings` (`src/bot/guild-settings.ts`, table `guild_channels`), which owns them after that; a voice category stands for every voice channel in it, rooms a join-to-create bot opens there later included; a server without voice channels tracks every one the bot can view (a hidden one never: the board would show who sits in a staff room); a battles channel without a squadron gets every squadron's battles (~1,500 a day, 869–2,466 over 2026-09-24…10-11); the squadron filters publishing, not collection |
-| `WT_ANNOUNCE_ENABLED=true` | `false` — no battle posts anywhere: a dev run or the soak on a copy of the production database, whose `/settings` name real channels |
+| `WT_ANNOUNCE_ENABLED=true` | `false` — no battle or platoon posts or squadron channel renames: a dev run or the soak whose `/settings` name real channels |
 | `WT_BOT_LOCALE` | the language of servers without a `/language` choice (`src/i18n`: `en`, `ru`; any other value fails startup); unset — the server's Discord language if a catalog has it, else English (section 8); CLIs draw battle images in it |
 | `WT_COMPANION_COOKIE` | separate `companion-app.warthunder.com` session; never mix with `WT_COOKIE` |
 | `WT_BROWSER_*` (`ENABLED=true`) | Edge (Windows) or Edge/Chrome/Chromium (Linux) for addresses behind Cloudflare; `NO_SANDBOX=true` only in Docker; `WT_VNC_PASSWORD` opens VNC to its Xvfb display in Docker for a manual login or Cloudflare check |
@@ -377,12 +377,15 @@ Access:
   it starts answering 403 `cf-mitigated: challenge`, switch it to
   `fetchWtResponse()`. A clan is read at most every 2 min (10 min after a
   failure; only `force` and `freshAfter` skip the wait); 404s from 3
-  different clans pause claninfo for 1 h, and renders use stored snapshots.
+  different clans pause claninfo for 10 min, and renders use stored snapshots.
   `fetchClanMembers()` returns the whole roster or throws: its list replaces
   `clan_roster`, so a parser change keeps the member-anchor count check.
 - The browser is a normal process driven over CDP, hidden as an off-screen
   window (a persistent Playwright context and true headless mode fail
-  Cloudflare); CAPTCHAs are never solved automatically. CDP binds 127.0.0.1
+  Cloudflare). StatShark may click the standard Cloudflare checkbox on a
+  confirmed challenge page (owner, 2026-11-11), at most twice per navigation
+  within the request timeout; other challenges require manual interaction.
+  CDP binds 127.0.0.1
   with `--remote-allow-origins` pinned to it: the port drives a logged-in
   session. Stale-browser cleanup refuses short and personal Edge/Chrome
   profiles (`profileTooBroadToKill`). Platform code lives in
@@ -527,8 +530,10 @@ reads, the events do not:
 - Heatmaps and the site's battle player draw the mission's tactical map as
   the game's respawn screen shows it, built from the game client
   (`src/tactical-map/`; drawing, mission objects, air maps and cache —
-  `docs/tactical-maps.md`), plus one addition: the dashed outlines of the
-  spawn detection zones, which the game shows only near a player. Both
+  `docs/tactical-maps.md`), with dashed outlines of the spawn detection
+  zones, which the game shows only near a player. Air views also blend the
+  higher-density ground texture by its own world coordinates, feathered at
+  its edges; the distant air texture keeps the detail the game supplies. Both
   perspectives are built, and the renderer
   picks by the team's first ground positions (the scene's `map.team` →
   `map.png?team=`); squadron battles force the airfield spawn
@@ -619,7 +624,8 @@ Data:
   after a stored battle. Posts only with `WT_ANNOUNCE_ENABLED`.
 - Access (`src/bot/access.ts`): Discord's per-command permissions are the
   only gate on commands — the registered defaults (Manage Server for
-  `/settings`, `/language`, `/playerboard`; everyone for the rest) plus a
+  `/settings`, `/language`, `/playerboard`;
+  everyone for the rest) plus a
   server's Server Settings → Integrations changes (a command-level allow
   passes a member without the default permission, an app-level one does
   not). No role check in code: it would refuse the roles a server opened a
@@ -632,6 +638,8 @@ Data:
   too (per role: a second role's deny and member overwrites aside), whatever
   the bot itself sees. `/stats` shows the parsers to the application's owner
   only.
+- Server nickname formatting and `/nicknames` belong to rulebot; wtbot does
+  not request GuildMembers or change member nicknames.
 - Slash command: a file in `src/bot/commands/` (`definition(t)` in one
   language; autocomplete: `Command.autocomplete`), listed in
   `src/bot/commands/index.ts`. The bot registers the commands itself

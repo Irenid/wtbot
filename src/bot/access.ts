@@ -6,7 +6,8 @@ import type { BotText } from '../i18n/index.js'
  *
  * Commands: Discord's per-command permissions are the only gate — the
  * defaults the bot registers (`setDefaultMemberPermissions`: Manage Server
- * for /settings, /language and /playerboard, everyone for the rest) plus a
+ * for /settings, /language and /playerboard;
+ * everyone for the rest) plus a
  * server's changes in Server Settings → Integrations (roles, members,
  * channels; a command-level allow passes a member without the default
  * permission, an app-level one does not). The code adds no role check of its

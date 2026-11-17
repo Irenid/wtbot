@@ -166,8 +166,8 @@ export const config = {
    */
   battlesChannelId: (process.env['WT_BATTLES_CHANNEL'] ?? '').trim(),
   /**
-   * false — the bot posts no battles anywhere (the performance soak, a dev
-   * run on a copy of the production database, whose /settings name real channels).
+   * false — no battle or platoon posts, squadron channel renames or nickname
+   * changes (the performance soak or a dev run whose /settings name real channels).
    */
   announceEnabled: envBoolean('WT_ANNOUNCE_ENABLED', true),
   /**
