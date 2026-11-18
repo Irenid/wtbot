@@ -1,23 +1,18 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { NIGHTLY_WORK_TIME, nextDailyRun } from '../daily-schedule.js'
 import { backupDirFor, createSqliteBackup, latestBackupAt } from './db-backup.js'
 
 /**
- * Ежедневный backup SQLite для долгоживущего процесса — в Docker это
- * отдельный сервис `backup` в docker-compose.yml (тот же образ и тот же
- * volume с данными). Отдельный процесс не блокирует event loop бота: VACUUM
- * INTO многогигабайтной БД идёт минуты и синхронен.
+ * The Docker backup service uses the bot image and data volume. Its separate
+ * process keeps a synchronous VACUUM INTO from blocking the bot's event loop.
  *
- * Переменные окружения:
- *   WTBOT_BACKUP_TIME  — ЧЧ:ММ по местному времени процесса (TZ), по умолчанию 04:30;
- *   WTBOT_BACKUP_DIR   — каталог копий, по умолчанию backups рядом с БД;
- *   WTBOT_BACKUP_KEEP  — сколько последних копий хранить, по умолчанию 3.
- * Если свежей копии нет больше суток (первый запуск, простой хоста), backup
- * выполняется сразу при старте, затем — по расписанию.
+ * WTBOT_BACKUP_TIME is HH:MM in TZ and defaults to NIGHTLY_WORK_TIME.
+ * WTBOT_BACKUP_DIR defaults to backups beside the database. WTBOT_BACKUP_KEEP
+ * defaults to three copies. A missing or day-old backup is taken at startup.
  */
 
 const DAY_MS = 24 * 60 * 60_000
-/** Повтор после ошибки: не ждать сутки, но и не долбить диск. */
 const RETRY_AFTER_FAILURE_MS = 60 * 60_000
 
 export interface BackupTime {
@@ -26,9 +21,10 @@ export interface BackupTime {
 }
 
 export function parseBackupTime(value: string | undefined): BackupTime {
-  const text = (value ?? '').trim() || '04:30'
+  const text = (value ?? '').trim()
+  if (text === '') return { ...NIGHTLY_WORK_TIME }
   const match = /^([01]?\d|2[0-3]):([0-5]\d)$/u.exec(text)
-  if (match === null) throw new Error('WTBOT_BACKUP_TIME должен быть в формате ЧЧ:ММ, например 04:30')
+  if (match === null) throw new Error('WTBOT_BACKUP_TIME must be in HH:MM format')
   return { hour: Number(match[1]), minute: Number(match[2]) }
 }
 
@@ -37,20 +33,15 @@ export function parseBackupKeep(value: string | undefined): number {
   if (text === '') return 3
   const keep = Number(text)
   if (!Number.isInteger(keep) || keep < 1 || keep > 100) {
-    throw new Error('WTBOT_BACKUP_KEEP должен быть целым числом от 1 до 100')
+    throw new Error('WTBOT_BACKUP_KEEP must be an integer from 1 to 100')
   }
   return keep
 }
 
-/** Миллисекунды до ближайшего ЧЧ:ММ по местному времени (строго в будущем). */
 export function msUntilNextRun(now: Date, time: BackupTime): number {
-  const next = new Date(now)
-  next.setHours(time.hour, time.minute, 0, 0)
-  if (next.getTime() <= now.getTime()) next.setDate(next.getDate() + 1)
-  return next.getTime() - now.getTime()
+  return nextDailyRun(now, time).getTime() - now.getTime()
 }
 
-/** Нужен ли backup сразу: копий нет или самая свежая старше суток. */
 export function backupOverdue(latest: Date | null, now: Date): boolean {
   return latest === null || now.getTime() - latest.getTime() >= DAY_MS
 }
@@ -71,7 +62,7 @@ async function main(): Promise<void> {
   const stop = (signal: string) => {
     stopping = true
     if (timer !== null) clearTimeout(timer)
-    log(`получен ${signal} — останавливаюсь`)
+    log(`Received ${signal}, stopping`)
   }
   process.once('SIGTERM', () => stop('SIGTERM'))
   process.once('SIGINT', () => stop('SIGINT'))
@@ -79,7 +70,7 @@ async function main(): Promise<void> {
   const schedule = (delayMs: number) => {
     if (stopping) return
     const at = new Date(Date.now() + delayMs)
-    log(`следующий backup: ${at.toISOString()}`)
+    log(`Next backup at ${at.toISOString()}`)
     timer = setTimeout(run, delayMs)
   }
 
@@ -89,20 +80,20 @@ async function main(): Promise<void> {
     const started = Date.now()
     try {
       const backupPath = createSqliteBackup({ sourcePath: config.dbPath, outputDir, keep })
-      log(`backup создан и проверен за ${Math.round((Date.now() - started) / 1_000)} с: ${backupPath}`)
+      log(`Backup created and checked in ${Math.round((Date.now() - started) / 1_000)} s: ${backupPath}`)
       schedule(msUntilNextRun(new Date(), time))
     } catch (error) {
-      log(`backup не выполнен: ${error instanceof Error ? error.message : String(error)}`)
+      log(`Backup failed: ${error instanceof Error ? error.message : String(error)}`)
       schedule(RETRY_AFTER_FAILURE_MS)
     }
   }
 
   log(
-    `БД ${path.resolve(config.dbPath)}, копии в ${outputDir}, хранить ${keep}, ` +
-      `ежедневно в ${String(time.hour).padStart(2, '0')}:${String(time.minute).padStart(2, '0')}`,
+    `Database ${path.resolve(config.dbPath)}, copies in ${outputDir}, keeping ${keep}, ` +
+      `daily at ${String(time.hour).padStart(2, '0')}:${String(time.minute).padStart(2, '0')} local time`,
   )
   if (backupOverdue(latestBackupAt(outputDir), new Date())) {
-    log('свежей копии нет больше суток — делаю backup сейчас')
+    log('No backup from the last 24 hours, backing up now')
     run()
   } else {
     schedule(msUntilNextRun(new Date(), time))

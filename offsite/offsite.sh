@@ -7,7 +7,7 @@
 # another host and its backups go on (README: moving to another host).
 #
 # Commands: run (the default: daily at OFFSITE_TIME in TZ, or as soon after it as the container runs,
-# so a night the host was off or asleep catches up; at once while this volume has no success yet),
+# after today's checked database copy is published),
 # now, init (a new repository), snapshots, restore <empty dir>, health (the Docker healthcheck: a
 # success within 36 hours). Settings: .env.offsite (offsite/env.example).
 set -eu
@@ -57,33 +57,34 @@ backup() {
   spawn restic check --read-data-subset="$(date +%d | sed 's/^0//')/31"
 }
 
-# A failed run: the log, and once a day a message through OFFSITE_DISCORD_WEBHOOK when it is set
-# (a webhook of a staff channel).
-alert() {
-  echo "the offsite backup of $OFFSITE_NAME failed; the next try is in an hour" >&2
-  [ -n "${OFFSITE_DISCORD_WEBHOOK:-}" ] || return 0
-  [ "$(cat "$state/last-alert" 2>/dev/null || true)" != "$(date +%F)" ] || return 0
-  date +%F >"$state/last-alert"
-  wget -q -O /dev/null --header 'Content-Type: application/json' \
-    --post-data "{\"content\":\"⚠️ The offsite backup of $OFFSITE_NAME failed. Logs: docker compose logs offsite\"}" \
-    "$OFFSITE_DISCORD_WEBHOOK" || echo 'the Discord alert failed too' >&2
+has_todays_db_copy() {
+  [ -n "${OFFSITE_DB_COPIES:-}" ] || return 0
+  # The backup service publishes the final name only after quick_check succeeds.
+  # shellcheck disable=SC2086 # OFFSITE_DB_COPIES is a glob.
+  for copy in /project/$OFFSITE_DB_COPIES; do
+    [ -s "$copy" ] && [ "$(date -r "$copy" +%F)" = "$1" ] && return 0
+  done
+  return 1
 }
 
 run() {
-  at=$((1$(printf %s "${OFFSITE_TIME:-05:30}" | tr -d :) - 10000))
+  at=$((1$(printf %s "${OFFSITE_TIME:-01:30}" | tr -d :) - 10000))
   while :; do
-    today=$(date +%F)
+    clock=$(date '+%F %H%M')
+    today=${clock% *}
+    hhmm=${clock#* }
     last=$(cat "$stamp" 2>/dev/null || true)
-    if [ -z "$last" ] || { [ "$last" != "$today" ] && [ $((1$(date +%H%M) - 10000)) -ge "$at" ]; }; then
+    if { [ -z "$last" ] || { [ "$last" != "$today" ] && [ $((1$hhmm - 10000)) -ge "$at" ]; }; } && has_todays_db_copy "$today"; then
       if backup; then
         echo "$today" >"$stamp"
       else
-        alert
+        echo "the offsite backup of $OFFSITE_NAME failed; the next try is in an hour" >&2
         spawn sleep 3600 || true
         continue
       fi
     fi
-    spawn sleep 600 || true
+    # Wake at the next minute even if the container started mid-minute.
+    spawn sleep "$((160 - 1$(date +%S)))" || true
   done
 }
 

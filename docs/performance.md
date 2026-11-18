@@ -28,10 +28,11 @@ reservation stays opt-in: a 15-minute live run did not prove an RSS plateau.
 | `WT_WORKER_BACKGROUND_RESERVE` | `1` | a slot for interactive work |
 | `WT_INGEST_CONCURRENCY` | `8` | AIMD upper bound |
 | `WT_REPLAY_PROCESS_BUDGET_MB` | `384` | hard limit for replay buffers |
-| `WT_INGEST_PIPELINE_ENABLED` | `true` | download → ready → parse |
 | `WT_INGEST_ADAPTIVE_ENABLED` | `true` | on after a live A/B |
-| `WT_REPLAY_EXACT_RESERVATION_ENABLED` | `false` | until an RSS plateau is proven |
+| `WT_REPLAY_EXACT_RESERVATION_ENABLED` | `false` | use worst-case admission for single-part reads without cache locks |
 | Parallel replay parts (`DEFAULT_REPLAY_FETCH_CONCURRENCY`) | `2` | CDN and RSS balance |
+
+Multipart downloads acquire one bounded process reservation before holding any parts. Within that reservation, cache sizes and validated `Content-Length` bound individual reads. Completed parts release unused capacity. Single parts also acquire memory before taking a cache lock. Unknown-size CDN bodies stream through a bounded temporary file to avoid keeping both chunks and a contiguous copy in memory.
 
 ## Done
 
@@ -40,9 +41,9 @@ reservation stays opt-in: a 15-minute live run did not prove an RSS plateau.
 - `BitReader` reads values without a temporary `Buffer` per bit or byte.
 - GMSync: a reusable RLE buffer, an exact-size XOR patch, packed RLE writes.
 - The MPI dispatcher and trajectory thinning create no extra objects.
-- Parse profile: header/results, ECS, events, normalize, transform with blob
-  compression (the log still says `transform+gzip`, though since October 2026
-  the blob is columnar and zstd-19).
+- The parse profile includes header/results, ECS, events, normalization and
+  the transform. The `transform+gzip` field includes zstd compression of the
+  events blob.
 - Bounds checks, decompression limits and delta history are kept.
 
 Fixture `large-mixed-air` (11.81 MiB), 1 worker, 10 warm runs:
@@ -57,13 +58,23 @@ saturated: rewriting it now brings nothing end to end.
 
 ### Ingest pipeline
 
-- A tick (every `TICK_MS`, 20 s; a `discovered` event wakes it at once) takes
-  up to `BATCH_MULTIPLIER` (2) × concurrency pending items: newest first,
-  every 8th sweep oldest first.
+- The staged runner refills its candidate window from SQLite at low water.
+  It keeps a session ID claimed through parsing and persistence, and an
+  idle downloader takes its next candidate while those stages run.
+  Recent discoveries get the next start slot. Waiting archive candidates
+  get a turn after at most seven live starts.
 - Producers start downloads ≥ `PAUSE_MS` (500 ms) apart into a ready queue
   bounded by count and bytes (`READY_QUEUE_*` hysteresis: 4/2 replays,
   256/128 MiB); up to 4 consumers hand them to worker `parse-battle`, then to
   the serialized `persist-ingested-battle`.
+- Adaptive staged ingest starts with up to four active downloaders. It
+  adds one slot after repeated samples with ready candidates, a saturated
+  download window, and an idle CDN request slot. The configured concurrency,
+  replay byte budget, ready queue and SQLite pressure bound growth.
+- A staged download that receives 429 releases its slot and retries via
+  SQLite backoff. The shared CDN queue and new download starts observe
+  `Retry-After`. Ready replays can continue through parse and persistence.
+  The legacy runner still uses finite sweeps.
 
 ### Replay memory and priority
 
@@ -74,6 +85,19 @@ saturated: rewriting it now brings nothing end to end.
   fallback.
 - An interactive request raises the priority of an already queued shared
   download on the fly.
+- Downloads, probes and redirect hops share a paced CDN queue. Adaptive
+  admission starts at 2 requests/s and sets the pace from request feedback.
+  The 150 ms fixed interval applies when adaptive admission is disabled.
+  Successful windows with requests waiting for a slot increase the rate
+  by 0.5 requests/s at startup and up to 90% of the last throttled rate.
+  Near that rate, the queue probes
+  with 0.15 requests/s steps every 90 seconds of healthy traffic. HTTP 429
+  cuts the sending rate by 25% once per group of in-flight requests. The
+  queue honors `Retry-After` and backs off across parts on repeated 429s.
+  `[ingest:metrics]` shows attempts, 429s, the request interval and cooldown.
+- `WT_REPLAY_RATE_LIMIT_PER_IP` paces each configured egress and applies its
+  429 cooldown locally. The shared queue paces the aggregate traffic and
+  observes a CDN-wide 503 `Retry-After`.
 - The replay byte budget is released after parsing, an error and a cancel.
 
 ### SQLite and the main thread
@@ -140,8 +164,14 @@ tail is the replay upload (`PART_UPLOAD_GRACE_MS`), not the bot.
 
 ## Bottlenecks
 
-1. **CDN and network.** On 429 AIMD reliably drops the actual concurrency to
-   2; the ready and worker queues are nearly empty, CPU is not saturated.
+1. **CDN and network.** The shared request queue reduces the request rate
+   after a 429. Ingest reduces replay concurrency when repeated 429s
+   escalate the fallback cooldown (`SUSTAINED_BACKOFF_MS`), preserving enough
+   downloads in flight to cover ordinary CDN latency. Archived reparses skip
+   the tail probe when the listed parts already prove that the results are final.
+   Concurrent parts from the same replay directory briefly share the first
+   CDN redirect lookup, then download in parallel. A slow lookup releases
+   waiting parts to use their listing URLs.
 2. **RSS breakdown.** Process RSS mixes worker isolates, replay buffers, SQLite
    mmap and page cache, native allocations: a slope is not a leak until it is
    broken down by component.
@@ -176,7 +206,7 @@ remaining hot phase.
 ## Gates
 
 Offline — `npm run verify`, `npm run build`, `npm run verify:workers:dist`
-(baseline — AGENTS.md, section 10). A live run only with
+(baseline — AGENTS.md, section 4). A live run only with
 `WT_ANNOUNCE_ENABLED=false` and web on loopback.
 
 | Metric | Gate |
@@ -194,7 +224,6 @@ Offline — `npm run verify`, `npm run build`, `npm run verify:workers:dist`
 
 | Problem | Action |
 | --- | --- |
-| Pipeline regression | `WT_INGEST_PIPELINE_ENABLED=false` |
 | AIMD regression | `WT_INGEST_ADAPTIVE_ENABLED=false` |
 | RSS growth | `WT_REPLAY_EXACT_RESERVATION_ENABLED=false` |
 | Worker pressure | lower `WT_INGEST_CONCURRENCY` |

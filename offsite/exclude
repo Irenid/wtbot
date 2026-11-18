@@ -6,14 +6,18 @@
 /project/frontend/dist
 /project/coverage
 /project/.idea
+/project/.tmp
 /project/.tmpcheck
-# The live database and its lock: backups/ holds the nightly checked copies (the `backup` service).
+# The live database, its lock and the inter-service socket: backups/ holds the nightly checked copies (the `backup` service).
 /project/data/wtbot.db
 /project/data/wtbot.db-*
 /project/data/wtbot.db.*
+/project/data/.wtbot-parsers.sock
+/project/backups/.wtbot-backup-*
 # Caches the bot fills again, and an old copy folder.
 /project/data/replays
 /project/data/battles
 /project/data/backups
-# The browser profile is not moved (README, «Production in Docker»): a new host signs in to Gaijin again.
+# Browser profiles are not moved (README, "Production in Docker"): a new host signs in to Gaijin again.
 /project/data/wt-browser-profile
+/project/data/wt-browser-bot-profile

@@ -6,19 +6,19 @@ import test from 'node:test'
 import { latestBackupAt } from './db-backup.js'
 import { backupOverdue, msUntilNextRun, parseBackupKeep, parseBackupTime } from './db-backup-schedule.js'
 
-test('время backup: формат ЧЧ:ММ, значение по умолчанию и ошибки', () => {
-  assert.deepEqual(parseBackupTime(undefined), { hour: 4, minute: 30 })
+test('backs up at 01:30 by default and validates time and retention overrides', () => {
+  assert.deepEqual(parseBackupTime(undefined), { hour: 1, minute: 30 })
   assert.deepEqual(parseBackupTime(' 3:05 '), { hour: 3, minute: 5 })
   assert.deepEqual(parseBackupTime('23:59'), { hour: 23, minute: 59 })
-  for (const bad of ['24:00', '12:60', '4', 'ночью']) {
-    assert.throws(() => parseBackupTime(bad), /ЧЧ:ММ/, bad)
+  for (const bad of ['24:00', '12:60', '4', 'overnight']) {
+    assert.throws(() => parseBackupTime(bad), /HH:MM/, bad)
   }
   assert.equal(parseBackupKeep(undefined), 3)
   assert.equal(parseBackupKeep('7'), 7)
-  assert.throws(() => parseBackupKeep('0'), /от 1 до 100/)
+  assert.throws(() => parseBackupKeep('0'), /from 1 to 100/)
 })
 
-test('следующий запуск всегда в будущем и не дальше суток', () => {
+test('schedules the next future occurrence of an overridden time', () => {
   const time = { hour: 4, minute: 30 }
   const before = new Date(2026, 8, 28, 3, 0, 0)
   assert.equal(msUntilNextRun(before, time), 90 * 60_000)
@@ -28,7 +28,7 @@ test('следующий запуск всегда в будущем и не д�
   assert.equal(msUntilNextRun(after, time), 23.5 * 60 * 60_000)
 })
 
-test('просроченный backup определяется по самой свежей копии', () => {
+test('determines whether the latest published backup is overdue', () => {
   const root = mkdtempSync(path.join(tmpdir(), 'wtbot-backup-schedule-'))
   try {
     assert.equal(latestBackupAt(path.join(root, 'missing')), null)
