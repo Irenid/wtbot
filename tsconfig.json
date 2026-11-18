@@ -1,43 +1,29 @@
 {
-  // Visit https://aka.ms/tsconfig to read more about this file
   "compilerOptions": {
-    // File Layout
-     "rootDir": "./src",
-     "outDir": "./dist",
+    "rootDir": "./src",
+    "outDir": "./dist",
 
-    // Environment Settings
-    // See also https://aka.ms/tsconfig/module
     "module": "nodenext",
     "target": "esnext",
-//    "types": [],
-    // For nodejs:
-     "lib": ["esnext"],
-     "types": ["node"],
-    // and npm install -D @types/node
+    "lib": ["esnext"],
+    "types": ["node"],
 
-    // Other Outputs
     "sourceMap": true,
     "declaration": true,
     "declarationMap": true,
 
-    // Stricter Typechecking Options
+    "strict": true,
     "noUncheckedIndexedAccess": true,
     "exactOptionalPropertyTypes": true,
-
-    // Style Options
-     "noImplicitReturns": true,
-     "noImplicitOverride": true,
-     "noUnusedLocals": true,
-     "noUnusedParameters": true,
-     "noFallthroughCasesInSwitch": true,
-     "noPropertyAccessFromIndexSignature": true,
-     "noImplicitAny": true,
-     "strictNullChecks": true,
-     "forceConsistentCasingInFileNames": true,
-
-
-    // Recommended Options
-    "strict": true,
+    "noImplicitAny": true,
+    "strictNullChecks": true,
+    "noImplicitReturns": true,
+    "noImplicitOverride": true,
+    "noUnusedLocals": true,
+    "noUnusedParameters": true,
+    "noFallthroughCasesInSwitch": true,
+    "noPropertyAccessFromIndexSignature": true,
+    "forceConsistentCasingInFileNames": true,
     "verbatimModuleSyntax": true,
     "isolatedModules": true,
     "noUncheckedSideEffectImports": true,
@@ -45,10 +31,7 @@
     "skipLibCheck": true,
     "esModuleInterop": true
   },
-  // Полная проверка типов, включая тесты (npm run typecheck). Сборку в dist/
-  // без тестов делает tsconfig.build.json (npm run build).
+  // Full type-check including tests (npm run typecheck). Production dist/ build uses tsconfig.build.json.
   "include": ["src/**/*"],
-  "exclude": ["node_modules","dist"]
+  "exclude": ["node_modules", "dist"]
 }
-
-

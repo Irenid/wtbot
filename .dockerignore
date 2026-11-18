@@ -24,12 +24,14 @@ frontend/dist/
 .vscode/
 .claude/
 .agents/
-.codebase-memory/
+.tmp/
 .tmpcheck/
 coverage/
 
-# Не нужно для запуска: корпус реплеев для бенчмарков, макеты редизайна, заметки.
+# Not needed to build or run the image: benchmark corpus, local analysis output, docs and scripts.
 benchmarks/
-Редизайн игрового портала/
-frontend/design/
+docs/
+offsite/
+output/
+tools/
 *.md
