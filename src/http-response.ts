@@ -1,7 +1,14 @@
+import { mkdir, mkdtemp, open, readFile, rm } from 'node:fs/promises'
+import path from 'node:path'
 import { setImmediate as yieldImmediate } from 'node:timers/promises'
 
 /** Reads a fetch Response as a stream and cuts it off before it allocates too much RAM. */
-export async function readResponseBuffer(response: Response, maxBytes: number, label: string): Promise<Buffer> {
+export async function readResponseBuffer(
+  response: Response,
+  maxBytes: number,
+  label: string,
+  options: { spoolUnknownLengthIn?: string } = {},
+): Promise<Buffer> {
   const declaredHeader = response.headers.get('content-length')
   const declared = Number(declaredHeader)
   if (declaredHeader !== null && Number.isFinite(declared) && declared > maxBytes) {
@@ -18,6 +25,9 @@ export async function readResponseBuffer(response: Response, maxBytes: number, l
     return readKnownLengthBody(response, declared, label)
   }
   if (!response.body) return Buffer.alloc(0)
+  if (options.spoolUnknownLengthIn !== undefined) {
+    return readUnknownLengthThroughFile(response.body, maxBytes, label, options.spoolUnknownLengthIn)
+  }
 
   const reader = response.body.getReader()
   const chunks: Uint8Array[] = []
@@ -52,6 +62,47 @@ export async function readResponseBuffer(response: Response, maxBytes: number, l
     }
   }
   return result
+}
+
+async function readUnknownLengthThroughFile(
+  body: ReadableStream<Uint8Array>,
+  maxBytes: number,
+  label: string,
+  directory: string,
+): Promise<Buffer> {
+  const reader = body.getReader()
+  let scratch: string | undefined
+  try {
+    await mkdir(directory, { recursive: true })
+    scratch = await mkdtemp(path.join(directory, '.response-'))
+    const file = path.join(scratch, 'body')
+    const handle = await open(file, 'wx')
+    try {
+      let total = 0
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > maxBytes) throw new Error(`${label}: the response is over the ${maxBytes}-byte limit`)
+        // Finish each disk write before pulling another chunk; there is no list of buffers to concatenate.
+        let written = 0
+        while (written < value.byteLength) {
+          const result = await handle.write(value, written, value.byteLength - written)
+          if (result.bytesWritten === 0) throw new Error(`${label}: temporary write made no progress`)
+          written += result.bytesWritten
+        }
+      }
+    } finally {
+      await handle.close()
+    }
+    return await readFile(file)
+  } catch (error) {
+    await reader.cancel().catch(() => undefined)
+    throw error
+  } finally {
+    reader.releaseLock()
+    if (scratch !== undefined) await rm(scratch, { recursive: true, force: true })
+  }
 }
 
 async function readKnownLengthBody(

@@ -238,9 +238,8 @@ async function warnSessionNotRenewed(result: 'signed-out' | 'failed'): Promise<v
 
 /**
  * One Gaijin sign-in at a time, shared by the schedule and refreshWtSession.
- * After a success the next waits SESSION_RENEW_MIN_INTERVAL_MS, after a
- * failure SESSION_RENEW_RETRY_MS; "signed-out" and "signing-in" cost no
- * request (renewWtSessionThroughGaijin), so they wait for nothing.
+ * The transport backs off after success or failure. The browser handles the
+ * retry timing for a signed-out profile or a sign-in in progress.
  */
 function renewSession(reason: string): Promise<WtSignInRenewal | 'skipped'> {
   if (renewalTail !== null) return renewalTail
@@ -309,8 +308,7 @@ export async function renewWtSessionIfDue(): Promise<WtSignInRenewal | 'skipped'
 }
 
 /**
- * Restores the session after an application-level sign of its loss (the
- * Replay API answers HTTP 200 with an empty list): a new Gaijin sign-in, the
+ * Restores the session after a Replay API auth error or an empty list: a new Gaijin sign-in, the
  * browser's own session, a refresh through the browser carrying the session,
  * or the session route moved to the browser. Parallel consumers share one
  * attempt, and repeated failures do not run the browser every 20 seconds.
@@ -547,6 +545,7 @@ export async function fetchWtResponse(
   const session = SESSION_ROUTES.has(route)
   let rateAttempt = 0
   let networkFallback = false
+  let sessionRetried = false
   for (;;) {
     const viaBrowser = networkFallback || useBrowserTransport(route)
     await transportDeps.waitSlot()
@@ -585,7 +584,10 @@ export async function fetchWtResponse(
       throw new WtRequestError(429, false, `${label}: HTTP 429 after ${RATE_LIMIT_RETRIES + 1} attempts`)
     }
 
-    if (response.status === 401 || response.status === 403) {
+    const finalUrl = session && response.ok ? URL.parse(response.url) : null
+    const redirectedToLogin = finalUrl?.origin === GAIJIN_ORIGIN
+      || (finalUrl?.origin === WT_ORIGIN && /\/login\/?$/i.test(finalUrl.pathname))
+    if (response.status === 401 || response.status === 403 || redirectedToLogin) {
       const cloudflareChallenge = response.status === 403 && isCloudflareChallenge(response)
       await response.body?.cancel().catch(() => undefined)
       if (cloudflareChallenge && !viaBrowser && transportDeps.browserEnabled()) {
@@ -600,10 +602,15 @@ export async function fetchWtResponse(
           `${label}: HTTP 403, Cloudflare asks for a check that could not be passed`,
         )
       }
+      const refusal = redirectedToLogin ? 'redirected to sign-in' : `HTTP ${response.status}`
+      if (session && !sessionRetried) {
+        sessionRetried = true
+        if (await refreshWtSession(`Replay API refused the session (${refusal})`)) continue
+      }
       throw new WtRequestError(
-        response.status,
+        redirectedToLogin ? 401 : response.status,
         false,
-        `${label}: HTTP ${response.status}, the WT session expired or access is denied`,
+        `${label}: ${refusal}, the WT session expired or access is denied`,
       )
     }
 

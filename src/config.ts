@@ -123,7 +123,7 @@ export const config = {
    * запятую). Пусто — только структурные проверки URL из Replay API.
    */
   replayHosts: envCsvUnique('WT_REPLAY_HOSTS'),
-  /** Весь трафик warthunder.com идёт через настоящий Edge: Cloudflare не пропускает Node-fetch. */
+  /** Direct requests by default; Edge/Chromium starts on demand for Cloudflare-challenged routes and WT session renewal. */
   wtBrowserEnabled: envBoolean('WT_BROWSER_ENABLED', true),
   /**
    * Прятать окно Edge. Настоящий headless Cloudflare не пропускает, поэтому

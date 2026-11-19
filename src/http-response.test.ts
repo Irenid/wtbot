@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtemp, readdir, rm } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import { readResponseBuffer } from './http-response.js'
 
@@ -44,4 +47,20 @@ test('readResponseBuffer checks Content-Length before reading the body', async (
     readResponseBuffer(responseOf(['abc'], { 'content-length': '3' }), 2, 'large'),
     /Content-Length 3 is over the 2-byte limit/,
   )
+})
+
+test('a spooled body keeps its bytes and removes the temporary file', async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'wtbot-body-spool-'))
+  try {
+    const options = { spoolUnknownLengthIn: dir }
+    assert.equal((await readResponseBuffer(responseOf(['ab', 'cde', 'f'], {}), 6, 'body', options)).toString(), 'abcdef')
+    assert.deepEqual(await readdir(dir), [])
+    await assert.rejects(
+      readResponseBuffer(responseOf(['ab', 'cde', 'f'], {}), 5, 'body', options),
+      /response is over the 5-byte limit/,
+    )
+    assert.deepEqual(await readdir(dir), [])
+  } finally {
+    await rm(dir, { recursive: true, force: true })
+  }
 })

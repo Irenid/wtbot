@@ -10,11 +10,11 @@
  *   the WT_COOKIE seed's after 14 days), identity_sid rotates in responses,
  *   and anonymous visitors get identity_sid alone;
  * - the site signs in again through Gaijin's SSO: its page script
- *   (login.gaijin.net/gsea/gsea.js) asks `api/gsea/fetch` with the page's
+ *   (login.gaijin.net/gsea/gsea.js) posts to `api/gsea/v2/fetch` with the page's
  *   queryContext as `q`, gets the Gaijin session's refresh token `rt` and
  *   opens /extLogin?refresh_token=<rt>. The bot's Chromium blocks that
  *   cross-site request's cookies as third-party, so the bot sends it itself
- *   from the browser context (gseaFetchUrl); the reLogin and sso/login pages
+ *   from the browser context; the reLogin and sso/login pages
  *   are no way round: signed in, the first asks for the password again ("your
  *   session has expired") and the second for a click on the account;
  * - the same script (login.gaijin.net/gsea/gsea.js) compares that answer with
@@ -23,7 +23,9 @@
  *   end its own session, so the browser never sends it (isSiteLogout).
  */
 
-export const GAIJIN_ORIGIN = 'https://login.gaijin.net'
+const GAIJIN_HOST = 'login.gaijin.net'
+export const GAIJIN_ORIGIN = `https://${GAIJIN_HOST}`
+export const GSEA_FETCH_URL = `${GAIJIN_ORIGIN}/api/gsea/v2/fetch`
 const SITE_ORIGIN = 'https://warthunder.com'
 
 /**
@@ -40,13 +42,33 @@ const PAGE_UID = /\buid:\s*'([^'\s]{0,64})'/
 
 /** gsea.js's request ids are UUIDs; its tokens are URL-safe. */
 const REFRESH_TOKEN = /^[\w.~+/=-]{8,4096}$/
-const GSEA_ANSWER = /^window\.postMessage\((\{.*\})\s*,\s*"[^"]*"\);?$/s
 
-export type GseaSession = { signedIn: true, refreshToken: string } | { signedIn: false }
+export type GseaSession = { signedIn: true, accountId: string, refreshToken: string } | { signedIn: false }
 
 interface CookieValue {
   name: string
   value: string
+}
+
+interface ScopedCookie extends CookieValue {
+  domain: string
+  path: string
+  secure: boolean
+}
+
+/**
+ * GSEA may receive two identity_sid cookies from the login.gaijin.net profile.
+ * When the secure domain scope has the complete sign-in, keep its SID and omit
+ * the insecure host-only copy with the same path.
+ */
+export function gaijinRenewalCookies<T extends ScopedCookie>(cookies: readonly T[]): readonly T[] {
+  const domainCookies = cookies.filter(({ domain, path, secure }) => domain === `.${GAIJIN_HOST}` && path === '/' && secure)
+  if (!isSignedInSession(domainCookies) || !domainCookies.some(({ name, value }) => name === 'identity_sid' && value !== '')) {
+    return cookies
+  }
+  return cookies.filter(({ name, domain, path, secure }) =>
+    !(name === 'identity_sid' && domain === GAIJIN_HOST && path === '/' && !secure)
+  )
 }
 
 /** warthunder.com's sign-out address (any language prefix). */
@@ -56,36 +78,37 @@ export function isSiteLogout(url: URL): boolean {
 }
 
 /**
- * gsea.js's session request (`fetch`, apiVersion 1) as the site's page sends
+ * gsea.js's v2 JSON session request as the site's page sends
  * it: `q` — the page's queryContext in gsea.js's base64 (`+/=` → `._-`); with
  * it the answer carries the refresh token.
  */
-export function gseaFetchUrl(queryContext: string, requestId: string): string {
+export function gseaFetchBody(queryContext: string): { q: string } {
   const q = Buffer.from(queryContext, 'latin1').toString('base64')
     .replaceAll('+', '.').replaceAll('/', '_').replaceAll('=', '-')
-  return `${GAIJIN_ORIGIN}/api/gsea/fetch?${new URLSearchParams({ q, $reqID: requestId, origin: SITE_ORIGIN })}`
+  return { q }
 }
 
 /**
- * The answer of gseaFetchUrl, a `window.postMessage({...}, origin)` script:
- * a session with its refresh token, no session, or null for anything else
- * (an unknown format must not read as "signed out").
+ * GSEA v2 returns a JSON envelope. Only an explicit no_session error
+ * means the browser is signed out. Temporary and unknown errors can retry.
  */
-export function gseaSessionFromScript(body: string): GseaSession | null {
-  const json = GSEA_ANSWER.exec(body.trim())?.[1]
-  if (json === undefined) return null
+export function gseaSessionFromJson(body: string): GseaSession | null {
   let data: unknown
   try {
-    data = JSON.parse(json)
+    data = JSON.parse(body)
   } catch {
     return null
   }
-  if (typeof data !== 'object' || data === null || (data as { gsea?: unknown }).gsea !== true) return null
-  const payload = (data as { payload?: unknown }).payload
+  if (typeof data !== 'object' || data === null) return null
+  const { status: envelopeStatus, payload } = data as { status?: unknown, payload?: unknown }
+  if (envelopeStatus !== 'OK') return null
   if (typeof payload !== 'object' || payload === null) return null
-  const { status, uid, rt } = payload as { status?: unknown, uid?: unknown, rt?: unknown }
-  if (status !== 'ok' || typeof uid !== 'string' || uid === '') return { signedIn: false }
-  return typeof rt === 'string' && REFRESH_TOKEN.test(rt) ? { signedIn: true, refreshToken: rt } : null
+  const { status, uid, rt, errors } = payload as { status?: unknown, uid?: unknown, rt?: unknown, errors?: unknown }
+  if (status !== 'ok') {
+    return Array.isArray(errors) && errors.some(error => error?.error === 'no_session') ? { signedIn: false } : null
+  }
+  if (typeof uid !== 'string' || uid === '') return null
+  return typeof rt === 'string' && REFRESH_TOKEN.test(rt) ? { signedIn: true, accountId: uid, refreshToken: rt } : null
 }
 
 /** The site's own sign-in step after GSEA (GSEA_init's 'change' handler). */
@@ -108,10 +131,8 @@ export function reLoginUrlFromHtml(html: string): string | null {
 
 /**
  * The account id a warthunder.com page was rendered for: '' — anonymous,
- * null — the page has no GSEA_init. The site's own script signs in again
- * whenever the SSO's account differs from this one, so a page rendered for a
- * signed-in visitor must name its account (inferred from that script on
- * 2026-10-13, not yet seen signed in).
+ * null — the page has no account marker. The signed-in page names the same
+ * account as the GSEA response (verified 2026-12-03).
  */
 export function pageAccountId(html: string): string | null {
   return PAGE_UID.exec(html)?.[1] ?? null

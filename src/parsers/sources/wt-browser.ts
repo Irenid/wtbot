@@ -1,5 +1,5 @@
 import { spawn, type ChildProcess } from 'node:child_process'
-import { createHash, randomUUID } from 'node:crypto'
+import { createHash } from 'node:crypto'
 import { createServer } from 'node:net'
 import { access, readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
@@ -24,14 +24,18 @@ import {
 } from './wt-challenge.js'
 import {
   extLoginUrl,
+  gaijinRenewalCookies,
   GAIJIN_ORIGIN,
-  gseaFetchUrl,
-  gseaSessionFromScript,
+  GSEA_FETCH_URL,
+  gseaFetchBody,
+  gseaSessionFromJson,
   isSignedInSession,
   isSiteLogout,
   pageAccountId,
   sessionToken,
+  type GseaSession,
 } from './wt-sign-in.js'
+import { finishGaijinLogin, isGaijinVerificationPage, recoverGaijinLogin } from './wt-gaijin-login.js'
 import {
   browserExecutableCandidates,
   browserSpawnArgs,
@@ -71,8 +75,10 @@ const CLOSE_WAIT_MS = 5_000
 const ENDPOINT_FILE = 'wtbot-cdp.json'
 /** Попытки одного запроса: две на транспортные сбои плюс одна после проверки. */
 const MAX_REQUEST_ATTEMPTS = 3
-/** The GSEA answer is a ~1 KiB script. */
+/** The GSEA answer is a small JSON envelope. */
 const GSEA_ANSWER_MAX_BYTES = 64 * 1024
+/** Recheck an unchanged profile after a no_session reply, without polling Gaijin on each replay request. */
+const GAIJIN_NO_SESSION_RETRY_MS = 30 * 60_000
 /**
  * How long the renewal leaves a login.gaijin.net tab of the shared context
  * alone: a visit rotates the Gaijin cookies under a person's form (password,
@@ -144,8 +150,8 @@ let sessionCarrierProbe: () => boolean = () => true
 let stashedBrowserSession: WtCookieValue[] | null = null
 let sessionPrepareTail: Promise<void> = Promise.resolve()
 let renewalTail: Promise<WtSignInRenewal> | null = null
-/** sha256 of the login.gaijin.net cookies a visit found signed out; a sign-in through VNC changes them. */
-let signedOutGaijinCookies: string | null = null
+/** A sign-in through VNC changes the fingerprint and skips this wait. */
+let signedOutGaijinCookies: { fingerprint: string; retryAt: number } | null = null
 /** When a login.gaijin.net tab of the shared context was first seen (SIGN_IN_PAGE_WAIT_MS). */
 let gaijinPageSeenAt: number | null = null
 let lastClearanceAt = 0
@@ -708,15 +714,13 @@ export async function adoptBrowserSession(): Promise<boolean> {
 export type WtSignInRenewal = 'renewed' | 'signed-out' | 'signing-in' | 'failed'
 
 /**
- * Signs warthunder.com in again through the Gaijin sign-in that the bot's
- * browser keeps (one manual sign-in at login.gaijin.net through VNC), the way
- * the site's gsea.js does (wt-sign-in.ts): the Gaijin session's refresh token,
- * then /extLogin. It runs in an isolated context with copies of the browser's
- * login.gaijin.net cookies: warthunder.com cookies of the shared context (the
+ * Renews the War Thunder sign-in through the bot browser's Gaijin session.
+ * The refresh token and /extLogin exchange run in an isolated context with
+ * copies of the browser's login.gaijin.net cookies. The WT cookies (the
  * jar's copy, a VNC session) take no part, and the new session goes only to
  * the jar. `prepareVisit` reserves a request slot (the visit ends on
- * warthunder.com) and returns the page's queryContext. "signed-out" costs no
- * request while the Gaijin cookies are those a visit already found signed out.
+ * warthunder.com) and returns the page's queryContext. An unchanged Gaijin
+ * profile that returned no_session is rechecked after GAIJIN_NO_SESSION_RETRY_MS.
  */
 export function renewWtSessionThroughGaijin(
   reason: string,
@@ -738,7 +742,7 @@ async function renewOnce(reason: string, prepareVisit: () => Promise<string>): P
   } catch {
     return 'failed'
   }
-  if (current.context.pages().some((page) => safeUrl(page.url())?.origin === GAIJIN_ORIGIN)) {
+  if (current.context.pages().some((page) => safeUrl(page.url())?.origin === GAIJIN_ORIGIN && !isGaijinVerificationPage(page))) {
     if (gaijinPageSeenAt === null) {
       gaijinPageSeenAt = Date.now()
       console.log(`[wt-browser] A login.gaijin.net tab is open in the bot's browser: the renewal waits up to ${SIGN_IN_PAGE_WAIT_MS / 60_000} min for the sign-in to finish`)
@@ -747,41 +751,53 @@ async function renewOnce(reason: string, prepareVisit: () => Promise<string>): P
   } else {
     gaijinPageSeenAt = null
   }
-  const gaijin = await current.context.cookies(GAIJIN_ORIGIN).catch(() => null)
+  const gaijin = await current.context.cookies(GSEA_FETCH_URL).catch(() => null)
   if (gaijin === null) return 'failed'
-  // Nobody has opened login.gaijin.net in this browser yet.
-  if (gaijin.length === 0) return 'signed-out'
-  const fingerprint = cookieFingerprint(gaijin)
-  if (fingerprint === signedOutGaijinCookies) return 'signed-out'
+  let fingerprint = cookieFingerprint(gaijin)
+  if (signedOutGaijinCookies?.fingerprint === fingerprint && Date.now() < signedOutGaijinCookies.retryAt) {
+    return 'signed-out'
+  }
 
   let isolated: BrowserContext | null = null
   try {
-    const target = await prepareVisit()
+    let target = await prepareVisit()
     // The deadline starts with the visit: the request slot may wait out a 429.
-    const started = Date.now()
+    let started = Date.now()
     isolated = await current.browser.newContext()
     isolated.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS)
     await isolated.route('**/*', async (route) => {
       await (blockedOnSignIn(route.request()) ? route.abort() : route.continue()).catch(() => undefined)
     })
-    await isolated.addCookies(gaijin)
-    // gsea.js's own request, first-party here: on the site the bot's Chromium hides the Gaijin session from it.
-    const answer = await isolated.request.get(gseaFetchUrl(target, randomUUID()), {
-      headers: { referer: `${WT_ORIGIN}/` },
-      timeout: NAVIGATION_TIMEOUT_MS,
-      maxRedirects: 0,
-    })
-    const body = answer.ok() ? await answer.body() : null
-    const session = body === null || body.length > GSEA_ANSWER_MAX_BYTES ? null : gseaSessionFromScript(body.toString('utf8'))
-
-    let outcome: WtSignInRenewal = session?.signedIn === false ? 'signed-out' : 'failed'
-    let note = session === null ? `; GSEA answered HTTP ${answer.status()} without a session` : ''
-    const page = await isolated.newPage()
-    if (session?.signedIn === true) {
-      await page.goto(extLoginUrl(session.refreshToken), { waitUntil: 'domcontentloaded' }).catch(() => undefined)
+    let session = await lookupGaijinSession(isolated, target, gaijin, reason)
+    if (session?.signedIn === false) {
+      const recovered = await recoverGaijinLogin(current.context, profileDir(), gaijin)
+      if (recovered !== null) {
+        fingerprint = cookieFingerprint(recovered)
+        target = await prepareVisit()
+        started = Date.now()
+        await isolated.clearCookies()
+        session = await lookupGaijinSession(isolated, target, recovered, reason)
+      }
     }
+    if (session === null) return 'failed'
+    if (!session.signedIn) {
+      if (signedOutGaijinCookies?.fingerprint !== fingerprint) {
+        console.warn(`[wt-browser] Gaijin reports no session (no_session, ${reason})`)
+      }
+      signedOutGaijinCookies = { fingerprint, retryAt: Date.now() + GAIJIN_NO_SESSION_RETRY_MS }
+      return 'signed-out'
+    }
+
+    signedOutGaijinCookies = null
+    await finishGaijinLogin()
+    // GSEA may rotate Gaijin's session before the War Thunder sign-in.
+    await mirrorGaijinCookies(current.context, isolated, fingerprint)
+    let outcome: WtSignInRenewal = 'failed'
+    let note = ''
+    const page = await isolated.newPage()
+    await page.goto(extLoginUrl(session.refreshToken), { waitUntil: 'domcontentloaded' }).catch(() => undefined)
     const deadline = started + config.wtBrowserTimeoutMs
-    while (session?.signedIn === true && Date.now() < deadline) {
+    while (Date.now() < deadline) {
       const address = safeUrl(page.url())
       if (
         address?.origin === WT_ORIGIN
@@ -790,11 +806,11 @@ async function renewOnce(reason: string, prepareVisit: () => Promise<string>): P
       ) {
         // The page served after the sign-in tells whether the server took it.
         await page.waitForLoadState('domcontentloaded', { timeout: NAVIGATION_TIMEOUT_MS }).catch(() => undefined)
-        if (pageAccountId(await page.content().catch(() => '')) !== '') {
+          if (pageAccountId(await page.content().catch(() => '')) === session.accountId) {
           outcome = 'renewed'
           break
         }
-        note = '; the site page is anonymous'
+          note = '; the site did not confirm the Gaijin account'
       }
       await page.waitForTimeout(CLEARANCE_POLL_MS).catch(() => undefined)
     }
@@ -813,17 +829,9 @@ async function renewOnce(reason: string, prepareVisit: () => Promise<string>): P
         note = '; the sign-in cookies vanished'
       }
     }
-    // Gaijin rotates its cookies on every visit: the shared copies may stop working.
-    const mirrored = await mirrorGaijinCookies(current.context, isolated, fingerprint)
-    signedOutGaijinCookies = outcome === 'signed-out' && mirrored
-      ? cookieFingerprint(await current.context.cookies(GAIJIN_ORIGIN).catch(() => []))
-      : null
-
     const elapsed = Date.now() - started
     if (outcome === 'renewed') {
       console.log(`[wt-browser] Signed in to warthunder.com again through Gaijin in ${elapsed} ms (${reason})`)
-    } else if (outcome === 'signed-out') {
-      console.warn(`[wt-browser] Gaijin reports no session: the browser keeps no Gaijin sign-in (${reason})`)
     } else {
       console.warn(`[wt-browser] The Gaijin sign-in did not finish in ${elapsed} ms (${reason}); last page: ${lastPage}${note}`)
     }
@@ -836,6 +844,27 @@ async function renewOnce(reason: string, prepareVisit: () => Promise<string>): P
   }
 }
 
+async function lookupGaijinSession(
+  context: BrowserContext,
+  target: string,
+  cookies: readonly Cookie[],
+  reason: string,
+): Promise<GseaSession | null> {
+  if (cookies.length === 0) return { signedIn: false }
+  await context.addCookies(gaijinRenewalCookies(cookies))
+  // The bot's Chromium hides the Gaijin cookies from the embedded site client.
+  const answer = await context.request.post(GSEA_FETCH_URL, {
+    data: gseaFetchBody(target),
+    headers: { origin: WT_ORIGIN, referer: `${WT_ORIGIN}/` },
+    timeout: NAVIGATION_TIMEOUT_MS,
+    maxRedirects: 0,
+  })
+  const body = answer.ok() ? await answer.body() : null
+  const session = body === null || body.length > GSEA_ANSWER_MAX_BYTES ? null : gseaSessionFromJson(body.toString('utf8'))
+  if (session === null) console.warn(`[wt-browser] GSEA answered HTTP ${answer.status()} without a usable session response (${reason})`)
+  return session
+}
+
 /** Fingerprint of a cookie set: only the hash stays in memory. */
 function cookieFingerprint(cookies: readonly Cookie[]): string {
   const lines = cookies.map((cookie) => [cookie.domain, cookie.path, cookie.name, cookie.value].join('\t')).sort()
@@ -845,28 +874,27 @@ function cookieFingerprint(cookies: readonly Cookie[]): string {
 /**
  * Copies the visit's login.gaijin.net cookies back to the shared context,
  * deletions included. A change there during the visit (a sign-in through VNC)
- * wins. false — nothing copied.
+ * wins.
  */
 async function mirrorGaijinCookies(
   shared: BrowserContext,
   isolated: BrowserContext,
   before: string,
-): Promise<boolean> {
+): Promise<void> {
   try {
-    const now = await shared.cookies(GAIJIN_ORIGIN)
-    const after = await isolated.cookies(GAIJIN_ORIGIN)
-    if (cookieFingerprint(now) !== before || after.length === 0) return false
+    const after = gaijinRenewalCookies(await isolated.cookies(GSEA_FETCH_URL))
+    if (after.length === 0) return
+    const now = await shared.cookies(GSEA_FETCH_URL)
+    if (cookieFingerprint(now) !== before) return
+    await shared.addCookies(after)
     for (const old of now) {
       if (after.some((cookie) => cookie.name === old.name && cookie.domain === old.domain && cookie.path === old.path)) {
         continue
       }
       await shared.clearCookies({ name: old.name, domain: old.domain, path: old.path })
     }
-    await shared.addCookies(after)
-    return true
   } catch (error) {
     console.warn(`[wt-browser] Could not copy the Gaijin cookies back (${safeErrorMessage(error)})`)
-    return false
   }
 }
 

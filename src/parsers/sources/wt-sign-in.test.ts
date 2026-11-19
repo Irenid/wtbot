@@ -2,9 +2,10 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   extLoginUrl,
+  gaijinRenewalCookies,
   GAIJIN_RELOGIN_URL,
-  gseaFetchUrl,
-  gseaSessionFromScript,
+  gseaFetchBody,
+  gseaSessionFromJson,
   isSignedInSession,
   isSiteLogout,
   pageAccountId,
@@ -59,6 +60,41 @@ test('a signed-in set names the account and carries its token', () => {
   assert.equal(sessionToken(anonymous), null)
 })
 
+const gaijinIdentityCookie = {
+  domain: '.login.gaijin.net', path: '/', secure: true,
+}
+const gaijinSignIn = [
+  { ...gaijinIdentityCookie, name: 'identity_id', value: '42' },
+  { ...gaijinIdentityCookie, name: 'identity_token', value: 'gaijin-token' },
+  { ...gaijinIdentityCookie, name: 'identity_sid', value: 'gaijin-sid' },
+]
+const duplicateGaijinSid = {
+  name: 'identity_sid', value: 'host-sid', domain: 'login.gaijin.net', path: '/', secure: false,
+}
+
+test('Gaijin renewal sends the secure domain SID when an insecure host-only copy would shadow it', () => {
+  const otherCookie = { ...duplicateGaijinSid, name: 'locale', value: 'en' }
+  const cookies = [duplicateGaijinSid, ...gaijinSignIn, otherCookie]
+
+  assert.deepEqual(gaijinRenewalCookies(cookies), [...gaijinSignIn, otherCookie])
+})
+
+test('Gaijin renewal preserves a host-only SID without a matching secure domain sign-in', () => {
+  const withoutDomainSid = gaijinSignIn.filter(({ name }) => name !== 'identity_sid')
+  const withoutDomainToken = gaijinSignIn.filter(({ name }) => name !== 'identity_token')
+  const pathScoped = { ...duplicateGaijinSid, path: '/api' }
+  const secureHost = { ...duplicateGaijinSid, secure: true }
+
+  for (const cookies of [
+    [...withoutDomainSid, duplicateGaijinSid],
+    [...withoutDomainToken, duplicateGaijinSid],
+    [...gaijinSignIn, pathScoped],
+    [...gaijinSignIn, secureHost],
+  ]) {
+    assert.deepEqual(gaijinRenewalCookies(cookies), cookies)
+  }
+})
+
 test('isSiteLogout matches the site sign-out in every language and nothing else', () => {
   const at = (url: string) => isSiteLogout(new URL(url))
   assert.equal(at('https://warthunder.com/en/logout'), true)
@@ -70,31 +106,27 @@ test('isSiteLogout matches the site sign-out in every language and nothing else'
   assert.equal(at('https://warthunder.com.example.org/en/logout'), false)
 })
 
-/** The shape of login.gaijin.net/api/gsea/fetch's answer on 2026-10-13 (values replaced). */
-const gseaAnswer = (payload: object) =>
-  `window.postMessage(${JSON.stringify({ gsea: true, env: 'gaijin', status: 'OK', payload, $reqID: 'r1' })},"https:\\/\\/warthunder.com");`
+const gseaAnswer = (payload: object) => JSON.stringify({ status: 'OK', payload })
 
-test('gseaFetchUrl sends the page context the way gsea.js encodes it', () => {
-  const url = new URL(gseaFetchUrl(GAIJIN_RELOGIN_URL, 'req-1'))
-  assert.equal(url.origin + url.pathname, 'https://login.gaijin.net/api/gsea/fetch')
-  const q = url.searchParams.get('q') ?? ''
+test('the GSEA v2 JSON body uses the site script’s query context encoding', () => {
+  const { q } = gseaFetchBody(GAIJIN_RELOGIN_URL)
   assert.match(q, /^[\w.-]+$/)
   const decoded = Buffer.from(q.replaceAll('.', '+').replaceAll('_', '/').replaceAll('-', '='), 'base64').toString('latin1')
   assert.equal(decoded, GAIJIN_RELOGIN_URL)
-  assert.equal(url.searchParams.get('$reqID'), 'req-1')
-  assert.equal(url.searchParams.get('origin'), 'https://warthunder.com')
 })
 
-test('gseaSessionFromScript reads the refresh token, no session, or nothing it knows', () => {
+test('GSEA v2 distinguishes a refresh token, a missing session and a failed response', () => {
   const signedIn = { status: 'ok', secondary: false, uname: 'nick', uid: '42', jwt: 'j.w.t', source: 'session', rt: 'rt_Token-123' }
-  assert.deepEqual(gseaSessionFromScript(gseaAnswer(signedIn)), { signedIn: true, refreshToken: 'rt_Token-123' })
-  assert.deepEqual(gseaSessionFromScript(gseaAnswer({ status: 'unauthorized' })), { signedIn: false })
-  assert.deepEqual(gseaSessionFromScript(gseaAnswer({ status: 'ok', uid: '' })), { signedIn: false })
+  assert.deepEqual(gseaSessionFromJson(gseaAnswer(signedIn)), { signedIn: true, accountId: '42', refreshToken: 'rt_Token-123' })
+  assert.deepEqual(gseaSessionFromJson(gseaAnswer({
+    status: 'unknown', secondary: false, source: 'session', errors: [{ error: 'no_session' }],
+  })), { signedIn: false })
   // Signed in without a token, or a token with odd characters: a format change, not "signed out".
-  assert.equal(gseaSessionFromScript(gseaAnswer({ ...signedIn, rt: undefined })), null)
-  assert.equal(gseaSessionFromScript(gseaAnswer({ ...signedIn, rt: 'a b"c<d>e' })), null)
-  assert.equal(gseaSessionFromScript('<html>error</html>'), null)
-  assert.equal(gseaSessionFromScript('window.postMessage({"gsea":false},"x");'), null)
+  assert.equal(gseaSessionFromJson(gseaAnswer({ ...signedIn, rt: undefined })), null)
+  assert.equal(gseaSessionFromJson(gseaAnswer({ ...signedIn, rt: 'a b"c<d>e' })), null)
+  assert.equal(gseaSessionFromJson(gseaAnswer({ status: 'unknown', errors: [{ error: 'temporary_failure' }] })), null)
+  assert.equal(gseaSessionFromJson('<html>error</html>'), null)
+  assert.equal(gseaSessionFromJson('{"status":"ERROR","payload":{}}'), null)
 })
 
 test('extLoginUrl hands the token to the site', () => {

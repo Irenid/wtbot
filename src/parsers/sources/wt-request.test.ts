@@ -7,6 +7,7 @@ import {
   resetWtTransportState,
   retryAfterWtSessionRefresh,
   WT_SESSION_LIFETIME_MS,
+  WtRequestError,
   wtRouteOf,
   wtSessionStatus,
   wtTransportRoutes,
@@ -226,23 +227,30 @@ function sessionTransport(options: {
   signedInAt?: number | null
   configured?: boolean
   pageUrl?: string | null
+  browserResponse?: () => Response
 } = {}) {
   const calls: string[] = []
   const visited: string[] = []
   const renewals = [...(options.renewals ?? [])]
   const clock = { now: Date.parse('2026-10-13T12:00:00Z') }
+  let cookie = 'identity_sid=initial'
   resetWtTransportState({
     waitSlot: async () => {
       calls.push('slot')
     },
     browserEnabled: () => true,
+    browserFetch: async () => options.browserResponse?.() ?? new Response('browser'),
+    sessionHeaders: async () => ({ cookie, userAgent: null }),
+    absorbSessionCookies: async () => undefined,
     now: () => clock.now,
     sessionConfigured: () => options.configured ?? true,
     signedInAt: async () => options.signedInAt ?? null,
     renewSignIn: async (_reason, prepareVisit) => {
       calls.push('renew')
       visited.push(await prepareVisit())
-      return renewals.shift() ?? 'failed'
+      const outcome = renewals.shift() ?? 'failed'
+      if (outcome === 'renewed') cookie = 'identity_sid=renewed'
+      return outcome
     },
     adoptBrowserSession: async () => {
       calls.push('adopt')
@@ -280,6 +288,70 @@ test('a lost session is signed in again through Gaijin before anything else', as
   assert.deepEqual(calls, ['renew', 'page', 'slot'])
   assert.deepEqual(visited, ['https://login.gaijin.net/en/sso/reLogin/?from=page'])
   assert.equal(wtSessionStatus().lastRenewal, 'renewed')
+})
+
+for (const status of [401, 403]) {
+  test(`a Replay API HTTP ${status} refreshes the session and uses the new cookie on retry`, async (t) => {
+    t.mock.method(console, 'log', () => undefined)
+    const { calls } = sessionTransport({ renewals: ['renewed'] })
+    const sent: Array<string | null> = []
+    globalThis.fetch = async (_url, init) => {
+      const cookie = new Headers(init?.headers).get('cookie')
+      sent.push(cookie)
+      return cookie === 'identity_sid=renewed' ? new Response('replay') : new Response('', { status })
+    }
+
+    assert.equal(await (await fetchWtResponse(REPLAYS, { method: 'POST' }, 'replay')).text(), 'replay')
+    assert.deepEqual(sent, ['identity_sid=initial', 'identity_sid=renewed'])
+    assert.equal(calls.filter(call => call === 'renew').length, 1)
+  })
+}
+
+test('parallel Replay API auth errors share a renewal and an unsuccessful retry stops', async (t) => {
+  t.mock.method(console, 'log', () => undefined)
+  const { calls } = sessionTransport({ renewals: ['renewed'] })
+  const attempts = new Map<string, number>()
+  globalThis.fetch = async (input, init) => {
+    const url = String(input)
+    attempts.set(url, (attempts.get(url) ?? 0) + 1)
+    const renewed = new Headers(init?.headers).get('cookie') === 'identity_sid=renewed'
+    return renewed && url.endsWith('/one') ? new Response('replay') : new Response('', { status: 401 })
+  }
+
+  const ok = fetchWtResponse(`${REPLAYS}/one`, {}, 'replay details')
+  const refused = assert.rejects(fetchWtResponse(`${REPLAYS}/two`, {}, 'replay details'), { name: 'WtRequestError', status: 401 })
+  assert.equal(await (await ok).text(), 'replay')
+  await refused
+  assert.deepEqual([...attempts.values()], [2, 2])
+  assert.equal(calls.filter(call => call === 'renew').length, 1)
+})
+
+test('a Replay API response redirected to Gaijin renews the session even when the form answers HTTP 200', async (t) => {
+  t.mock.method(console, 'log', () => undefined)
+  const { calls } = sessionTransport({ renewals: ['renewed'] })
+  const login = new Response('<html>sign in</html>')
+  Object.defineProperty(login, 'url', { value: 'https://login.gaijin.net/en/sso/login/' })
+  globalThis.fetch = async (_url, init) => new Headers(init?.headers).get('cookie') === 'identity_sid=renewed'
+    ? new Response('replay')
+    : login
+
+  assert.equal(await (await fetchWtResponse(REPLAYS, {}, 'replay')).text(), 'replay')
+  assert.equal(calls.filter(call => call === 'renew').length, 1)
+})
+
+test('a Cloudflare denial, a rate limit and an auth error on a public route do not renew the session', async (t) => {
+  t.mock.method(console, 'log', () => undefined)
+  const { calls } = sessionTransport({ browserResponse: challenge })
+  globalThis.fetch = async (input) => String(input) === PROFILE ? new Response('', { status: 401 }) : challenge()
+  await assert.rejects(fetchWtResponse(REPLAYS, {}, 'replay'), { name: 'WtRequestError', status: 403, cloudflareChallenge: true })
+  await assert.rejects(fetchWtResponse(PROFILE, {}, 'profile'), { name: 'WtRequestError', status: 401 })
+  assert.equal(calls.includes('renew'), false)
+
+  const limited = sessionTransport()
+  globalThis.fetch = async () => new Response('', { status: 429, headers: { 'Retry-After': '1' } })
+  await assert.rejects(fetchWtResponse(REPLAYS, {}, 'replay'), (error: unknown) =>
+    error instanceof WtRequestError && error.status === 429)
+  assert.equal(limited.calls.includes('renew'), false)
 })
 
 test('without a Gaijin sign-in the browser session is adopted, and the warning says what to do', async (t) => {
