@@ -5,6 +5,11 @@ export interface ClanSeasonStage {
   maxBr: number
 }
 
+export interface ClanSeasonStageWindow extends ClanSeasonStage {
+  recommendedFrom: number
+  recommendedUntil: number
+}
+
 export interface ClanSeasonSchedule {
   id: string
   name: string
@@ -91,11 +96,45 @@ export const CLAN_SEASON_SCHEDULES: readonly ClanSeasonSchedule[] = [
  * rating season (leaderboard, PSR) keeps the UTC days: season 62 is [09-01, 11-01) 00:00 UTC.
  */
 export const STAGE_SWITCH_DELAY_SEC = 14 * 3600
+export const MAX_BATTLE_RATING = 25.5
+
+export function validBattleRating(br: number): boolean {
+  return br >= 1 && br <= MAX_BATTLE_RATING && Number.isInteger(br * 10)
+}
+
+const HOUR_SEC = 3_600
+const DAY_SEC = 24 * HOUR_SEC
+const BATTLE_WINDOWS = [[1, 7], [14, 22]] as const
 
 /** The stage whose max BR plays at atSec: stages shifted by STAGE_SWITCH_DELAY_SEC. */
 export function stageAt<T extends Pick<ClanSeasonStage, 'startsAt' | 'endsAt'>>(stages: readonly T[], atSec: number): T | null {
   const scheduleTime = atSec - STAGE_SWITCH_DELAY_SEC
   return stages.find((stage) => scheduleTime >= stage.startsAt && scheduleTime < stage.endsAt) ?? null
+}
+
+function lastBattleWindowClose(cutoff: number): number {
+  return Math.max(...BATTLE_WINDOWS.map(([start, end]) => {
+    const day = Math.floor((cutoff - 1 - start * HOUR_SEC) / DAY_SEC) * DAY_SEC
+    return Math.min(day + end * HOUR_SEC, cutoff)
+  }))
+}
+
+/** Prepare for the next cap as soon as the previous cap's last playable window closes. */
+export function stageWindow(stage: ClanSeasonStage, seasonEndsAt: number): ClanSeasonStageWindow {
+  return {
+    ...stage,
+    recommendedFrom: stage.week === 1 ? stage.startsAt : lastBattleWindowClose(stage.startsAt + STAGE_SWITCH_DELAY_SEC),
+    recommendedUntil: lastBattleWindowClose(Math.min(stage.endsAt + STAGE_SWITCH_DELAY_SEC, seasonEndsAt)),
+  }
+}
+
+export type StageTiming = Pick<ClanSeasonStage, 'startsAt' | 'endsAt'>
+  & Partial<Pick<ClanSeasonStageWindow, 'recommendedFrom' | 'recommendedUntil'>>
+
+/** Fixture and historical schedules may supply only the original play-time boundaries. */
+export function recommendedStageAt<T extends StageTiming>(stages: readonly T[], atSec: number): T | null {
+  return stages.find(stage => atSec >= (stage.recommendedFrom ?? stage.startsAt + STAGE_SWITCH_DELAY_SEC)
+    && atSec < (stage.recommendedUntil ?? stage.endsAt + STAGE_SWITCH_DELAY_SEC)) ?? null
 }
 
 validateClanSeasonSchedules(CLAN_SEASON_SCHEDULES)
