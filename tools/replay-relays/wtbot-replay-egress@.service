@@ -1,0 +1,15 @@
+[Unit]
+Description=wtbot replay CDN egress for %i
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+DynamicUser=yes
+EnvironmentFile=/etc/wtbot-replay-relays/%i.env
+ExecStart=/usr/bin/socat TCP4-LISTEN:${REPLAY_LISTEN},bind=127.0.0.1,reuseaddr,fork,max-children=32 TCP4:${REPLAY_CDN}:443,bind=${REPLAY_SOURCE},connect-timeout=5
+Restart=always
+RestartSec=5s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

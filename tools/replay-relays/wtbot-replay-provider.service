@@ -1,0 +1,16 @@
+[Unit]
+Description=wtbot FRP replay provider
+Wants=network-online.target
+After=network-online.target frps.service
+
+[Service]
+DynamicUser=yes
+LoadCredential=config:/etc/wtbot-replay-relays/provider.toml
+LoadCredential=frp-token:/etc/wtbot-replay-relays/frp-token
+ExecStart=/usr/local/bin/frpc -c ${CREDENTIALS_DIRECTORY}/config
+Restart=always
+RestartSec=5s
+NoNewPrivileges=yes
+
+[Install]
+WantedBy=multi-user.target

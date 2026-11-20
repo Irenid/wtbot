@@ -1,0 +1,22 @@
+{
+  "visitor": {"address": "127.0.0.1", "port": 17000, "bindAddress": "172.17.0.1"},
+  "providers": {"vps": {"address": "127.0.0.1", "port": 7000}},
+  "routes": [
+    {
+      "name": "vps-primary",
+      "provider": "vps",
+      "cdnHost": "wt-replays-cdnnow.cdn.gaijin.net",
+      "sourceIp": "192.0.2.10",
+      "localPort": 19443,
+      "remotePort": 28445
+    },
+    {
+      "name": "vps-secondary",
+      "provider": "vps",
+      "cdnHost": "wt-replays-cdnnow.cdn.gaijin.net",
+      "sourceIp": "192.0.2.11",
+      "localPort": 19444,
+      "remotePort": 28446
+    }
+  ]
+}

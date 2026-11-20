@@ -123,6 +123,9 @@ export const config = {
    * запятую). Пусто — только структурные проверки URL из Replay API.
    */
   replayHosts: envCsvUnique('WT_REPLAY_HOSTS'),
+  replayTunnels: envCsvUnique('WT_REPLAY_TUNNELS'),
+  replayTunnelsFile: process.env['WT_REPLAY_TUNNELS_FILE']?.trim() ?? '',
+  replayRateLimitPerIp: envBoolean('WT_REPLAY_RATE_LIMIT_PER_IP', false),
   /** Direct requests by default; Edge/Chromium starts on demand for Cloudflare-challenged routes and WT session renewal. */
   wtBrowserEnabled: envBoolean('WT_BROWSER_ENABLED', true),
   /**

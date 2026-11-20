@@ -56,7 +56,6 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.135.0",
     "@fastify/compress": "^9.2.2",
     "@fastify/etag": "^6.2.1",
     "@fastify/static": "^10.1.6",
@@ -68,6 +67,7 @@
     "fastify": "^5.12.7",
     "jpeg-js": "^0.4.4",
     "playwright-core": "^1.64.1",
-    "pngjs": "^7.0.0"
+    "pngjs": "^7.0.0",
+    "undici": "7.30.0"
   }
 }
