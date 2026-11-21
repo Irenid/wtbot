@@ -1,4 +1,5 @@
-import { readFile, readdir, rm, stat } from 'node:fs/promises'
+import { open, readFile, readdir, rm, stat } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { performance } from 'node:perf_hooks'
 import { writeFileAtomic } from '../atomic-file.js'
@@ -7,18 +8,30 @@ import { readResponseBuffer } from '../http-response.js'
 import {
   ReplayFetchAdmission,
   type ReplayFetchAdmissionSnapshot,
+  type ReplayFetchSample,
 } from './replay-fetch-admission.js'
-import { assertReplayPartUrl, fetchReplayUrl } from './replay-url-policy.js'
+import { readReplayPartIdentity } from './replay-part-integrity.js'
+import {
+  replayDownloadRouteCandidates,
+  replayDownloadRouteStats,
+  startReplayDownloadRoute,
+  type ReplayDownloadRoute,
+} from './replay-download-tunnels.js'
+import { assertReplayPartUrl, fetchReplayUrl, MAX_REPLAY_PARTS } from './replay-url-policy.js'
 
 /** Асинхронный дисковый cache частей replay и вежливое скачивание с CDN. */
 
 const CACHE_DIR = './data/replays'
 const REPLAY_CACHE_DAYS = 7
 const REPLAY_CACHE_CLEANUP_CONCURRENCY = 4
+/** Fixed request interval when adaptive pacing is disabled. */
 export const REPLAY_FETCH_PAUSE_MS = 150
+const REPLAY_REDIRECT_DISCOVERY_MS = 1_500
 const FETCH_TIMEOUT_MS = 30_000
 const PROBE_TIMEOUT_MS = 10_000
 const FETCH_PRIORITY_AGING_MS = 30_000
+const MAX_RETRY_AFTER_MS = 60 * 60_000
+const MAX_INLINE_RETRY_MS = 30_000
 export const REPLAY_PART_MAX_BYTES = 96 * 1024 * 1024
 const WRPL_HEADER_BYTES = 1234
 
@@ -48,30 +61,112 @@ export interface ReplayPartTiming {
   attempts: ReplayFetchAttemptTiming[]
 }
 
-export interface ReplayPartFetchOptions {
+export interface ReplayCdnFetchOptions {
   signal?: AbortSignal
   priority?: ReplayFetchPrioritySource
-  /** Только для изолированных benchmark/smoke; undefined использует production cache. */
+  /** Let the ingest scheduler retry a throttled replay after releasing its slot. */
+  retryRateLimited?: boolean
+}
+
+interface ReplayPartService {
+  fetchPart(url: string, options: ReplayCdnFetchOptions): Promise<Response>
+  partExists(url: string, options: ReplayCdnFetchOptions): Promise<boolean>
+}
+
+let replayPartService: ReplayPartService | null = null
+
+export function setReplayPartService(service: ReplayPartService): void {
+  replayPartService = service
+}
+
+export interface ReplayPartFetchOptions extends ReplayCdnFetchOptions {
+  /** Only for isolated benchmarks and smoke checks. Undefined uses the production cache. */
   cacheDirectory?: string | null
   memoryReservation?: ReplayPartMemoryReservation
   onTiming?: (timing: ReplayPartTiming) => void
+  redirectHints?: ReplayPartRedirectHints
 }
+
+interface ReplayPartRedirect {
+  origin?: string | null
+  discovery?: Promise<void>
+}
+
+export type ReplayPartRedirectHints = Map<string, ReplayPartRedirect>
 
 export type ReplayFetchPriority = 'live' | 'normal' | 'background'
 export type ReplayFetchPrioritySource = ReplayFetchPriority | (() => ReplayFetchPriority)
 
 export interface ReplayPartMemoryReservation {
-  reserve(bytes: number): Promise<void>
+  reserve(bytes: number, exact: boolean): Promise<number>
   commit(bytes: number): void
   release(): void
 }
 
-export function replayFetchAdmissionSnapshot(): ReplayFetchAdmissionSnapshot {
-  return replayFetchAdmission.snapshot()
+export class ReplayPartRequestError extends Error {
+  constructor(readonly status: number | null, message: string, cause?: Error) {
+    super(message, { cause })
+    this.name = 'ReplayPartRequestError'
+  }
 }
 
-export function configureReplayFetchAdmission(enabled: boolean): void {
+function isReplayTransportError(error: unknown): boolean {
+  return error instanceof Error && (
+    error.name === 'TimeoutError' || error.name === 'AbortError'
+    || (error instanceof TypeError && (error.message === 'fetch failed' || error.message === 'terminated'))
+  )
+}
+
+function throwReplayTransportError(error: unknown, signal?: AbortSignal): never {
+  if (signal?.aborted) throw abortError()
+  if (error instanceof Error && isReplayTransportError(error)) throw new ReplayPartRequestError(null, error.message, error)
+  throw error
+}
+
+export function replayFetchAdmissionSnapshot(): ReplayFetchAdmissionSnapshot & {
+  requestsStarted: number
+  routeFallbacks: number
+  redirectHintsUsed: number
+  redirectHintFallbacks: number
+  tunnelRequestsStarted: number[]
+  routeTransportFailures: number[]
+  routeRateLimits: number[]
+  perIpRateLimit: boolean
+} {
+  const shared = replayFetchAdmission.snapshot()
+  const routes = replayDownloadRouteStats((route) => tunnelEgressAdmissions.get(route)?.limit.snapshot().rateLimitEvents ?? 0)
+  return {
+    ...shared,
+    rateLimitEvents: shared.rateLimitEvents + scopedRateLimitEvents,
+    requestsStarted: fetchRequestsStarted,
+    routeFallbacks,
+    redirectHintsUsed,
+    redirectHintFallbacks,
+    tunnelRequestsStarted: routes.tunnelRequestsStarted,
+    routeTransportFailures: routes.routeTransportFailures,
+    routeRateLimits: [directEgressAdmission.limit.snapshot().rateLimitEvents, ...routes.tunnelRateLimits],
+    perIpRateLimit: replayRateLimitPerIp,
+  }
+}
+
+export function replayCdnNotBefore(): number {
+  return replayFetchAdmission.notBeforeMs
+}
+
+export function replayFetchSlotIdle(recentMs: number): boolean {
+  const now = performance.now()
+  return now - lastFetchAt <= recentMs && fetchSlotQueue.length === 0 && now >= Math.max(
+    lastFetchAt + replayFetchAdmission.intervalMs(),
+    replayFetchAdmission.notBeforeMs,
+  )
+}
+
+export function configureReplayFetchAdmission(enabled: boolean, perIp = false): void {
+  adaptiveFetchAdmission = enabled
+  replayRateLimitPerIp = perIp
+  directEgressAdmission.limit.setEnabled(enabled)
   replayFetchAdmission.setEnabled(enabled)
+  fetchSlotSleepWake?.()
 }
 
 interface PartLockWaiter {
@@ -98,30 +193,117 @@ interface SessionGate {
   queue: SessionWaiter[]
 }
 
+interface EgressAdmission {
+  limit: ReplayFetchAdmission
+  lastStartedAt: number
+}
+
+interface FetchRouteChoice {
+  route: ReplayDownloadRoute | undefined
+  egress: EgressAdmission | undefined
+  paceAt: number
+  readyAt: number
+}
+
+interface FetchSlot {
+  waitMs: number
+  sample: ReplayFetchSample
+  route: ReplayDownloadRoute | undefined
+  egress: { admission: EgressAdmission; sample: ReplayFetchSample } | undefined
+}
+
 interface FetchSlotWaiter {
-  resolve: (waitMs: number) => void
+  resolve: (slot: FetchSlot | null) => void
   reject: (error: Error) => void
   requestedAt: number
-  sequence: number
   priority: ReplayFetchPrioritySource
+  selectRoute: (now: number) => FetchRouteChoice | null
   signal?: AbortSignal
   onAbort?: () => void
 }
 
 let cleanupStarted = false
-let lastFetchAt = 0
-let fetchNotBeforeAt = 0
+let lastFetchAt = -Infinity
+let fetchRequestsStarted = 0
+let routeFallbacks = 0
+let adaptiveFetchAdmission = false
+let replayRateLimitPerIp = false
+let scopedRateLimitEvents = 0
+let redirectHintsUsed = 0
+let redirectHintFallbacks = 0
 let fetchSlotRunning = false
-let fetchSlotSequence = 0
 let fetchSlotSleepWake: (() => void) | null = null
 const fetchSlotQueue: FetchSlotWaiter[] = []
 const replayFetchAdmission = new ReplayFetchAdmission(REPLAY_FETCH_PAUSE_MS)
+const directEgressAdmission: EgressAdmission = { limit: new ReplayFetchAdmission(REPLAY_FETCH_PAUSE_MS), lastStartedAt: -Infinity }
+const tunnelEgressAdmissions = new WeakMap<ReplayDownloadRoute, EgressAdmission>()
 const partLocks = new Map<string, PartLockState>()
 const sessionGates = new Map<string, SessionGate>()
 
-function cacheFileFor(url: string, cacheDirectory: string): string | null {
-  const match = /([0-9a-f]{12,20})\/(\d{4}\.wrpl)(?:\?.*)?$/i.exec(url)
-  return match ? path.join(cacheDirectory, match[1]!.toLowerCase(), match[2]!) : null
+interface ReplayPartAddress {
+  session: string
+  legacySession: string
+  part: number
+}
+
+function canonicalReplaySessionHex(session: string): string {
+  return BigInt(`0x${session}`).toString(16).padStart(16, '0')
+}
+
+function replayPartAddress(url: string): ReplayPartAddress | null {
+  try {
+    const match = /\/([0-9a-f]{12,20})\/(\d{4})\.wrpl$/i.exec(new URL(url).pathname)
+    if (!match) return null
+    const legacySession = match[1]!.toLowerCase()
+    return { session: canonicalReplaySessionHex(legacySession), legacySession, part: Number(match[2]) }
+  } catch {
+    return null
+  }
+}
+
+function replayPartFilename(part: number): string {
+  return `${String(part).padStart(4, '0')}.wrpl`
+}
+
+function replayPartFiles(cacheDirectory: string, address: ReplayPartAddress): string[] {
+  const filename = replayPartFilename(address.part)
+  const files = [path.join(cacheDirectory, address.session, filename)]
+  if (address.legacySession !== address.session) files.push(path.join(cacheDirectory, address.legacySession, filename))
+  return files
+}
+
+/** A tail probe can fall back to already-downloaded parts without starting new downloads. */
+export async function cachedReplayPartsAvailable(urls: readonly string[]): Promise<boolean> {
+  if (urls.length === 0) return false
+  const cached = await mapConcurrent(urls, REPLAY_CACHE_CLEANUP_CONCURRENCY, async (url) => {
+    const address = replayPartAddress(url)
+    if (!address) return false
+    for (const file of replayPartFiles(CACHE_DIR, address)) {
+      try {
+        const handle = await open(file, 'r')
+        try {
+          const info = await handle.stat()
+          if (!info.isFile() || info.size < WRPL_HEADER_BYTES || info.size > REPLAY_PART_MAX_BYTES) continue
+          const header = Buffer.allocUnsafe(WRPL_HEADER_BYTES)
+          const { bytesRead } = await handle.read(header, 0, header.length, 0)
+          if (bytesRead !== header.length) continue
+          validateReplayPart(header, 'cached tail candidate', address)
+          return true
+        } finally {
+          await handle.close()
+        }
+      } catch {
+        // The fallback needs every listed part to be readable and identified by its header.
+      }
+    }
+    return false
+  })
+  return cached.every(Boolean)
+}
+
+/** Cache locks must be entered only after shared memory admission. */
+export function hasReplayPartCachePath(url: string, cacheDirectory?: string | null): boolean {
+  return cacheDirectory !== null && cacheDirectory !== '' && replayPartAddress(url) !== null
 }
 
 export function fetchReplayPart(url: string, options: ReplayPartFetchOptions = {}): Promise<Buffer> {
@@ -141,21 +323,17 @@ export function fetchReplayPart(url: string, options: ReplayPartFetchOptions = {
     errorName: null,
     attempts: [],
   }
-  const cacheDirectory = options.cacheDirectory === undefined ? CACHE_DIR : options.cacheDirectory
+  // The process serving the replay owns its cache and the session's cache locks.
+  const cacheDirectory = options.cacheDirectory === undefined ? (replayPartService ? null : CACHE_DIR) : options.cacheDirectory
   if (cacheDirectory === CACHE_DIR) startCleanup()
-  const file = cacheDirectory ? cacheFileFor(url, cacheDirectory) : null
-  const session = file ? path.basename(path.dirname(file)) : null
+  const address = replayPartAddress(url)
+  const session = address?.session
+  const files = cacheDirectory && address ? replayPartFiles(cacheDirectory, address) : []
+  const file = files[0]
   const lockStarted = performance.now()
   const run = async (): Promise<Buffer> => {
     timing.lockWaitMs = performance.now() - lockStarted
-    return doFetchReplayPart(
-      url,
-      file,
-      options.signal,
-      timing,
-      options.memoryReservation,
-      options.priority,
-    )
+    return doFetchReplayPart(url, address, files, options, timing)
   }
   const operation = file && session && cacheDirectory
     ? withPartLock(
@@ -190,15 +368,15 @@ export function fetchReplayPart(url: string, options: ReplayPartFetchOptions = {
 
 async function doFetchReplayPart(
   url: string,
-  file: string | null,
-  signal: AbortSignal | undefined,
+  address: ReplayPartAddress | null,
+  files: readonly string[],
+  options: ReplayPartFetchOptions,
   timing: ReplayPartTiming,
-  memoryReservation: ReplayPartMemoryReservation | undefined,
-  priority: ReplayFetchPrioritySource | undefined,
 ): Promise<Buffer> {
+  const { signal, memoryReservation } = options
   throwIfAborted(signal)
   assertReplayPartUrl(url)
-  if (file) {
+  for (const file of files) {
     let cached: Buffer | null = null
     let cacheReserved = false
     const readStarted = performance.now()
@@ -208,7 +386,7 @@ async function doFetchReplayPart(
         timing.cacheInvalid = true
         await rm(file, { force: true }).catch(() => undefined)
       } else {
-        await memoryReservation?.reserve(cachedSize)
+        await memoryReservation?.reserve(cachedSize, true)
         cacheReserved = true
         cached = await readFile(file)
       }
@@ -221,7 +399,7 @@ async function doFetchReplayPart(
     throwIfAborted(signal)
     if (cached) {
       try {
-        validateReplayPart(cached, `cache ${path.basename(file)}`)
+        validateReplayPart(cached, `cache ${path.basename(file)}`, address)
         memoryReservation?.commit(cached.byteLength)
         cacheReserved = false
         timing.cacheHit = true
@@ -233,151 +411,285 @@ async function doFetchReplayPart(
           cacheReserved = false
         }
         timing.cacheInvalid = true
-        // Битый cache удаляем и один раз восстанавливаем с CDN.
+        // Recover an invalid cache entry by fetching it again.
         await rm(file, { force: true }).catch(() => undefined)
       }
     }
   }
 
-  for (let attempt = 1; ; attempt += 1) {
-    const attemptTiming: ReplayFetchAttemptTiming = {
-      attempt,
-      slotWaitMs: 0,
-      ttfbMs: null,
-      downloadMs: null,
-      retryDelayMs: 0,
-      status: null,
-      bytes: 0,
+  return fetchReplayPartFromCdn(url, address, files[0], options, timing)
+}
+
+async function fetchReplayPartFromCdn(
+  url: string,
+  address: ReplayPartAddress | null,
+  file: string | undefined,
+  options: ReplayPartFetchOptions,
+  timing: ReplayPartTiming,
+): Promise<Buffer> {
+  const { signal, memoryReservation, priority, redirectHints, retryRateLimited = true } = options
+  const spoolDirectory = file ? path.dirname(file) : tmpdir()
+  if (replayPartService) {
+    const attempt: ReplayFetchAttemptTiming = {
+      attempt: 1, slotWaitMs: 0, ttfbMs: null, downloadMs: null, retryDelayMs: 0, status: null, bytes: 0,
     }
+    const started = performance.now()
     try {
-      attemptTiming.slotWaitMs = await reserveFetchSlot(signal, priority)
+      const response = await replayPartService.fetchPart(url, options)
+      attempt.ttfbMs = performance.now() - started
+      attempt.status = response.status
+      const data = await readReplayPartBody(response, url, address, memoryReservation, spoolDirectory, attempt)
+      attempt.bytes = data.byteLength
       throwIfAborted(signal)
-      const fetchStarted = performance.now()
-      let response: Response
+      if (file) await writeFileAtomic(file, data)
+      return data
+    } catch (error) {
+      if (error instanceof ReplayPartRequestError) attempt.status = error.status
+      throw error
+    } finally {
+      timing.attempts.push(attempt)
+    }
+  }
+  const source = redirectHints && address ? new URL(url) : undefined
+  const sourceFolder = source && source.protocol === 'https:' && source.href === source.origin + source.pathname
+    ? source.href.slice(0, -9) // Strip the four-digit part number and .wrpl.
+    : undefined
+  let redirect: ReplayPartRedirect | undefined
+  let finishDiscovery: (() => void) | undefined
+  if (redirectHints && sourceFolder) {
+    redirect = redirectHints.get(sourceFolder)
+    if (redirect) {
+      if (redirect.discovery) await redirect.discovery
+    } else {
+      redirect = {}
+      redirectHints.set(sourceFolder, redirect)
+      finishDiscovery = startReplayRedirectDiscovery(redirect)
+    }
+  }
+
+  try {
+    for (let attempt = 1; ; attempt += 1) {
+      const hintedUrl = source && redirect?.origin ? `${redirect.origin}${source.pathname}` : undefined
+      let discoveredOrigin: string | undefined
+      const attemptTiming: ReplayFetchAttemptTiming = {
+        attempt,
+        slotWaitMs: 0,
+        ttfbMs: null,
+        downloadMs: null,
+        retryDelayMs: 0,
+        status: null,
+        bytes: 0,
+      }
+      let responseReceived = false
       try {
-        const timeoutSignal = AbortSignal.timeout(FETCH_TIMEOUT_MS)
-        response = await fetchReplayUrl(url, signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal)
-      } catch (error) {
-        if (signal?.aborted) throw abortError()
-        throw error
-      }
-      attemptTiming.ttfbMs = performance.now() - fetchStarted
-      attemptTiming.status = response.status
-      if (response.ok) {
-        const sizeHint = replayPartSizeHint(response)
-        try {
-          await memoryReservation?.reserve(sizeHint.peakReservationBytes)
-        } catch (error) {
-          await response.body?.cancel().catch(() => undefined)
-          throw error
+        if (hintedUrl) {
+          assertReplayPartUrl(hintedUrl)
+          redirectHintsUsed += 1
         }
-        let responseReserved = memoryReservation !== undefined
-        const downloadStarted = performance.now()
-        let data: Buffer
-        try {
-          data = await readResponseBuffer(response, sizeHint.bodyLimitBytes, 'часть WRPL')
-          if (data.byteLength > sizeHint.bodyLimitBytes) {
-            throw new Error(
-              `часть WRPL: тело ${data.byteLength} байт больше заявленного размера ` +
-              `${sizeHint.bodyLimitBytes}`,
-            )
+        const { response, slot, finalUrl, data, retryDelayMs } = await fetchCdnResponse(hintedUrl ?? url, FETCH_TIMEOUT_MS, {
+          signal,
+          priority,
+          attempt,
+          timing: attemptTiming,
+          consume: (response, target) => {
+            if (target === url) finishDiscovery?.()
+            return readReplayPartBody(response, url, address, memoryReservation, spoolDirectory, attemptTiming)
+          },
+          ...(redirect && source && !hintedUrl ? {
+            onRedirect: (from, to) => {
+              if (from !== url || redirect.origin !== undefined) return
+              const origin = replayRedirectOrigin(source, to)
+              if (!origin) return
+              // The checked Location lets siblings start while this part's body is still in flight.
+              discoveredOrigin = origin
+              redirect.origin = origin
+              finishDiscovery?.()
+            },
+          } : {}),
+        })
+        responseReceived = true
+        attemptTiming.status = response.status
+        if (data !== undefined) {
+          attemptTiming.bytes = data.byteLength
+          timing.bytes = data.byteLength
+          throwIfAborted(signal)
+          if (redirect && source && redirect.origin === discoveredOrigin) {
+            const verifiedOrigin = replayRedirectOrigin(source, finalUrl)
+            if (verifiedOrigin) redirect.origin = verifiedOrigin
+            else if (discoveredOrigin) redirect.origin = null
           }
-          validateReplayPart(data, safeUrlLabel(url))
-          memoryReservation?.commit(data.byteLength)
-          responseReserved = false
-        } finally {
-          if (responseReserved) memoryReservation?.release()
-          attemptTiming.downloadMs = performance.now() - downloadStarted
-        }
-        attemptTiming.bytes = data.byteLength
-        timing.bytes = data.byteLength
-        throwIfAborted(signal)
-        if (file) {
-          const writeStarted = performance.now()
-          try {
-            await writeFileAtomic(file, data)
-          } finally {
-            timing.cacheWriteMs += performance.now() - writeStarted
+          discoveredOrigin = undefined
+          finishDiscovery?.()
+          if (file) {
+            const writeStarted = performance.now()
+            try {
+              await writeFileAtomic(file, data)
+            } finally {
+              timing.cacheWriteMs += performance.now() - writeStarted
+            }
           }
+          recordCdnSuccess(slot)
+          return data
         }
-        replayFetchAdmission.recordSuccess()
-        return data
-      }
-      await response.body?.cancel().catch(() => undefined)
-      if (response.status === 429) {
-        const delay = retryDelay(response, attempt - 1)
-        replayFetchAdmission.recordRateLimit()
-        fetchNotBeforeAt = Math.max(fetchNotBeforeAt, Date.now() + delay)
-        if (attempt <= 5) {
+        await response.body?.cancel().catch(() => undefined)
+        if (response.status === 429 && retryRateLimited && attempt <= 5 && retryDelayMs <= MAX_INLINE_RETRY_MS) {
           const retryStarted = performance.now()
           try {
-            await sleep(delay, signal)
+            await sleep(retryDelayMs, signal)
           } finally {
             attemptTiming.retryDelayMs = performance.now() - retryStarted
           }
           continue
         }
+        throw new ReplayPartRequestError(response.status, `HTTP ${response.status} downloading ${safeUrlLabel(url)}`)
+      } catch (error) {
+        // The original URL remains authoritative, including for missing parts and invalid bodies.
+        if (!hintedUrl || !redirect || signal?.aborted) throw error
+        if (responseReceived && (!(error instanceof ReplayPartRequestError)
+          || (error.status !== null && error.status !== 404 && error.status !== 410))) throw error
+        redirect.origin = null
+        redirectHintFallbacks += 1
+        attempt -= 1
+      } finally {
+        if (discoveredOrigin && redirect?.origin === discoveredOrigin) redirect.origin = null
+        timing.attempts.push(attemptTiming)
       }
-      throw new Error(`HTTP ${response.status} при скачивании ${safeUrlLabel(url)}`)
-    } finally {
-      timing.attempts.push(attemptTiming)
     }
+  } finally {
+    finishDiscovery?.()
   }
 }
 
-/**
- * Есть ли часть на CDN, без скачивания: GET одного байта (на HEAD CDN отвечает
- * 404 даже для выложенных частей). 404/410 — части нет. 429, как и при
- * скачивании, ставит паузу всем запросам к CDN и повторяется; иной ответ —
- * ошибка. Запрос идёт через общий темп скачивания частей.
- */
+function replayRedirectOrigin(source: URL, target: string): string | undefined {
+  const destination = new URL(target)
+  if (destination.protocol === 'https:' && destination.origin !== source.origin
+    && destination.pathname === source.pathname && destination.href === destination.origin + destination.pathname) {
+    return destination.origin
+  }
+  return undefined
+}
+
+function startReplayRedirectDiscovery(redirect: ReplayPartRedirect): () => void {
+  const { promise, resolve } = Promise.withResolvers<void>()
+  const finish = (): void => {
+    clearTimeout(timer)
+    delete redirect.discovery
+    resolve()
+  }
+  // A slow first part should not hold up the rest of the replay.
+  const timer = setTimeout(finish, REPLAY_REDIRECT_DISCOVERY_MS)
+  redirect.discovery = promise
+  return finish
+}
+
+async function readReplayPartBody(
+  response: Response,
+  url: string,
+  address: ReplayPartAddress | null,
+  memoryReservation: ReplayPartMemoryReservation | undefined,
+  spoolDirectory: string,
+  timing: ReplayFetchAttemptTiming,
+): Promise<Buffer> {
+  if (response.status === 206 || response.headers.has('content-range')) {
+    await response.body?.cancel().catch(() => undefined)
+    throw new ReplayPartRequestError(null, `${safeUrlLabel(url)}: CDN returned a partial body for a full WRPL request`)
+  }
+  const sizeHint = replayPartSizeHint(response)
+  let bodyLimit = sizeHint.bodyLimitBytes
+  try {
+    const reserved = await memoryReservation?.reserve(bodyLimit, sizeHint.exact)
+    if (reserved !== undefined) bodyLimit = Math.min(bodyLimit, reserved)
+  } catch (error) {
+    await response.body?.cancel().catch(() => undefined)
+    throw error
+  }
+  const downloadStarted = performance.now()
+  let committed = false
+  try {
+    let data: Buffer
+    try {
+      data = await readResponseBuffer(response, bodyLimit, 'WRPL part', { spoolUnknownLengthIn: spoolDirectory })
+      validateReplayPart(data, safeUrlLabel(url), address)
+    } catch (error) {
+      // A transport error or an invalid part can be retried elsewhere. Local disk errors cannot.
+      if (!(error instanceof Error) || isReplayTransportError(error) || 'code' in error) throw error
+      throw new ReplayPartRequestError(null, error.message, error)
+    }
+    memoryReservation?.commit(data.byteLength)
+    committed = true
+    return data
+  } finally {
+    if (!committed) memoryReservation?.release()
+    timing.downloadMs = (timing.downloadMs ?? 0) + performance.now() - downloadStarted
+  }
+}
+
+/** Check a CDN part with a one-byte GET. HEAD can return 404 for uploaded parts. */
 export async function replayPartExists(
   url: string,
-  options: { signal?: AbortSignal; priority?: ReplayFetchPrioritySource } = {},
+  options: ReplayCdnFetchOptions = {},
 ): Promise<boolean> {
   assertReplayPartUrl(url)
+  if (replayPartService) return replayPartService.partExists(url, options)
   for (let attempt = 1; ; attempt += 1) {
-    await reserveFetchSlot(options.signal, options.priority)
-    throwIfAborted(options.signal)
-    const timeoutSignal = AbortSignal.timeout(PROBE_TIMEOUT_MS)
-    let response: Response
-    try {
-      response = await fetchReplayUrl(
-        url,
-        options.signal ? AbortSignal.any([options.signal, timeoutSignal]) : timeoutSignal,
-        { range: 'bytes=0-0' },
-      )
-    } catch (error) {
-      if (options.signal?.aborted) throw abortError()
-      throw error
+    const { response, slot, retryDelayMs } = await fetchCdnResponse(url, PROBE_TIMEOUT_MS, {
+      signal: options.signal,
+      priority: options.priority,
+      attempt,
+      headers: { range: 'bytes=0-0' },
+      consume: async (response) => {
+        if (!(await startsWithWrplMagic(response))) {
+          throw new ReplayPartRequestError(null, `${safeUrlLabel(url)}: CDN probe did not return a WRPL part`)
+        }
+      },
+    })
+    if (response.ok) {
+      recordCdnSuccess(slot)
+      return true
     }
     await response.body?.cancel().catch(() => undefined)
-    if (response.ok || response.status === 404 || response.status === 410) {
-      replayFetchAdmission.recordSuccess()
-      return response.ok
+    if (response.status === 404 || response.status === 410) {
+      recordCdnSuccess(slot)
+      return false
     }
-    if (response.status === 429) {
-      const delay = retryDelay(response, attempt - 1)
-      replayFetchAdmission.recordRateLimit()
-      fetchNotBeforeAt = Math.max(fetchNotBeforeAt, Date.now() + delay)
-      if (attempt <= 5) {
-        await sleep(delay, options.signal)
-        continue
-      }
+    if (response.status === 429 && options.retryRateLimited !== false && attempt <= 5 && retryDelayMs <= MAX_INLINE_RETRY_MS) {
+      await sleep(retryDelayMs, options.signal)
+      continue
     }
-    throw new Error(`HTTP ${response.status} при проверке ${safeUrlLabel(url)}`)
+    throw new ReplayPartRequestError(response.status, `HTTP ${response.status} probing ${safeUrlLabel(url)}`)
+  }
+}
+
+async function startsWithWrplMagic(response: Response): Promise<boolean> {
+  const contentRange = response.headers.get('content-range')
+  // Some CDNs ignore Range and return 200. Only an initial byte is needed in either case.
+  if (contentRange !== null && !/^bytes 0-0\/(?:[1-9]\d*|\*)$/i.test(contentRange)) {
+    await response.body?.cancel().catch(() => undefined)
+    return false
+  }
+  if (!response.body) return false
+  const reader = response.body.getReader()
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) return false
+      if (value.byteLength > 0) return value[0] === 0xe5
+    }
+  } finally {
+    await reader.cancel().catch(() => undefined)
+    reader.releaseLock()
   }
 }
 
 function replayPartSizeHint(response: Response): {
   bodyLimitBytes: number
-  peakReservationBytes: number
+  exact: boolean
 } {
   const contentEncoding = response.headers.get('content-encoding')?.trim().toLowerCase()
   if (contentEncoding && contentEncoding !== 'identity') {
     return {
       bodyLimitBytes: REPLAY_PART_MAX_BYTES,
-      peakReservationBytes: REPLAY_PART_MAX_BYTES,
+      exact: false,
     }
   }
   const declared = Number(response.headers.get('content-length'))
@@ -386,37 +698,184 @@ function replayPartSizeHint(response: Response): {
     && declared <= REPLAY_PART_MAX_BYTES) {
     return {
       bodyLimitBytes: declared,
-      // readResponseBuffer пишет identity-body прямо в Buffer заявленного
-      // размера, поэтому chunks и вторая полная копия одновременно не живут.
-      peakReservationBytes: declared,
+      exact: true,
     }
   }
   return {
     bodyLimitBytes: REPLAY_PART_MAX_BYTES,
-    peakReservationBytes: REPLAY_PART_MAX_BYTES,
+    exact: false,
   }
 }
 
-function validateReplayPart(data: Buffer, source: string): void {
-  if (data.length < WRPL_HEADER_BYTES) throw new Error(`${source}: файл короче заголовка WRPL (${data.length} байт)`)
-  if (data.length > REPLAY_PART_MAX_BYTES) throw new Error(`${source}: часть WRPL больше лимита (${data.length} байт)`)
+function validateReplayPart(data: Buffer, source: string, address: ReplayPartAddress | null): void {
+  if (data.length < WRPL_HEADER_BYTES) throw new Error(`${source}: body is shorter than the WRPL header (${data.length} bytes)`)
+  if (data.length > REPLAY_PART_MAX_BYTES) throw new Error(`${source}: replay part exceeds the WRPL size limit (${data.length} bytes)`)
   if (!(data[0] === 0xe5 && data[1] === 0xac && data[2] === 0x00 && data[3] === 0x10)) {
-    throw new Error(`${source}: ответ не является WRPL`)
+    throw new Error(`${source}: response is not a WRPL part`)
   }
+  if (address) {
+    const { sessionId, partNumber } = readReplayPartIdentity(data)
+    if (sessionId !== BigInt(`0x${address.session}`) || partNumber !== address.part) {
+      throw new Error(`${source}: WRPL identity differs from the requested session or part`)
+    }
+  }
+}
+
+async function fetchCdnResponse<T>(
+  url: string,
+  timeoutMs: number,
+  options: {
+    signal: AbortSignal | undefined
+    priority: ReplayFetchPrioritySource | undefined
+    attempt: number
+    headers?: Record<string, string>
+    timing?: ReplayFetchAttemptTiming
+    consume: (response: Response, target: string) => Promise<T>
+    onRedirect?: (from: string, to: string) => void
+  },
+): Promise<{ response: Response; slot: FetchSlot; finalUrl: string; data: T | undefined; retryDelayMs: number }> {
+  // fetchReplayUrl invokes this callback for every request, including the final response.
+  const { signal, priority, attempt, headers, timing, consume } = options
+  let responseSlot!: FetchSlot
+  let retryDelayMs = 0
+  let elapsedNetworkMs = 0
+  let ttfbMs = 0
+  let finalUrl = url
+  let data: T | undefined
+  const address = replayPartAddress(url)
+  const replayKey = address?.session ?? url
+  const partNumber = address?.part ?? 0
+  try {
+      const response = await fetchReplayUrl(url, signal, headers, request, options.onRedirect)
+    return { response, slot: responseSlot, finalUrl, data, retryDelayMs }
+  } catch (error) {
+    return throwReplayTransportError(error, signal)
+  } finally {
+    if (timing) timing.ttfbMs = ttfbMs
+  }
+
+  async function request(target: string, init: RequestInit): Promise<Response> {
+    // Each redirect and fallback needs a slot. Admission waits are outside the network budget.
+    finalUrl = target
+    const tried = new Set<ReplayDownloadRoute>()
+    let transportError: Error | undefined
+    let limited: { response: Response; slot: FetchSlot; delay: number } | undefined
+    const select = (now: number) => chooseFetchRoute(
+      replayDownloadRouteCandidates(target, replayKey, partNumber, tried, now), now, limited !== undefined,
+    )
+    for (;;) {
+      const remainingMs = Math.ceil(timeoutMs - elapsedNetworkMs)
+      const slot = remainingMs > 0 ? await reserveFetchSlot(select, signal, priority) : null
+      throwIfAborted(signal)
+      if (!slot) {
+        if (limited) {
+          responseSlot = limited.slot
+          if (timing) timing.status = limited.response.status
+          retryDelayMs = limited.delay
+          return limited.response
+        }
+        throw transportError ?? new DOMException('Replay CDN request timed out', 'TimeoutError')
+      }
+      if (timing) timing.slotWaitMs += slot.waitMs
+      // A response dispatched just before this slot can still extend its cooldown.
+      if (Math.max(replayFetchAdmission.notBeforeMs, slot.egress?.admission.limit.notBeforeMs ?? 0) > performance.now()) continue
+      const timeoutSignal = AbortSignal.timeout(remainingMs)
+      const requestSignal = signal ? AbortSignal.any([signal, timeoutSignal]) : timeoutSignal
+      const { route } = slot
+      const requestInit = { ...init, signal: requestSignal, ...(route?.dispatcher ? { dispatcher: route.dispatcher } : {}) }
+      const started = performance.now()
+      fetchRequestsStarted++
+      if (tried.size > 0) routeFallbacks += 1
+      const settle = route && startReplayDownloadRoute(route, started)
+      try {
+        const response = await fetch(target, requestInit).finally(() => { ttfbMs += performance.now() - started })
+        if (timing) timing.status = response.status
+          if (response.ok) data = await consume(response, target)
+        settle?.('connected')
+        const delay = scheduleCdnRetry(response, slot, attempt)
+        if (response.status === 429 && route && slot.egress) {
+          tried.add(route)
+          limited = { response, slot, delay }
+          if (select(performance.now())) {
+            await response.body?.cancel().catch(() => undefined)
+            continue
+          }
+        }
+        if (limited && (response.status === 404 || response.status === 410)) {
+          await response.body?.cancel().catch(() => undefined)
+          responseSlot = limited.slot
+          if (timing) timing.status = limited.response.status
+          retryDelayMs = limited.delay
+          return limited.response
+        }
+        if (response.status >= 300 && response.status < 400 && slot.egress) {
+          slot.egress.admission.limit.recordSuccess(slot.egress.sample)
+        }
+        responseSlot = slot
+        retryDelayMs = delay
+        return response
+      } catch (error) {
+        const connectionFailed = error instanceof Error && isReplayTransportError(error)
+        const invalidPart = error instanceof ReplayPartRequestError && error.status === null
+        if (!route || signal?.aborted || (!connectionFailed && !invalidPart)) {
+          settle?.('cancelled')
+          throw error
+        }
+        settle?.(connectionFailed ? 'failed' : 'connected')
+        tried.add(route)
+        transportError = error
+      } finally {
+        elapsedNetworkMs += performance.now() - started
+      }
+    }
+  }
+}
+
+function chooseFetchRoute(
+  routes: readonly (ReplayDownloadRoute | undefined)[],
+  now: number,
+  skipCooling: boolean,
+): FetchRouteChoice | null {
+  let earliest: FetchRouteChoice | null = null
+  for (const route of routes) {
+    const egress = replayRateLimitPerIp ? replayEgressAdmission(route) : undefined
+    const cooldown = egress?.limit.notBeforeMs ?? 0
+    if (skipCooling && cooldown > now) continue
+    const paceAt = egress ? egress.lastStartedAt + egress.limit.intervalMs() : 0
+    const readyAt = Math.max(paceAt, cooldown)
+    const choice = { route, egress, paceAt, readyAt }
+    if (readyAt <= now) return choice
+    if (!earliest || readyAt < earliest.readyAt) earliest = choice
+  }
+  return earliest
+}
+
+function replayEgressAdmission(route: ReplayDownloadRoute | undefined): EgressAdmission {
+  if (!route?.dispatcher) return directEgressAdmission
+  let admission = tunnelEgressAdmissions.get(route)
+  if (!admission) {
+    admission = {
+      limit: new ReplayFetchAdmission(REPLAY_FETCH_PAUSE_MS, undefined, adaptiveFetchAdmission),
+      lastStartedAt: -Infinity,
+    }
+    tunnelEgressAdmissions.set(route, admission)
+  }
+  return admission
 }
 
 function reserveFetchSlot(
+  selectRoute: FetchSlotWaiter['selectRoute'],
   signal?: AbortSignal,
   priority: ReplayFetchPrioritySource = 'normal',
-): Promise<number> {
+): Promise<FetchSlot | null> {
   throwIfAborted(signal)
   return new Promise((resolve, reject) => {
     const waiter: FetchSlotWaiter = {
       resolve,
       reject,
       requestedAt: performance.now(),
-      sequence: fetchSlotSequence++,
       priority,
+      selectRoute,
       ...(signal ? { signal } : {}),
     }
     if (signal) {
@@ -429,6 +888,7 @@ function reserveFetchSlot(
       signal.addEventListener('abort', waiter.onAbort, { once: true })
     }
     fetchSlotQueue.push(waiter)
+    fetchSlotSleepWake?.()
     void pumpFetchSlots()
   })
 }
@@ -438,17 +898,20 @@ async function pumpFetchSlots(): Promise<void> {
   fetchSlotRunning = true
   try {
     while (fetchSlotQueue.length > 0) {
-      const deadline = Math.max(
-        lastFetchAt + replayFetchAdmission.intervalMs(),
-        fetchNotBeforeAt,
-      )
-      const waitMs = deadline - Date.now()
+      const pacingDeadline = lastFetchAt + replayFetchAdmission.intervalMs()
+      const deadline = Math.max(pacingDeadline, replayFetchAdmission.notBeforeMs)
+      const waitMs = deadline - performance.now()
       if (waitMs > 0) {
         await waitForFetchSlotDeadline(waitMs)
         continue
       }
-      const waiter = takeNextFetchSlotWaiter()
-      if (!waiter) continue
+      const now = performance.now()
+      const { index, choice, nextAt } = nextFetchSlotWaiter(now)
+      if (index < 0) {
+        await waitForFetchSlotDeadline(nextAt - now)
+        continue
+      }
+      const waiter = fetchSlotQueue.splice(index, 1)[0]!
       if (waiter.signal?.aborted) {
         waiter.reject(abortError())
         continue
@@ -456,8 +919,23 @@ async function pumpFetchSlots(): Promise<void> {
       if (waiter.signal && waiter.onAbort) {
         waiter.signal.removeEventListener('abort', waiter.onAbort)
       }
-      lastFetchAt = Date.now()
-      waiter.resolve(performance.now() - waiter.requestedAt)
+      if (!choice) {
+        waiter.resolve(null)
+        continue
+      }
+      lastFetchAt = performance.now()
+      const paced = waiter.requestedAt < pacingDeadline && pacingDeadline >= replayFetchAdmission.notBeforeMs
+      const egress = choice.egress
+      const egressSample = egress?.limit.requestSample(
+        waiter.requestedAt < choice.paceAt && choice.paceAt >= (egress?.limit.notBeforeMs ?? 0), lastFetchAt,
+      )
+      if (egress) egress.lastStartedAt = lastFetchAt
+      waiter.resolve({
+        waitMs: lastFetchAt - waiter.requestedAt,
+        sample: replayFetchAdmission.requestSample(paced, lastFetchAt),
+        route: choice.route,
+        egress: egress && egressSample ? { admission: egress, sample: egressSample } : undefined,
+      })
     }
   } finally {
     fetchSlotRunning = false
@@ -480,42 +958,69 @@ function waitForFetchSlotDeadline(ms: number): Promise<void> {
   })
 }
 
-function takeNextFetchSlotWaiter(): FetchSlotWaiter | null {
-  const now = performance.now()
+function nextFetchSlotWaiter(now: number): { index: number; choice: FetchRouteChoice | null; nextAt: number } {
   let selectedIndex = -1
+  let selectedRank = -1
+  let selectedChoice: FetchRouteChoice | null = null
+  let nextAt = Infinity
   for (let index = 0; index < fetchSlotQueue.length; index += 1) {
     const candidate = fetchSlotQueue[index]!
-    if (selectedIndex < 0) {
-      selectedIndex = index
+    const choice = candidate.selectRoute(now)
+    if (choice && choice.readyAt > now) {
+      nextAt = Math.min(nextAt, choice.readyAt)
       continue
     }
-    const selected = fetchSlotQueue[selectedIndex]!
-    const candidateRank = effectiveFetchPriority(candidate, now)
-    const selectedRank = effectiveFetchPriority(selected, now)
-    if (candidateRank > selectedRank || (candidateRank === selectedRank && candidate.sequence < selected.sequence)) {
+    const rank = effectiveFetchPriority(candidate, now)
+    if (rank > selectedRank) {
       selectedIndex = index
+      selectedRank = rank
+      selectedChoice = choice
     }
   }
-  return selectedIndex >= 0 ? fetchSlotQueue.splice(selectedIndex, 1)[0]! : null
+  return { index: selectedIndex, choice: selectedChoice, nextAt }
 }
 
 function effectiveFetchPriority(waiter: FetchSlotWaiter, now: number): number {
-  const current = typeof waiter.priority === 'function' ? waiter.priority() : waiter.priority
-  const base = fetchPriorityRank(current)
+  const base = replayFetchPriorityRank(waiter.priority)
   const aging = Math.floor(Math.max(0, now - waiter.requestedAt) / FETCH_PRIORITY_AGING_MS)
   return Math.min(2, base + aging)
 }
 
-function fetchPriorityRank(priority: ReplayFetchPriority): number {
-  if (priority === 'live') return 2
-  if (priority === 'normal') return 1
-  return 0
+export function replayFetchPriorityRank(priority: ReplayFetchPrioritySource = 'normal'): number {
+  const current = typeof priority === 'function' ? priority() : priority
+  if (current === 'live') return 2
+  if (current === 'background') return 0
+  return 1
 }
 
-function retryDelay(response: Response, attempt: number): number {
-  const retryAfter = Number(response.headers.get('retry-after'))
-  if (Number.isFinite(retryAfter) && retryAfter > 0) return Math.min(retryAfter * 1000, 30_000)
-  return 700 * (attempt + 1)
+function recordCdnSuccess(slot: FetchSlot): void {
+  replayFetchAdmission.recordSuccess(slot.sample)
+  slot.egress?.admission.limit.recordSuccess(slot.egress.sample)
+  fetchSlotSleepWake?.()
+}
+
+function scheduleCdnRetry(response: Response, slot: FetchSlot, attempt: number): number {
+  if (response.status !== 429 && response.status !== 503) return 0
+  const header = response.headers.get('retry-after')?.trim()
+  const requested = !header ? Number.NaN
+    : /^\d+(?:\.\d+)?$/.test(header) ? Number(header) * 1000 : Date.parse(header) - Date.now()
+  const retryAfter = Number.isNaN(requested)
+    ? null
+    : Math.min(MAX_RETRY_AFTER_MS, Math.max(0, requested))
+  if (response.status === 429) {
+    const egress = slot.egress
+    if (egress) scopedRateLimitEvents += 1
+    const delay = egress
+      ? egress.admission.limit.recordRateLimit(egress.sample, retryAfter, attempt)
+      : replayFetchAdmission.recordRateLimit(slot.sample, retryAfter, attempt)
+    fetchSlotSleepWake?.()
+    return delay
+  }
+  if (retryAfter !== null) {
+    replayFetchAdmission.deferFor(retryAfter)
+    fetchSlotSleepWake?.()
+  }
+  return 0
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -535,13 +1040,31 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 
 export async function dropReplayCache(sessionIdHex: string): Promise<void> {
   if (!/^[0-9a-f]{12,20}$/i.test(sessionIdHex)) return
-  const session = sessionIdHex.toLowerCase()
-  const directory = path.resolve(CACHE_DIR, session)
-  const root = path.resolve(CACHE_DIR) + path.sep
-  if (!directory.startsWith(root)) return
+  const session = canonicalReplaySessionHex(sessionIdHex)
   await withSessionAccess(cacheSessionKey(CACHE_DIR, session), 'write', undefined, () =>
-    rm(directory, { recursive: true, force: true }).catch(() => undefined),
+    Promise.all(replaySessionAliases(session).map(alias =>
+      rm(path.join(CACHE_DIR, alias), { recursive: true, force: true }).catch(() => undefined),
+    )),
   )
+}
+
+function replaySessionAliases(session: string): string[] {
+  // Historic cache directories used the hex width in the CDN URL.
+  const significant = BigInt(`0x${session}`).toString(16)
+  return Array.from({ length: 21 - Math.max(12, significant.length) }, (_, index) =>
+    significant.padStart(Math.max(12, significant.length) + index, '0'),
+  )
+}
+
+/** Drops a rejected part without discarding the other downloads of its replay. */
+export async function invalidateReplayPart(sessionIdHex: string, partNumber: number): Promise<void> {
+  if (!/^[0-9a-f]{12,20}$/i.test(sessionIdHex) || !Number.isInteger(partNumber) || partNumber < 0 || partNumber >= MAX_REPLAY_PARTS) return
+  const session = canonicalReplaySessionHex(sessionIdHex)
+  const filename = replayPartFilename(partNumber)
+  const file = path.resolve(CACHE_DIR, session, filename)
+  await withPartLock(file, undefined, () => withSessionAccess(cacheSessionKey(CACHE_DIR, session), 'read', undefined, () =>
+    Promise.all(replaySessionAliases(session).map(alias => rm(path.join(CACHE_DIR, alias, filename), { force: true }))),
+  ))
 }
 
 function startCleanup(): void {
@@ -722,7 +1245,7 @@ function grantSessionWaiter(key: string, gate: SessionGate, waiter: SessionWaite
 }
 
 function cacheSessionKey(cacheDirectory: string, session: string): string {
-  return `${path.resolve(cacheDirectory)}\u0000${session}`
+  return `${path.resolve(cacheDirectory)}\u0000${canonicalReplaySessionHex(session)}`
 }
 
 function emitPartTiming(callback: ReplayPartFetchOptions['onTiming'], timing: ReplayPartTiming): void {

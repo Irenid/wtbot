@@ -72,7 +72,7 @@ test('ссылки на части: предел числа частей и фо
   )
   assert.match(resolveReplayPartUrls({ url: `${CDN}?x=1`, partsCount: 0 }).problem ?? '', /без query/)
   const tooMany = Array.from({ length: MAX_REPLAY_PARTS + 1 }, (_, i) => `${CDN}${String(i).padStart(4, '0')}.wrpl`)
-  assert.match(resolveReplayPartUrls({ replayParts: tooMany }).problem ?? '', /больше предела/)
+  assert.match(resolveReplayPartUrls({ replayParts: tooMany }).problem ?? '', /exceed the limit/)
   // Некорректный явный список не мешает корректному шаблону url + partsCount.
   assert.deepEqual(
     resolveReplayPartUrls({ replayParts: ['https://localhost/a/0000.wrpl'], url: CDN, partsCount: 0 }).urls,
@@ -101,7 +101,7 @@ test('перенаправление части проверяется той ж
       const base = `http://127.0.0.1:${address.port}`
       await assert.rejects(
         fetchReplayUrl(`${base}/redirect-out/0000.wrpl`, AbortSignal.timeout(5_000)),
-        /перенаправление части WRPL отклонено/,
+          /WRPL part redirect rejected/,
       )
       const response = await fetchReplayUrl(`${base}/redirect-in/0000.wrpl`, AbortSignal.timeout(5_000))
       assert.equal(response.status, 200)

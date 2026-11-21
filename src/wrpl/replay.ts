@@ -1,6 +1,13 @@
 import { parseBlk, type BlkMap, type BlkValue } from './blk.js'
 import { MAX_REPLAY_PARTS, replayUrlStructureProblem } from './replay-url-policy.js'
-import { fetchReplayPart, replayPartExists, type ReplayFetchPrioritySource } from './replay-cache.js'
+import {
+  cachedReplayPartsAvailable,
+  fetchReplayPart,
+  replayPartExists,
+  ReplayPartRequestError,
+  type ReplayCdnFetchOptions,
+} from './replay-cache.js'
+import { readReplayPartIdentity } from './replay-part-integrity.js'
 import { runWorkerTask, transferableBuffer, type WorkerPriority } from '../workers/pool.js'
 
 /**
@@ -25,11 +32,14 @@ import { runWorkerTask, transferableBuffer, type WorkerPriority } from '../worke
  */
 
 const HEADER_SIZE = 1226
+export const REPLAY_STREAM_HEADER_SIZE = 1234
 
 export interface WrplHeader {
   version: number
-  /** Версия игры из metadata сайта; в бинарном заголовке её нет. */
+  /** Version supplied by the Replay API. */
   gameVersion?: string
+  /** Build recorded at the end of the WRPL header. */
+  recordedGameVersion?: string
   level: string
   battleType: string
   environment: string
@@ -58,9 +68,16 @@ export function parseWrplHeader(buf: Buffer): WrplHeader {
     const end = chunk.indexOf(0)
     return chunk.subarray(0, end < 0 ? len : end).toString('utf8')
   }
-  const sessionId = buf.readBigUInt64LE(732)
+  const { sessionId, partNumber } = readReplayPartIdentity(buf)
+  const build = buf.length >= REPLAY_STREAM_HEADER_SIZE
+    ? [1232, 1230, 1228, 1226].map(offset => buf.readUInt16LE(offset))
+    : []
+  const buildMajor = build[0]
+  const recordedGameVersion = buildMajor !== undefined && buildMajor > 0 && buildMajor < 100
+    ? build.join('.') : undefined
   return {
     version: buf.readInt32LE(4),
+    ...(recordedGameVersion ? { recordedGameVersion } : {}),
     level: cstr(8, 128),
     battleType: cstr(396, 128),
     environment: cstr(524, 128),
@@ -69,7 +86,7 @@ export function parseWrplHeader(buf: Buffer): WrplHeader {
     difficulty: buf[688]!,
     sessionId: sessionId.toString(10),
     sessionIdHex: sessionId.toString(16).padStart(16, '0'),
-    partNumber: buf[740]!,
+    partNumber,
     isServer: buf[742] === 0x5a,
     settingsBlkSize: buf.readUInt16LE(748),
     locName: cstr(780, 128),
@@ -106,6 +123,8 @@ export interface ReplayPlayerResult {
   title?: string | null
   /** The lineup (matchingInfo crafts_info): internal ids in slot order, not what was driven. */
   vehicles: string[]
+  lineupRanks?: ReplayLineupRanks
+  extraCounters?: ReplayResultCounters
   /** From the events (player-events.ts); undefined — unknown, readers use the lineup. */
   playedVehicles?: string[] | undefined
   /** The bot slot that played for this player (player-events.ts). */
@@ -118,6 +137,18 @@ export interface ReplayPlayerResult {
   slotNick?: string | null | undefined
   /** The game's anonymiser name this player showed in the battle (fakeName of the Replay API item); null/absent — none. */
   fakeName?: string | null | undefined
+}
+
+export interface ReplayLineupRanks {
+  mrank?: number
+  vehicles: { model: string; index: number; rank?: number; mrank?: number; rankUnused?: boolean }[]
+}
+
+export interface ReplayResultCounters {
+  humanKills?: number
+  aiNavalKills?: number
+  missileEvades?: number
+  shellInterceptions?: number
 }
 
 export interface ReplayResults {
@@ -147,23 +178,43 @@ export function parseReplayResults(resultsBlk: Buffer): ReplayResults {
   const players: ReplayPlayerResult[] = []
 
   // Техника: matchingInfo.<userId>.crafts_info.{array0, array1, ...}.name
-  const vehiclesOf = (userId: string): string[] => {
-    const vehicles: string[] = []
-    const craftsInfo = asMap(asMap(matchingInfo[userId])['crafts_info'])
+  const optionalCount = (source: BlkMap, key: string): number | undefined => {
+    const value = source[key]
+    return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+  }
+  const lineupOf = (userId: string): ReplayLineupRanks => {
+    const vehicles: ReplayLineupRanks['vehicles'] = []
+    const player = asMap(matchingInfo[userId])
+    const craftsInfo = asMap(player['crafts_info'])
     const slots = Object.keys(craftsInfo)
       .filter((k) => /^array\d+$/.test(k))
       .sort((a, b) => Number(a.slice(5)) - Number(b.slice(5)))
     for (const slot of slots) {
-      const name = str(asMap(craftsInfo[slot]), 'name')
-      if (name) vehicles.push(name)
+      const craft = asMap(craftsInfo[slot])
+      const model = str(craft, 'name')
+      if (!model) continue
+      const rank = optionalCount(craft, 'rank')
+      const mrank = optionalCount(craft, 'mrank')
+      const rankUnused = typeof craft['rankUnused'] === 'boolean' ? craft['rankUnused'] : undefined
+      vehicles.push({
+        model, index: Number(slot.slice(5)),
+        ...(rank === undefined ? {} : { rank }), ...(mrank === undefined ? {} : { mrank }),
+        ...(rankUnused === undefined ? {} : { rankUnused }),
+      })
     }
-    return vehicles
+    const mrank = optionalCount(player, 'mrank')
+    return { vehicles, ...(mrank === undefined ? {} : { mrank }) }
   }
 
   for (const p of asArray(root['player'])) {
     const pm = asMap(p)
     const userId = str(pm, 'userId')
     if (!userId) continue
+    const lineupRanks = lineupOf(userId)
+    const humanKills = optionalCount(pm, 'humanKills')
+    const aiNavalKills = optionalCount(pm, 'aiNavalKills')
+    const missileEvades = optionalCount(pm, 'missileEvades')
+    const shellInterceptions = optionalCount(pm, 'shellIntgerceptions')
 
     players.push({
       userId,
@@ -184,7 +235,13 @@ export function parseReplayResults(resultsBlk: Buffer): ReplayResults {
       teamKills: num(pm, 'teamKills'),
       squadId: num(pm, 'squadId'),
       autoSquad: bool(pm, 'autoSquad'),
-      vehicles: vehiclesOf(userId),
+      vehicles: lineupRanks.vehicles.map(vehicle => vehicle.model),
+      lineupRanks,
+      extraCounters: {
+        ...(humanKills === undefined ? {} : { humanKills }), ...(aiNavalKills === undefined ? {} : { aiNavalKills }),
+        ...(missileEvades === undefined ? {} : { missileEvades }),
+        ...(shellInterceptions === undefined ? {} : { shellInterceptions }),
+      },
     })
   }
 
@@ -194,6 +251,7 @@ export function parseReplayResults(resultsBlk: Buffer): ReplayResults {
   const knownIds = new Set(players.map((p) => p.userId))
   for (const userId of Object.keys(matchingInfo)) {
     if (knownIds.has(userId)) continue
+    const lineupRanks = lineupOf(userId)
     players.push({
       userId,
       name: '',
@@ -213,7 +271,8 @@ export function parseReplayResults(resultsBlk: Buffer): ReplayResults {
       teamKills: -1,
       squadId: -1,
       autoSquad: false,
-      vehicles: vehiclesOf(userId),
+      vehicles: lineupRanks.vehicles.map(vehicle => vehicle.model),
+      lineupRanks,
     })
   }
 
@@ -242,17 +301,25 @@ export interface ReplayPartsResolution {
 }
 
 function explicitPartUrls(parts: unknown): ReplayPartsResolution {
-  if (!Array.isArray(parts)) return { urls: [], problem: 'replayParts не является списком' }
+  if (!Array.isArray(parts)) return { urls: [], problem: 'replayParts is not an array' }
   if (parts.length > MAX_REPLAY_PARTS) {
-    return { urls: [], problem: `частей ${parts.length} больше предела ${MAX_REPLAY_PARTS}` }
+    return { urls: [], problem: `${parts.length} replay parts exceed the limit of ${MAX_REPLAY_PARTS}` }
   }
-  const urls: string[] = []
+  const byNumber = new Map<number, string>()
+  let lastNumber = -1
   for (const part of parts) {
-    if (typeof part !== 'string') return { urls: [], problem: 'ссылка на часть не является строкой' }
+    if (typeof part !== 'string') return { urls: [], problem: 'replay part URL is not a string' }
     const problem = replayUrlStructureProblem(part, true)
     if (problem !== null) return { urls: [], problem }
-    urls.push(part)
+    const number = Number(new URL(part).pathname.slice(-9, -5))
+    if (number >= MAX_REPLAY_PARTS) return { urls: [], problem: `replay part number ${number} exceeds the limit` }
+    if (!byNumber.has(number)) byNumber.set(number, part)
+    lastNumber = Math.max(lastNumber, number)
   }
+  const sample = byNumber.get(lastNumber)
+  if (!sample) return { urls: [], problem: null }
+  // Recover holes in the listing using the same URL template as for the unlisted tail.
+  const urls = Array.from({ length: lastNumber + 1 }, (_, index) => byNumber.get(index) ?? replayPartUrlAt(sample, index)!)
   return { urls, problem: null }
 }
 
@@ -309,24 +376,53 @@ export function replayPartUrlAt(sample: string, index: number): string | null {
 }
 
 /**
- * Replay API показывает бой раньше, чем сервер дописал реплей: partsCount
- * записи бывает ранним, и последних частей (с итогами боя) в списке нет —
- * разбор вышел бы обрезанным. Части после известных ищутся на CDN, пока
- * очередной нет. Сбой проверки пробрасывается: без ответа CDN неизвестно,
- * полон ли список, и бой повторяется, как при сбое скачивания, а не
- * разбирается с неполным списком.
+ * A listing may predate the replay's final part. Check the tail until the
+ * CDN confirms a missing part. Other probe failures leave the list unverified.
  */
 export async function withUnlistedReplayParts(
   urls: readonly string[],
-  options: { signal?: AbortSignal; priority?: ReplayFetchPrioritySource } = {},
+  options: ReplayCdnFetchOptions = {},
 ): Promise<string[]> {
-  const result = [...urls]
-  const sample = urls.at(-1)
-  if (sample === undefined) return result
-  // Последовательно: конец списка — первая отсутствующая часть.
+  return (await scanReplayPartTail(urls, options, false)).urls
+}
+
+export interface ReplayPartDownloadPlan {
+  urls: string[]
+  /** The caller must establish finality when the unlisted tail could not be checked. */
+  tailProbeError?: ReplayPartRequestError
+}
+
+export function planReplayPartDownloads(
+  urls: readonly string[],
+  options: ReplayCdnFetchOptions = {},
+): Promise<ReplayPartDownloadPlan> {
+  return scanReplayPartTail(urls, options, true)
+}
+
+async function scanReplayPartTail(
+  urls: readonly string[],
+  options: ReplayCdnFetchOptions,
+  allowCached: boolean,
+): Promise<ReplayPartDownloadPlan> {
+  const { urls: result, problem } = explicitPartUrls(urls)
+  if (problem) throw new Error(problem)
+  const sample = result.at(-1)
+  if (sample === undefined) return { urls: result }
+  // Each probe depends on the previous part existing.
   for (;;) {
     const next = replayPartUrlAt(sample, result.length)
-    if (next === null || !(await replayPartExists(next, options))) return result
+    if (next === null) return { urls: result }
+    try {
+      if (!(await replayPartExists(next, options))) return { urls: result }
+    } catch (error) {
+      if (allowCached && error instanceof ReplayPartRequestError
+        && (error.status === null || error.status === 408 || error.status === 429 || (error.status >= 500 && error.status <= 599))
+        && await cachedReplayPartsAvailable(result)) {
+        options.signal?.throwIfAborted()
+        return { urls: result, tailProbeError: error }
+      }
+      throw error
+    }
     result.push(next)
   }
 }

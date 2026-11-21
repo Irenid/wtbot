@@ -8,8 +8,11 @@ import type { BattleEventSummary } from '../workers/protocol.js'
 import { decodeEventsPayloadProfiled, encodeEventsJson, type EventsDecodeProfile } from './events-codec.js'
 import { canonicalizeReplayEvents } from './events-repair.js'
 import { applyPlayerEventFacts } from './player-events.js'
+import { InvalidReplayPartError } from './replay-part-integrity.js'
+import { buildReplayMatchContext } from './replay-match-context.js'
 import { fillSquadronTags } from './squadron-tags.js'
 import { parseComponentHashMaps } from './ecs.js'
+import { roundTrajectoryCoordinate, type SpaceTime } from './trajectory.js'
 import {
   extractReplayEventsProfiled,
   isValidReplayChatChannel,
@@ -63,16 +66,35 @@ export async function parseBattleParts(
   if (parts.length === 0) throw new Error('empty replay part list')
   const totalStarted = performance.now()
   let phaseStarted = totalStarted
-  const header = parseWrplHeader(parts[0]!)
+  const ordered = parts.map((part) => ({ part, header: parseWrplHeader(part) }))
+    .sort((a, b) => a.header.partNumber - b.header.partNumber)
+  const first = ordered[0]!
+  const header = first.header
+  const partNumbers = new Set<number>()
+  for (const { header: part } of ordered) {
+    if (!part.isServer || part.sessionId !== header.sessionId || part.version !== header.version) {
+      throw new Error(`WRPL part ${part.partNumber} does not match the server replay header`)
+    }
+    if (partNumbers.has(part.partNumber)) throw new Error(`Duplicate WRPL part ${part.partNumber}`)
+    partNumbers.add(part.partNumber)
+  }
   if (meta.gameVersion) header.gameVersion = meta.gameVersion
   let results: ReplayResults | null = null
-  for (let i = parts.length - 1; i >= 0; i--) {
-    const part = parts[i]!
-    const currentHeader = parseWrplHeader(part)
-    if (currentHeader.resultsBlkOffset > 0 && currentHeader.resultsBlkOffset < part.length) {
-      results = parseReplayResults(part.subarray(currentHeader.resultsBlkOffset))
-      break
+  let resultsPartNumber: number | null = null
+  for (let i = ordered.length - 1; i >= 0; i--) {
+    const { part, header: currentHeader } = ordered[i]!
+    if (currentHeader.resultsBlkOffset === 0) continue
+    if (currentHeader.resultsBlkOffset <= 1234 + currentHeader.settingsBlkSize || currentHeader.resultsBlkOffset >= part.length) {
+      throw new InvalidReplayPartError(currentHeader.partNumber, 'Invalid results-BLK offset')
     }
+    try {
+      results = parseReplayResults(part.subarray(currentHeader.resultsBlkOffset))
+    } catch (cause) {
+      const message = cause instanceof Error ? cause.message : String(cause)
+      throw new InvalidReplayPartError(currentHeader.partNumber, `Cannot decode results-BLK: ${message}`, { cause })
+    }
+    resultsPartNumber = currentHeader.partNumber
+    break
   }
   // ingest.ts isIncompleteReplayParse matches this text: the replay is not fully uploaded yet.
   if (!results) throw new Error('no replay part holds a results-BLK')
@@ -103,13 +125,17 @@ export async function parseBattleParts(
   }
   // The stored rows, as the repair pass sees them: its facts must come out the same.
   const participants = battleParticipants(results.players, meta.listedUserIds)
+  if (events.telemetry) events.telemetry.match = buildReplayMatchContext(first.part, header, participants)
   applyPlayerEventFacts(participants, events)
   // After the facts: they give a team-0 player the team its marker names.
   fillSquadronTags(participants)
-  const summary = summarizeEvents(events)
+  const summary = {
+    ...summarizeEvents(events),
+    finalPacket: extracted.finalPacketPartNumber !== null && resultsPartNumber === extracted.finalPacketPartNumber,
+  }
   const normalizeMs = performance.now() - phaseStarted
   phaseStarted = performance.now()
-  const battle = buildBattleInput(meta, header, results, events, levelSettingsOf(parts[0]!), summary)
+  const battle = buildBattleInput(meta, header, results, events, levelSettingsOf(first.part), summary)
   const transformAndGzipMs = performance.now() - phaseStarted
   return {
     header,
@@ -137,20 +163,23 @@ export function levelSettingsOf(part0: Buffer): string | null {
 }
 
 function roundEventsInPlace(events: ReplayEvents): void {
+  // Kill positions can point at the same samples as the tracks.
+  const roundKillPosition = (point: SpaceTime | null): SpaceTime | null => point && {
+    ...point,
+    x: Math.round(point.x),
+    y: Math.round(point.y),
+    z: Math.round(point.z),
+  }
+  for (const kill of events.kills) {
+    kill.killerPos = roundKillPosition(kill.killerPos)
+    kill.victimPos = roundKillPosition(kill.victimPos)
+  }
   for (const unit of events.units) {
     for (const point of unit.path) {
       point.t = Math.round(point.t)
-      point.x = Math.round(point.x)
-      point.y = Math.round(point.y)
-      point.z = Math.round(point.z)
-    }
-  }
-  for (const kill of events.kills) {
-    for (const point of [kill.killerPos, kill.victimPos]) {
-      if (!point) continue
-      point.x = Math.round(point.x)
-      point.y = Math.round(point.y)
-      point.z = Math.round(point.z)
+      point.x = roundTrajectoryCoordinate(point.x)
+      point.y = roundTrajectoryCoordinate(point.y)
+      point.z = roundTrajectoryCoordinate(point.z)
     }
   }
 }
@@ -261,7 +290,7 @@ function buildBattleInput(
     durationSec: Math.round(results.timePlayed),
     endTimeMs: events.endTime,
     teamWon: events.teamWon,
-    gameVersion: meta.gameVersion ?? String(header.version),
+    gameVersion: meta.gameVersion ?? header.recordedGameVersion ?? String(header.version),
     missionSettings,
     players,
     kills,
@@ -272,7 +301,7 @@ function buildBattleInput(
   }
 }
 
-/** Полный ReplayEvents (без диагностических errors) → блоб events-codec.ts (колоночный формат). */
+/** Store decoded replay events without the diagnostics. */
 export function encodeEventsBlob(events: ReplayEvents): Buffer {
   const payload: Omit<ReplayEvents, 'errors'> = {
     teamWon: events.teamWon,
@@ -282,6 +311,14 @@ export function encodeEventsBlob(events: ReplayEvents): Buffer {
     chat: events.chat,
     units: events.units,
     zones: events.zones,
+    ...(events.captures ? { captures: events.captures } : {}),
+    ...(events.projectileImpacts ? { projectileImpacts: events.projectileImpacts } : {}),
+    ...(events.spawns ? { spawns: events.spawns } : {}),
+    ...(events.moduleEvents ? { moduleEvents: events.moduleEvents } : {}),
+    ...(events.repairEvents ? { repairEvents: events.repairEvents } : {}),
+    ...(events.ammunition ? { ammunition: events.ammunition } : {}),
+    ...(events.captureProgress ? { captureProgress: events.captureProgress } : {}),
+    ...(events.telemetry ? { telemetry: events.telemetry } : {}),
     endTime: events.endTime,
   }
   return encodeEventsJson(JSON.stringify(payload))

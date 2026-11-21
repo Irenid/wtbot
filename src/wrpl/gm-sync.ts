@@ -11,6 +11,7 @@
  */
 import { BitReader, EofError } from './bit-reader.js'
 import type { SpaceTime } from './replay-events.js'
+import { readGroundAngle, readGroundTurrets, type GroundTurretAngles } from './replay-turrets.js'
 
 /**
  * GMSync — позиции наземной техники из MPI-сообщения
@@ -35,7 +36,9 @@ import type { SpaceTime } from './replay-events.js'
 
 const HISTORY_BITS = 5
 const INDEX_BITS = 13
+const INDEX_MASK = (1 << INDEX_BITS) - 1
 const HISTORY_SIZE = 1 << HISTORY_BITS
+const MAX_TURRET_SAMPLE_AGE_MS = 250
 
 // ---------- битовый RLE-кодек rle0ki (delta/rle.cpp) ----------
 
@@ -147,55 +150,85 @@ function applyPatch(base: Buffer, delta: Buffer): Buffer {
 
 // ---------- дельта-декомпрессия (delta/deltaCompression.cpp) ----------
 
+interface TurretState {
+  time: number
+  state: Buffer
+  positionEnd: number
+  fullPrecision: boolean
+  count: number
+}
+
+export interface GroundTurretSample {
+  /** Time of the ground sync sample in milliseconds. */
+  time: number
+  hull: { yawDeg: number; pitchDeg: number; rollDeg: number }
+  mounts: (GroundTurretAngles & { weaponIndex: number })[]
+  velocity?: [number, number, number]
+}
+
+export interface GroundWeaponState {
+  loadedAmmoIndex: number
+  selectedAmmoIndex: number
+  lastShotSec: number
+  /** Zero has no established meaning as a readiness timestamp. */
+  readyRawSec: number
+}
+
 class DeltaHistory {
   baseHist: (Buffer | null)[] = new Array(HISTORY_SIZE).fill(null)
   curPacketNo = 0
+  turretState: TurretState | undefined
+  ammunition: { time: number; weapons: number[][] } | undefined
 
   isValidBase(packetNo: number): boolean {
-    if (((this.curPacketNo - packetNo) >>> 0) >= HISTORY_SIZE) return false
+    if (((this.curPacketNo - packetNo) & INDEX_MASK) >= HISTORY_SIZE) return false
     const b = this.baseHist[packetNo & (HISTORY_SIZE - 1)]
     return b !== null && b !== undefined && b.length > 0
   }
 }
 
-/** Индексы по модулю 2^bits: идёт ли idx1 раньше idx2 с учётом переполнения */
-function idxLess(idx1: number, idx2: number, bits: number): boolean {
-  const d = (idx2 - idx1) & ((1 << bits) - 1)
-  return d < 1 << (bits - 1)
+/** Sequence order within half a cycle, including equal packet numbers. */
+function packetAtOrBefore(first: number, second: number): boolean {
+  return ((second - first) & INDEX_MASK) < (1 << (INDEX_BITS - 1))
 }
 
-/** Читает один дельта-блок из r, возвращает восстановленное состояние или null */
-function readDelta(r: BitReader, history: DeltaHistory, rleScratch: Buffer): Buffer | null {
+/** Reads one bounded delta block and returns its reconstructed state. */
+function readDelta(r: BitReader, history: DeltaHistory, rleScratch: Buffer): Buffer | { error: unknown } | null {
   const fullDiff = r.readBit()
   const packetNoDelta = r.readUnsignedBits(HISTORY_BITS)
   const nextPacketNo = r.readUnsignedBits(INDEX_BITS)
   const compressedSize = r.readCompressed()
   r.alignToByteBoundary()
   const encoded = r.readBytes(compressedSize)
-  const block = fullDiff ? Buffer.from(encoded) : encoded
 
-  const basePacketNo = (nextPacketNo - packetNoDelta) >>> 0
-  if (!fullDiff && !history.isValidBase(basePacketNo)) return null // базы нет — ждём fullDiff
+  const basePacketNo = (nextPacketNo - packetNoDelta) & INDEX_MASK
+  if (!fullDiff && !history.isValidBase(basePacketNo)) return null
 
   let result: Buffer
   if (fullDiff) {
-    result = block
+    result = Buffer.from(encoded)
   } else {
-    const delta = rle0kiDecompressInto(block, rleScratch)
+    let delta: Buffer
+    try {
+      delta = rle0kiDecompressInto(encoded, rleScratch)
+    } catch (error) {
+      // The outer reader is already past the encoded block. Keep reading its packet.
+      return { error }
+    }
     result = applyPatch(history.baseHist[basePacketNo & (HISTORY_SIZE - 1)]!, delta)
   }
 
-  let inOrder = idxLess(history.curPacketNo, nextPacketNo, INDEX_BITS)
-  if (!inOrder && idxLess(nextPacketNo + HISTORY_SIZE - 1, history.curPacketNo, INDEX_BITS)) {
-    if (fullDiff) inOrder = true // слишком старый полный пакет — принимаем как сброс
+  let inOrder = packetAtOrBefore(history.curPacketNo, nextPacketNo)
+  if (!inOrder && packetAtOrBefore(nextPacketNo + HISTORY_SIZE - 1, history.curPacketNo)) {
+    if (fullDiff) inOrder = true // a complete state can restart an out-of-window history
     else return null
   }
   if (inOrder) {
-    // очистить кольцо на промежутке (cur; next] — эти записи устарели
+    // Clear only the slots skipped on the way to the new head.
     let cur = history.curPacketNo
     let iter = 0
     while (cur !== nextPacketNo && iter++ < HISTORY_SIZE) {
-      cur = (cur + 1) >>> 0
+      cur = (cur + 1) & INDEX_MASK
       history.baseHist[cur & (HISTORY_SIZE - 1)] = null
     }
     history.curPacketNo = nextPacketNo
@@ -214,162 +247,35 @@ function unpackPackedPos(tv1: number, tv2: number): { x: number; y: number; z: n
   return { x, y, z }
 }
 
-function readSensor(r: BitReader): void {
-  const firstBool = r.readBit()
-  const sensorType = r.readByte() >> 4
-  switch (sensorType) {
-    case 1: {
-      if (!r.readBit()) return
-      const bitPacked = r.readU16()
-      r.readBytes(4) // f32
-      r.readU16()
-      r.readU16()
-      r.readU16()
-      if (bitPacked & 0x8000) r.readByte()
-      if (r.readBit()) r.readByte()
-      break
-    }
-    case 2: {
-      if (!firstBool) return
-      r.readBit()
-      r.readU16()
-      r.ignoreBytes(24)
-      r.readU32()
-      break
-    }
-    case 4:
-      if (r.readBit()) r.ignoreBytes(12)
-      break
-    default:
-      throw new Error(`gm: сенсор типа ${sensorType}`)
-  }
-  if (r.readBit()) {
-    const count = r.readUnsignedBits(6)
-    for (let i = 0; i < count; i++) r.readU32()
-    r.ignoreBits(6)
-  }
-}
-
-function readTarget(r: BitReader): void {
-  r.readByte()
-  r.readByte()
-  if (r.readBit()) r.ignoreBytes(12) // Point3
-  if (r.readBit()) {
-    r.ignoreBytes(12) // Point3
-    r.ignoreBytes(6) // 3×i16 (read_vector)
-  } else {
-    r.ignoreBytes(24) // 2×Point3
-  }
-  r.readU32() // f32
-  r.readBit()
-  r.readBit()
-  if (r.readBit()) r.readByte()
-  r.readBit()
-  const hasV14 = r.readBit()
-  r.readBit()
-  if (hasV14) r.readByte()
-  if (r.readBit()) r.readU32()
-}
-
-/**
- * Состояние машины из восстановленного дельта-потока.
- * Возвращает позицию (если в этом состоянии она есть).
- */
-export function parseVehicleState(
+/** Read the stable position prefix of a length-delimited ground state. */
+export function parseVehiclePosition(
   state: Buffer,
   val1: boolean,
-  turretCount: number,
 ): { x: number; y: number; z: number } | null {
-  const r = new BitReader(state)
-  let pos: { x: number; y: number; z: number } | null = null
+  return readVehiclePosition(new BitReader(state), val1)
+}
 
-  r.readByte() // v1
-  if (r.readBit()) {
-    if (val1) {
-      r.ignoreBytes(16) // 4×f32
-      if (r.readBit()) r.ignoreBytes(84) // 21×f32
-    } else {
-      r.ignoreBytes(6) // euler 3×i16
-    }
-    r.readBit() // bool2
-    const rawPos = r.readBit()
-    if (rawPos) {
-      const b = r.readBytes(12)
-      pos = { x: b.readFloatLE(0), y: b.readFloatLE(4), z: b.readFloatLE(8) }
-    } else {
-      const tv1 = r.readU32()
-      const tv2 = r.readU32()
-      pos = unpackPackedPos(tv1, tv2)
-    }
-    if (val1) r.ignoreBytes(12) // скорость 3×f32
-    else r.ignoreBytes(6) // 3×i16
-    r.ignoreBytes(3) // 3×i8
-    if (r.readBit()) r.ignoreBytes(4)
-    r.readByte() // local_584
-    if (r.readBit()) {
-      // bool5: редкий блок (порт из декомпилята как есть)
-      r.ignoreBytes(6)
-      if (r.readBit()) r.ignoreBytes(2)
-      r.readBit()
-      r.ignoreBytes(4)
-      r.ignoreBytes(4)
-    }
-    r.readBit()
-    r.readBit()
-    if (r.readBit()) {
-      // bool8: набор флагов и битовых полей
-      r.readByte()
-      for (let i = 0; i < 7; i++) r.readBit()
-      r.readByte()
-      r.readByte()
-      r.ignoreBits(5)
-      r.ignoreBits(4)
-      r.ignoreBits(4)
-      r.ignoreBits(2)
-      r.ignoreBits(3)
-      r.ignoreBits(4)
-    }
-    if (r.readBit()) {
-      const subCount = r.readByte()
-      if (subCount > 4) throw new Error(`gm: субмашин ${subCount} > 4`)
-      for (let i = 0; i < subCount; i++) {
-        r.ignoreBytes(6) // euler 3×i16
-        r.ignoreBytes(3) // 3×i8
-        r.ignoreBytes(12) // Point3
-      }
-    }
+function readVehiclePosition(r: BitReader, val1: boolean): { x: number; y: number; z: number } | null {
+  r.readByte() // state flags
+  if (!r.readBit()) return null
+
+  if (val1) {
+    r.ignoreBytes(16) // quaternion
+    if (r.readBit()) r.ignoreBytes(84) // optional orientation data
+  } else {
+    r.ignoreBytes(6) // three i16 Euler angles
   }
+  r.readBit()
+  if (!r.readBit()) return unpackPackedPos(r.readU32(), r.readU32())
 
-  const b2 = r.readBit()
-  r.readBit() // b3
-  for (let i = 0; i < turretCount; i++) {
-    r.readBit()
-    r.readByte()
-    if (r.readBit()) r.readByte()
-    r.readBit()
-    r.readBit()
-    if (b2 && r.readBit()) {
-      r.readU16()
-      r.readU16()
-      r.readByte()
-      r.readByte()
-      if (r.readBit()) r.readU16()
-    }
+  const bytes = r.readBytes(12)
+  const x = bytes.readFloatLE(0)
+  const y = bytes.readFloatLE(4)
+  const z = bytes.readFloatLE(8)
+  if (!Number.isFinite(x) || !Number.isFinite(y) || !Number.isFinite(z)) {
+    throw new Error('Invalid ground vehicle position')
   }
-
-  const sensors = r.readByte()
-  if (sensors > 4) throw new Error(`gm: сенсоров ${sensors} > 4`)
-  for (let i = 0; i < sensors; i++) readSensor(r)
-  if (sensors > 0) r.readByte()
-
-  const cm = r.readByte()
-  for (let i = 0; i < cm; i++) r.ignoreBytes(2)
-
-  const targets = r.readUnsignedBits(4)
-  if (targets > 8) throw new Error(`gm: целей ${targets} > 8`)
-  for (let i = 0; i < targets; i++) readTarget(r)
-
-  return pos
+  return { x, y, z }
 }
 
 // ---------- сам GMSync ----------
@@ -381,6 +287,46 @@ export class GmSyncParser {
   private readonly rleScratch = Buffer.allocUnsafe(4096)
   errors = 0
 
+  constructor(
+    private readonly onTrackStarted?: (uid: number) => void,
+    private readonly onAmmunitionChanged?: (uid: number, time: number, weaponIndex: number, ammoIndex: number, rounds: number) => boolean,
+    private readonly onWeaponState?: (uid: number, time: number, weaponIndex: number, state: GroundWeaponState) => void,
+    private readonly onPose?: (uid: number, time: number) => void,
+  ) {}
+
+  /** A new entity must start with its own delta history and positions. */
+  retireUid(uid: number): SpaceTime[] | undefined {
+    this.histories.delete(uid)
+    const path = this.paths.get(uid)
+    this.paths.delete(uid)
+    return path
+  }
+
+  /** Decode a nearby ground state on demand, only for a confirmed impact. */
+  turretsAt(uid: number, time: number, replayVersion: number, includeVelocity = false): GroundTurretSample | undefined {
+    const sample = this.histories.get(uid)?.turretState
+    // Drop stale orientations when the vehicle is no longer sending ground sync.
+    if (!sample || time < sample.time || time - sample.time > MAX_TURRET_SAMPLE_AGE_MS) return undefined
+    const reader = new BitReader(sample.state)
+    reader.setBitOffset(sample.positionEnd)
+    const angles = readGroundTurrets(reader, sample.fullPrecision, sample.count, replayVersion)
+    const mounts: GroundTurretSample['mounts'] = []
+    angles?.forEach((angle, weaponIndex) => {
+      if (angle) mounts.push({ weaponIndex, ...angle })
+    })
+    if (mounts.length === 0) return undefined
+    reader.setBitOffset(9) // Spawn byte and position-present bit precede the hull angles.
+    const hull = {
+      yawDeg: readGroundAngle(reader),
+      pitchDeg: readGroundAngle(reader),
+      rollDeg: readGroundAngle(reader),
+    }
+    if (!includeVelocity) return { time: sample.time, hull, mounts }
+    reader.setBitOffset(sample.positionEnd)
+    const velocity = (): number => ((reader.readU16() << 16) >> 16) * (100 / 32767)
+    return { time: sample.time, hull, mounts, velocity: [velocity(), velocity(), velocity()] }
+  }
+
   private historyOf(uid: number): DeltaHistory {
     let h = this.histories.get(uid)
     if (!h) {
@@ -390,9 +336,16 @@ export class GmSyncParser {
     return h
   }
 
-  /** Пакет 02 58 74 f0 (или 73 f0); time — время пакета, мс */
+  private recordStateError(error: unknown): void {
+    this.errors++
+    if (!(error instanceof EofError) && this.errors < 3) {
+      console.warn('[wrpl] gm-sync:', error instanceof Error ? error.message : String(error))
+    }
+  }
+
+  /** GMSync packet 02 58 74 f0 or 02 58 73 f0. Time is in milliseconds. */
   parse(payload: Buffer, time: number): void {
-    // Тело обёрнуто в BitStream с varint-префиксом длины в битах
+    // The packet body has a varint length in bits.
     const outer = new BitReader(payload.subarray(4))
     const bodyBits = outer.readCompressed()
     outer.alignToByteBoundary()
@@ -401,9 +354,9 @@ export class GmSyncParser {
 
     const uidLower = r.readU16()
     const uidUpper = r.readU16()
-    r.readU32() // f32 время сервера
-    r.readU16() // порядковый номер
-    if (uidUpper - uidLower > 4096) throw new Error(`gm: диапазон юнитов ${uidLower}..${uidUpper}`)
+    r.readU32() // server time, f32
+    r.readU16() // sequence number
+    if (uidUpper - uidLower > 4096) throw new Error(`Ground sync unit range exceeds limit: ${uidLower}..${uidUpper}`)
 
     for (let uid = uidLower; uid < uidUpper; uid++) {
       if (!r.readBit()) continue
@@ -417,43 +370,70 @@ export class GmSyncParser {
       const val1 = r.readBit()
       const turretCount = r.readByte()
       const isCompressed = r.readBit()
-      if (!isCompressed) throw new Error('gm: несжатое состояние (не серверный реплей?)')
+      if (!isCompressed) throw new Error('Uncompressed ground sync state in a server replay')
 
-      const state = readDelta(r, this.historyOf(uid), this.rleScratch)
-      if (state) {
+      const history = this.historyOf(uid)
+      const state = readDelta(r, history, this.rleScratch)
+      if (Buffer.isBuffer(state)) {
         try {
-          const pos = parseVehicleState(state, val1, turretCount)
+          const stateReader = new BitReader(state)
+          const pos = readVehiclePosition(stateReader, val1)
+          if (!history.turretState || time >= history.turretState.time) {
+            history.turretState = pos && turretCount > 0
+              ? { time, state, positionEnd: stateReader.bitOffset, fullPrecision: val1, count: turretCount }
+              : undefined
+          }
           if (pos) {
             let path = this.paths.get(uid)
             if (!path) {
               path = []
               this.paths.set(uid, path)
+              this.onTrackStarted?.(uid)
             }
             path.push({ t: time, ...pos })
+              this.onPose?.(uid, time)
           }
         } catch (err) {
-          // Позиции этого обновления не будет, но дельта-слой цел —
-          // следующие состояния юнита восстановятся нормально
-          this.errors++
-          if (!(err instanceof EofError) && this.errors < 3) {
-            console.warn('[wrpl] gm-sync:', (err as Error).message)
-          }
+          this.recordStateError(err)
         }
+      } else if (state) {
+        this.recordStateError(state.error)
       }
 
       if (r.readBit()) r.ignoreBytes(16) // 4×f32
       if (r.readBit() && turretCount > 0) {
+        const observe = this.onAmmunitionChanged
         for (let i = 0; i < turretCount; i++) {
           if (!r.readBit()) continue
-          r.readByte()
-          r.readU32()
-          r.readU32()
+            const selection = r.readByte()
+            const lastShotSec = r.readF32()
+            const readyRawSec = r.readF32()
+            if (Number.isFinite(lastShotSec) && Number.isFinite(readyRawSec)) {
+              this.onWeaponState?.(uid, time, i, {
+                loadedAmmoIndex: selection & 15, selectedAmmoIndex: selection >>> 4, lastShotSec, readyRawSec,
+              })
+            }
           const n = r.readByte()
-          for (let j = 0; j < n; j++) r.readU16()
+          if (!observe || time < (history.ammunition?.time ?? 0)) {
+            r.ignoreBytes(n * 2)
+            continue
+          }
+          if (r.remainingBits < n * 16) throw new EofError()
+          let counts = history.ammunition?.weapons[i]
+          for (let j = 0; j < n; j++) {
+            const rounds = r.readU16()
+            if (counts?.[j] === rounds || !observe(uid, time, i, j, rounds)) continue
+            if (!counts) {
+              const ammunition = history.ammunition ??= { time, weapons: [] }
+              counts = ammunition.weapons[i] = []
+            }
+            counts[j] = rounds
+          }
+          if (history.ammunition) history.ammunition.time = time
         }
       }
       if (r.readBit() && r.readBit()) {
-        const skip = r.readU32() // seeker: размер в битах
+        const skip = r.readU32() // seeker state length in bits
         r.ignoreBits(skip)
       }
       r.alignToByteBoundary()

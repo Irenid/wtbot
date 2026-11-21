@@ -167,12 +167,9 @@ function findImportFiles(node: Json, out: string[] = []): string[] {
   return out
 }
 
-/** CPU worker entry: JSON.parse + глубокий обход одного BLKX. */
+/** Summarize one BLKX document in a CPU worker. */
 export function summarizeMissionDocument(raw: string): MissionDocSummary {
-  return summarizeMissionJson(JSON.parse(raw) as Json)
-}
-
-function summarizeMissionJson(doc: Json): MissionDocSummary {
+  const doc = JSON.parse(raw) as Json
   const target = findBattleAreaTarget(doc)
   return {
     imports: findImportFiles(doc),
@@ -180,10 +177,6 @@ function summarizeMissionJson(doc: Json): MissionDocSummary {
     battleAreaTargets: target ? [target] : [],
     zoneIcons: findZoneIcons(doc),
   }
-}
-
-export function extractMissionInfo(docs: Json[]): MissionInfo {
-  return extractMissionSummaries(docs.map(summarizeMissionJson))
 }
 
 export function extractMissionSummaries(docs: MissionDocSummary[]): MissionInfo {

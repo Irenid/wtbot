@@ -17,6 +17,7 @@ import type { BattleItemMeta, BattleParseProfile } from './battle-transform.js'
 import { ensureEcsHashesJson } from './ecs.js'
 import {
   fetchReplayPartsRetained,
+  type ReplayPartsFetchOptions,
   type ReplayPartsTiming,
 } from './replay-events.js'
 import type { ReplayFetchPriority, ReplayFetchPrioritySource } from './replay-cache.js'
@@ -108,14 +109,17 @@ export async function prepareBattleData(
   signal?: AbortSignal,
   onPhase?: (event: BattleLoadPhaseEvent) => void,
   replayPriority: ReplayFetchPrioritySource = 'normal',
+  options: Pick<ReplayPartsFetchOptions, 'retryRateLimited' | 'reusePartRedirect'> = {},
 ): Promise<PreparedBattleData> {
-  if (partUrls.length === 0) throw new Error('пустой список частей реплея')
+  if (partUrls.length === 0) throw new Error('No replay parts to download')
   const startedAtMs = Date.now()
   const startedMonotonicMs = performance.now()
   const replayTimingBox: { value: ReplayPartsTiming | null } = { value: null }
   const [replayResult, ecsResult] = await Promise.allSettled([
     fetchReplayPartsRetained(partUrls, signal, {
       priority: replayPriority,
+      ...options,
+      allowMissingTail: true,
       onTiming: (timing) => { replayTimingBox.value = timing },
     }),
     ensureEcsHashesJson(),
@@ -129,7 +133,7 @@ export async function prepareBattleData(
   const replayTiming = replayTimingBox.value
   if (!replayTiming) {
     retainedReplay.release()
-    throw new Error('не получены метрики загрузки replay')
+    throw new Error('Missing replay download timing')
   }
   emitBattleLoadPhase(onPhase, {
     phase: 'replay-ready',

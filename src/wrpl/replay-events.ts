@@ -21,7 +21,7 @@ import {
   MAX_REPLAY_STREAM_BYTES,
   MAX_SLOT_PACKET_BYTES,
 } from './decompression-limits.js'
-import { EcsParser, type ComponentHashMaps, type EcsEntity } from './ecs.js'
+import { EcsDictionaryError, EcsParser, type ComponentHashMaps, type EcsEntity } from './ecs.js'
 import { GmSyncParser } from './gm-sync.js'
 import {
   deserializeIdFields32,
@@ -30,13 +30,33 @@ import {
   SKIP_FIELD,
   type RawPacket,
 } from './packet-stream.js'
+import { ReplayAmmunitionParser, type ReplayAmmunitionChange } from './replay-ammunition.js'
+import { ReplayCaptureParser, type ReplayCapture, type ReplayCaptureProgress } from './replay-captures.js'
+import { ReplayModuleParser, type ReplayModuleEvent, type ReplayRepairEvent, type ReplayShotSignal } from './replay-module-events.js'
+import { ReplayMotionParser, type ReplayAircraftSensor, type ReplayAircraftState, type ReplayFlightState, type ReplayGroundPose, type ReplayGroundWeapon } from './replay-motion.js'
+import { ReplayProjectileParser, type ReplayHitReport, type ReplayProjectileImpact, type ReplayTrackedStore } from './replay-projectiles.js'
+import { ReplayScoreboardParser, type ReplayPlayerScore, type ReplayTeamScore } from './replay-scoreboard.js'
+import { ReplaySpawnParser, type ReplaySpawn } from './replay-spawns.js'
+import { ReplayTacticsParser, type ReplayTacticalEvents } from './replay-tactics.js'
+import type { ReplayMatchContext } from './replay-match-context.js'
 import {
   fetchReplayPart,
+  hasReplayPartCachePath,
   REPLAY_PART_MAX_BYTES,
+  replayFetchPriorityRank,
+  ReplayPartRequestError,
   type ReplayFetchPrioritySource,
+  type ReplayPartRedirectHints,
   type ReplayPartTiming,
 } from './replay-cache.js'
+import { replayDownloadRouteCount } from './replay-download-tunnels.js'
 import { parseWrplHeader } from './replay.js'
+import { InvalidReplayPartError } from './replay-part-integrity.js'
+import { thinPath, type SpaceTime } from './trajectory.js'
+
+export type { SpaceTime } from './trajectory.js'
+
+const MAX_SAVED_IMPACT_MOUNTS = 65_536
 
 /**
  * События боя из пакетного потока .wrpl — порт wrpl-inspector/wrpl/carve
@@ -57,13 +77,6 @@ import { parseWrplHeader } from './replay.js'
  *  - победившая команда (по награде hidden_win_streak).
  */
 
-export interface SpaceTime {
-  t: number
-  x: number
-  y: number
-  z: number
-}
-
 export interface SlotPlayer {
   slot: number
   userId: string
@@ -82,6 +95,7 @@ export interface ReplayKill {
   victimModel: string
   victimPos: SpaceTime | null
   weapon: string
+  projectileName?: string
 }
 
 export interface ReplayDamage {
@@ -108,6 +122,7 @@ export interface ReplayUnitPath {
   userId: string
   model: string
   source: 'ground' | 'air'
+  entityId?: number
   path: SpaceTime[]
 }
 
@@ -115,6 +130,32 @@ export interface ReplayZone {
   name: string
   x: number
   z: number
+}
+
+export interface ReplayAward {
+  time: number
+  slot: number
+  code: string
+  userId?: string
+  team?: number
+  /** Matched ownership change for this award when the team and time isolate a single zone. */
+  zoneId?: number
+}
+
+export interface ReplayTelemetry {
+  version: 1
+  teamScore: ReplayTeamScore[]
+  playerScore: ReplayPlayerScore[]
+  awards: ReplayAward[]
+  tactics: ReplayTacticalEvents
+  groundWeapons: ReplayGroundWeapon[]
+  groundPoses: ReplayGroundPose[]
+  aircraft: ReplayAircraftState[]
+  shotSignals: ReplayShotSignal[]
+  trackedStores: ReplayTrackedStore[]
+  unlinkedHitReports: ReplayHitReport[]
+  coverage: { packetErrors: number; entityErrors: number; groundStateErrors: number; limits?: string[] }
+  match?: ReplayMatchContext
 }
 
 export interface ReplayEvents {
@@ -126,7 +167,17 @@ export interface ReplayEvents {
   chat: ReplayChat[]
   units: ReplayUnitPath[]
   zones: ReplayZone[]
-  /** Время последнего пакета, мс — длина записи */
+  /** Ownership changes observed in the packet stream. Missing in legacy blobs. */
+  captures?: ReplayCapture[]
+  /** Confirmed impacts between different players. Missing in legacy blobs. */
+  projectileImpacts?: ReplayProjectileImpact[]
+  spawns?: ReplaySpawn[]
+  moduleEvents?: ReplayModuleEvent[]
+  repairEvents?: ReplayRepairEvent[]
+  ammunition?: ReplayAmmunitionChange[]
+  captureProgress?: ReplayCaptureProgress[]
+  telemetry?: ReplayTelemetry
+  /** Time of the final packet, in milliseconds. */
   endTime: number
   errors: string[]
 }
@@ -156,22 +207,25 @@ const FIELD_TITLE = 6
 const FIELD_TEAM = 9
 const FIELD_REAL_NICK = 41
 
-class SlotParser {
+class ReflectionParser {
   players = new Map<number, SlotRecord>()
+  readonly scoreboard = new ReplayScoreboardParser()
 
-  parse(payload: Buffer): void {
+  constructor(private readonly captureZones: ReplayCaptureParser) {}
+
+  parse({ payload, time }: RawPacket, fullSnapshot: boolean, onMessageError: (error: unknown) => void, uncompressed = false): void {
     const r = new BitReader(payload.subarray(4))
-    const compressed = r.readByte()
+    const compressed = uncompressed ? 0 : r.readByte()
     let data = r
     if (compressed > 0) {
       const compSize = r.readCompressed()
       const decompressedSize = r.readCompressed()
       if (decompressedSize > MAX_SLOT_PACKET_BYTES) {
-        throw new Error(`слот: распакованный пакет слишком большой (${decompressedSize} байт)`)
+        throw new Error(`Reflection packet exceeds the decompression limit (${decompressedSize} bytes)`)
       }
       const at = Math.floor(r.bitOffset / 8)
       if (compSize > payload.length - 4 - at) {
-        throw new Error('слот: сжатый пакет выходит за пределы payload')
+        throw new Error('Compressed reflection packet extends past its payload')
       }
       const src = payload.subarray(4 + at, 4 + at + compSize)
       data = new BitReader(zstdDecompressSync(src, {
@@ -181,65 +235,82 @@ class SlotParser {
     const messageCount = data.readU16()
     for (let m = 0; m < messageCount; m++) {
       const messageLen = data.readU16()
-      const before = data.bitOffset
-      const oid = data.readU16()
-      if ((oid & 0x7ff) === 0x7ff && oid !== 0xffff) data.readCompressed() // ext uid
-      const used = (data.bitOffset - before) >> 3
-      const msg = Buffer.from(data.readBytes(messageLen - used))
-      if (oid >>> 11 === 0xe) this.parseSlotMessage(oid & 0x7ff, msg)
+      const message = new BitReader(data.readBytes(messageLen))
+      try {
+        const oid = message.readU16()
+        const kind = oid >>> 11
+        const index = oid & 0x7ff
+          if (uncompressed && kind !== 0xe && kind !== 0xf) continue
+          if (kind === 5 && index !== 0x7ff) {
+          this.captureZones.observe(index, message, time, fullSnapshot)
+          } else if (kind === 0xf) {
+            this.scoreboard.observeTeam(index, message, time, fullSnapshot)
+          } else if (kind === 0xe) {
+            const offset = message.bitOffset
+            if (index === 0x7ff) message.readCompressed() // Extended UID.
+            else this.scoreboard.observePlayer(index, message, time, fullSnapshot)
+            if (!fullSnapshot && !uncompressed) {
+              if (index !== 0x7ff) message.setBitOffset(offset)
+              this.parseSlotMessage(index, message)
+            }
+        }
+      } catch (error) {
+        // Each object has its own frame, so later objects remain usable.
+        onMessageError(error)
+      }
     }
   }
 
-  private parseSlotMessage(slot: number, msg: Buffer): void {
-    const r = new BitReader(msg)
-    let rec = this.players.get(slot)
-    if (!rec) {
-      rec = { playerId: 0n, name: '', clanTag: '', title: '', team: 0, realNick: '' }
-      this.players.set(slot, rec)
-    }
-    const plr = rec
+  private parseSlotMessage(slot: number, r: BitReader): void {
+    const patch: Partial<SlotRecord> = {}
     deserializeIdFields255(r, (idx) => {
       switch (idx) {
         case FIELD_UID: {
-          // Знаковое: у ботов userId отрицательный (как в results-BLK, «-13»),
-          // беззнаковое чтение давало 18446744073709551603, и их убийства,
-          // траектории и урон не связывались с игроком.
-          plr.playerId = BigInt.asIntN(64, r.readU64())
+          patch.playerId = BigInt.asIntN(64, r.readU64()) // Bot IDs are signed.
           const raw = r.readBytes(65)
           const end = raw.indexOf(0)
-          plr.name = raw.subarray(0, end < 0 ? 65 : end).toString('utf8')
+          patch.name = raw.subarray(0, end < 0 ? 65 : end).toString('utf8')
           break
         }
         case FIELD_CLAN_TAG:
-          plr.clanTag = r.readLenStr()
+          patch.clanTag = r.readLenStr()
           break
         case FIELD_TITLE:
-          plr.title = r.readLenStr()
+          patch.title = r.readLenStr()
           break
         case FIELD_TEAM:
-          plr.team = r.readByte()
+          patch.team = r.readByte()
           break
         case FIELD_REAL_NICK:
-          plr.realNick = r.readLenStr()
+          patch.realNick = r.readLenStr()
           break
         default:
           return SKIP_FIELD
       }
       return undefined
     })
+    const previous = this.players.get(slot)
+    // Different occupants of a slot do not share names, tags or team state.
+    const keepPrevious = previous && (previous.playerId === 0n || patch.playerId === undefined || patch.playerId === previous.playerId)
+    const base = keepPrevious ? previous : { playerId: 0n, name: '', clanTag: '', title: '', team: 0, realNick: '' }
+    this.players.set(slot, { ...base, ...patch })
   }
 }
 
 // ---------- позиции наземной техники (MPI) ----------
 
 class MovementParser {
-  /** eid → траектория */
+  /** Legacy position packets carry the entity index and its generation. */
   paths = new Map<number, SpaceTime[]>()
+  private entities = new Map<number, EcsEntity>()
+
+  constructor(private readonly ecs: EcsParser) {}
 
   parse(pk: RawPacket): void {
     if (pk.payload.length < 40) return
     const r = new BitReader(pk.payload.subarray(2))
-    const eid = r.readCompressed()
+    const wireId = r.readCompressed()
+    const eid = Math.floor(wireId / 256) + (wireId & 0xff) * 2 ** 22
     const byteOffset = r.bitOffset >> 3
     const st: SpaceTime = {
       t: pk.time,
@@ -252,20 +323,20 @@ class MovementParser {
       path = []
       this.paths.set(eid, path)
     }
+    if (!this.entities.has(eid)) {
+      const entity = this.ecs.mgr.getById(eid)
+      if (entity) this.entities.set(eid, entity)
+    }
     path.push(st)
   }
 
-  /** eid MPI-пакета → индекс сущности ECS (магия из carve/entity.go) */
-  static eidToEntityIndex(eid: number): number {
-    return (((eid & 0xff) * 2 ** 22) | Math.floor(eid / 256)) & 0x7ff
+  entityForPath(eid: number): EcsEntity | undefined {
+    return this.entities.get(eid) ?? this.ecs.mgr.getById(eid)
   }
 
-  lastPositionOf(entity: EcsEntity, ecs: EcsParser): SpaceTime | null {
-    for (const [eid, path] of this.paths) {
-      const e = ecs.mgr.entities.get(MovementParser.eidToEntityIndex(eid))
-      if (e === entity && path.length > 0) return path[path.length - 1]!
-    }
-    return null
+  lastPositionOf(entity: EcsEntity): SpaceTime | null {
+    const eid = this.ecs.mgr.getId(entity)
+    return eid === undefined ? null : this.paths.get(eid)?.at(-1) ?? null
   }
 }
 
@@ -284,9 +355,10 @@ interface FmUpdate {
 
 class FmParser {
   updates: FmUpdate[] = []
+  private readonly positions = new Map<number, { entity: EcsEntity | null; position: SpaceTime }>()
   private ecs: EcsParser
 
-  constructor(ecs: EcsParser) {
+  constructor(ecs: EcsParser, private readonly motion: ReplayMotionParser) {
     this.ecs = ecs
   }
 
@@ -330,18 +402,21 @@ class FmParser {
       }
 
       entry.pos = { x: r.readF32(), y: r.readF32(), z: r.readF32() }
-      r.readU32() // углы Эйлера, упакованы
+      this.positions.set(uid, { entity: entry.entity, position: { t: pk.time, ...entry.pos } })
+      const attitudePacked = r.readU32()
       r.readU32() // unk12
       r.alignToByteBoundary()
       r.ignoreBytes(7)
 
-      this.readEngines(r)
-      const sensors = this.readSensors(r)
+      const state: ReplayFlightState | undefined = entry.entity && this.motion.flightDue(entry.entity, pk.time)
+        ? { attitudePacked, engines: [], sensors: [], designatedTargets: [] } : undefined
+      this.readEngines(r, state?.engines)
+      const sensors = this.readSensors(r, state?.sensors)
       if (sensors > 0) r.readByte()
       const cm = r.readByte()
       for (let i = 0; i < cm; i++) r.ignoreBytes(2)
       if (cm > 0) r.readByte()
-      this.readTargets(r)
+      this.readTargets(r, state?.designatedTargets)
 
       if (r.readBit()) {
         r.readU16()
@@ -351,6 +426,7 @@ class FmParser {
         const n = r.readU32()
         r.ignoreBits(n)
       }
+      if (entry.entity && state) this.motion.observeFlight(entry.entity, pk.time, state)
     }
   }
 
@@ -359,33 +435,40 @@ class FmParser {
     return (v >>> 1) ^ -(v & 1)
   }
 
-  private readEngines(r: BitReader): void {
+  private readEngines(r: BitReader, samples?: ReplayFlightState['engines']): void {
     const n = r.readByte()
     if (n > 0xf) throw new Error(`fm: двигателей ${n} > 15`)
     for (let i = 0; i < n; i++) {
       const hasPower = r.readBit()
+      const state = r.readByte()
+      const powerRaw = hasPower ? r.readU16() : undefined
+      const healthRaw = r.readBit() ? r.readUnsignedBits(8) << 24 >> 24 : undefined
       r.readByte()
-      if (hasPower) r.readU16()
-      if (r.readBit()) r.readByte()
       r.readByte()
-      r.readByte()
+      samples?.push({
+        state, ...(powerRaw === undefined ? {} : { powerRaw: powerRaw << 16 >> 16 }),
+        ...(healthRaw === undefined ? {} : { healthRaw }),
+      })
     }
   }
 
-  private readSensors(r: BitReader): number {
+  private readSensors(r: BitReader, samples?: ReplayAircraftSensor[]): number {
     const n = r.readByte()
     if (n > 4) throw new Error(`fm: сенсоров ${n} > 4`)
-    for (let i = 0; i < n; i++) this.readSensor(r)
+    for (let i = 0; i < n; i++) this.readSensor(r, samples)
     return n
   }
 
-  private readSensor(r: BitReader): void {
+  private readSensor(r: BitReader, samples?: ReplayAircraftSensor[]): void {
     const firstBool = r.readBit()
     const sensorType = r.readByte()
+    const sample = samples ? { code: sensorType, on: firstBool } as ReplayAircraftSensor : undefined
+    if (sample) samples?.push(sample)
     switch (sensorType >> 4) {
       case 1: {
         if (!r.readBit()) return
         const unk1 = r.readU16()
+        if (sample) sample.modeBits = unk1
         r.readU32()
         r.readU16()
         r.readU16()
@@ -410,16 +493,19 @@ class FmParser {
     }
     if (r.readBit()) {
       const count = r.readUnsignedBits(6)
-      for (let i = 0; i < count; i++) r.readU32()
+      for (let i = 0; i < count; i++) {
+        const target = r.readU32()
+        if (sample && target >>> 16 === 0xffff) (sample.contacts ??= []).push(target & 0xffff)
+      }
       r.ignoreBits(6)
     }
   }
 
-  private readTargets(r: BitReader): void {
+  private readTargets(r: BitReader, targets?: number[]): void {
     const n = r.readUnsignedBits(4)
     if (n > 8) throw new Error(`fm: целей ${n} > 8`)
     for (let i = 0; i < n; i++) {
-      r.readByte()
+      const kind = r.readByte()
       r.readByte()
       if (r.readBit()) r.ignoreBytes(12)
       if (r.readBit()) r.ignoreBytes(18)
@@ -432,66 +518,65 @@ class FmParser {
       const unk15 = r.readBit()
       r.readBit()
       if (unk15) r.readByte()
-      if (r.readBit()) r.readU32()
+      if (r.readBit()) {
+        const target = r.readU32()
+        if (kind === 6 && target >>> 16 === 0xffff) targets?.push(target & 0xffff)
+      }
     }
   }
 
-  /** Последняя известная позиция юнита по uid (для точек убийств) */
+  /** Flight updates are sparse. A reused UID must not inherit the previous aircraft's position. */
   lastPositionOf(uid: number): SpaceTime | null {
-    const last = this.updates[this.updates.length - 1]
-    if (!last) return null
-    for (const e of last.entries) {
-      if (e.uid === uid && e.pos) return { t: last.time, ...e.pos }
-    }
-    return null
+    const last = this.positions.get(uid)
+    return last && last.entity === (this.ecs.mgr.uidLookup.get(uid) ?? null) ? last.position : null
   }
 }
 
 // ---------- убийства, повреждения, награды, чат ----------
 
-interface RawKill {
-  time: number
-  killer: EcsEntity | null
-  killerPos: SpaceTime | null
-  victim: EcsEntity | null
-  victimPos: SpaceTime | null
-  weapon: string
-}
-
 class KillParser {
-  kills: RawKill[] = []
+  kills: ReplayKill[] = []
 
   constructor(
     private ecs: EcsParser,
     private ground: MovementParser,
     private air: FmParser,
     private gm: GmSyncParser,
+    private slots: Map<number, SlotRecord>,
   ) {}
 
   parse(pk: RawPacket): void {
-    const kill: RawKill = { time: pk.time, killer: null, killerPos: null, victim: null, victimPos: null, weapon: '' }
+    const kill: ReplayKill = {
+      time: pk.time, killerId: '', killerModel: '', killerPos: null, victimId: '', victimModel: '', victimPos: null, weapon: '',
+    }
+    let killerSlot = -1
+    let reportedModel = ''
     const r = new BitReader(pk.payload.subarray(4))
     deserializeIdFields32(r, (field) => {
       switch (field) {
         case 1:
-          r.readU32() // pid убийцы — не используется
+          killerSlot = r.readU32()
           break
         case 2:
-          r.readLenStr() // техника игрока (дублируется ECS-данными)
+          reportedModel = r.readLenStr()
           break
         case 3: {
           const uid = r.readU16() & 0x7ff
           if (uid !== 0x7ff) {
-            kill.victim = this.ecs.mgr.uidLookup.get(uid) ?? null
-            kill.victimPos = this.resolvePosition(kill.victim, uid)
+            const entity = this.ecs.mgr.uidLookup.get(uid) ?? null
+            kill.victimId = userIdOf(entity, this.slots)
+            kill.victimModel = modelOf(entity)
+            kill.victimPos = this.resolvePosition(entity, uid)
           }
           break
         }
         case 4: {
           const uid = r.readU16() & 0x7ff
           if (uid !== 0x7ff) {
-            kill.killer = this.ecs.mgr.uidLookup.get(uid) ?? null
-            kill.killerPos = this.resolvePosition(kill.killer, uid)
+            const entity = this.ecs.mgr.uidLookup.get(uid) ?? null
+            kill.killerId = userIdOf(entity, this.slots)
+            kill.killerModel = modelOf(entity)
+            kill.killerPos = this.resolvePosition(entity, uid)
           }
           break
         }
@@ -501,21 +586,26 @@ class KillParser {
         case 0xb:
           r.readU32() // pid жертвы
           break
-        case 0xc:
-          r.readLenStr() // чем уничтожено (снаряд)
+        case 0xc: {
+          const projectileName = r.readLenStr()
+          if (projectileName) kill.projectileName = projectileName
           break
+        }
         default:
           return SKIP_FIELD
       }
       return undefined
     })
+    const attacker = this.slots.get(killerSlot)
+    if (kill.killerId === '' && attacker && attacker.playerId !== 0n) kill.killerId = attacker.playerId.toString(10)
+    if (kill.killerModel === '') kill.killerModel = reportedModel
     this.kills.push(kill)
   }
 
-  private resolvePosition(entity: EcsEntity | null, uid: number): SpaceTime | null {
+  resolvePosition(entity: EcsEntity | null, uid: number): SpaceTime | null {
     const gmPath = this.gm.paths.get(uid)
     const candidates = [
-      entity ? this.ground.lastPositionOf(entity, this.ecs) : null,
+      entity ? this.ground.lastPositionOf(entity) : null,
       this.air.lastPositionOf(uid),
       gmPath && gmPath.length > 0 ? gmPath[gmPath.length - 1]! : null,
     ].filter((p): p is SpaceTime => p !== null)
@@ -524,18 +614,18 @@ class KillParser {
   }
 }
 
-interface RawAward {
-  time: number
-  slot: number
-  name: string
-}
-
-function parseAward(pk: RawPacket): RawAward {
-  const p = pk.payload
-  const slot = p[4 + 3]!
-  const nameLen = p[4 + 7]!
-  const name = p.subarray(4 + 8, 4 + 8 + nameLen).toString('utf8')
-  return { time: pk.time, slot, name }
+function parseAward(pk: RawPacket, slots: Map<number, SlotRecord>): ReplayAward {
+  const r = new BitReader(pk.payload.subarray(4))
+  r.ignoreBytes(3)
+  const slot = r.readByte()
+  r.ignoreBytes(3)
+  const code = r.readVarLenStr()
+  const player = slots.get(slot)
+  return {
+    time: pk.time, slot, code,
+    ...(player?.playerId ? { userId: player.playerId.toString() } : {}),
+    ...(player?.team ? { team: player.team } : {}),
+  }
 }
 
 interface RawDamage {
@@ -622,21 +712,6 @@ function isMovementPacket(payload: Buffer): boolean {
   )
 }
 
-/** Прореживание траектории: точка реже 500 мс и 4 м не нужна */
-function thinPath(path: SpaceTime[]): SpaceTime[] {
-  if (path.length <= 2) return path
-  const out: SpaceTime[] = [path[0]!]
-  for (let i = 1; i < path.length - 1; i++) {
-    const p = path[i]!
-    const last = out[out.length - 1]!
-    const dx = p.x - last.x
-    const dz = p.z - last.z
-    if (p.t - last.t >= 500 || dx * dx + dz * dz >= 16) out.push(p)
-  }
-  out.push(path[path.length - 1]!)
-  return out
-}
-
 function userIdOf(entity: EcsEntity | null, slots: Map<number, SlotRecord>): string {
   if (!entity) return ''
   const slot = entity.data.get('unit__playerId')
@@ -691,64 +766,150 @@ export function packetStreamCodec(packed: Uint8Array): 'zstd' | 'zlib' {
     : 'zlib'
 }
 
-/**
- * Извлекает события боя из скачанных частей реплея.
- * Ошибки разбора отдельных пакетов не прерывают обработку — копятся в errors.
- */
-export function extractReplayEvents(parts: Buffer[], hashes: ComponentHashMaps): ReplayEvents {
-  return extractReplayEventsProfiled(parts, hashes).events
+function isBattleEndPacket(packet: RawPacket): boolean {
+  return packet.type === 0 && packet.payload.length === 0
 }
 
+function* iteratePartPackets(stream: Buffer, seq: number, partNumber: number): Generator<RawPacket> {
+  let last: RawPacket | undefined
+  try {
+    for (const packet of iteratePackets(stream, seq)) {
+      last = packet
+      yield packet
+    }
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause)
+    throw new InvalidReplayPartError(partNumber, message, { cause })
+  }
+  // A complete part ends in a segment break (type 5) or the battle end (type 0).
+  // This also detects truncation on an exact packet boundary.
+  if (last === undefined || (last.type !== 5 && !isBattleEndPacket(last))) {
+    throw new InvalidReplayPartError(partNumber, 'Missing replay segment terminator')
+  }
+}
+
+/** Decode the replay parts and record recoverable packet failures in events.errors. */
 export function extractReplayEventsProfiled(
   parts: Buffer[],
   hashes: ComponentHashMaps,
-): { events: ReplayEvents; profile: ReplayEventsProfile } {
+): { events: ReplayEvents; profile: ReplayEventsProfile; finalPacketPartNumber: number | null } {
   const totalStarted = performance.now()
-  const ecs = new EcsParser(hashes)
-  const slot = new SlotParser()
-  const movement = new MovementParser()
-  const gm = new GmSyncParser()
-  const fm = new FmParser(ecs)
-  const kills = new KillParser(ecs, movement, fm, gm)
-  const awards: RawAward[] = []
+  const captureZones = new ReplayCaptureParser()
+  const slot = new ReflectionParser(captureZones)
+  const describeUnit = (entity: EcsEntity) => ({ userId: userIdOf(entity, slot.players), model: modelOf(entity) })
+  const units: ReplayUnitPath[] = []
+  const initialGroundOwners = new Map<number, { userId: string; model: string }>()
+  const keepGroundPath = (uid: number, entity: EcsEntity, path: SpaceTime[]): void => {
+    if (path.length < 2) return
+    const initial = initialGroundOwners.get(uid)
+    units.push({
+      userId: initial?.userId || userIdOf(entity, slot.players),
+      model: initial?.model || modelOf(entity),
+      source: 'ground',
+      path: thinPath(path),
+    })
+  }
+  const gm = new GmSyncParser(
+    (uid) => {
+      const entity = ecs.mgr.uidLookup.get(uid)
+      if (entity) initialGroundOwners.set(uid, { userId: userIdOf(entity, slot.players), model: modelOf(entity) })
+    },
+    (uid, time, weaponIndex, ammoIndex, rounds) => ammunition.observeGround(uid, time, weaponIndex, ammoIndex, rounds),
+    (uid, time, weaponIndex, state) => motion.observeWeapon(uid, time, weaponIndex, state),
+    (uid, time): void => {
+      const entity = motion.groundDue(uid, time)
+      if (!entity) return
+      const pose = gm.turretsAt(uid, time, replayVersion, true)
+      if (pose) motion.observeGround(entity, pose)
+    },
+  )
+  const ecs = new EcsParser(hashes, (uid, entity) => {
+    const path = gm.retireUid(uid)
+    if (path) keepGroundPath(uid, entity, path)
+    initialGroundOwners.delete(uid)
+  })
+  const movement = new MovementParser(ecs)
+  const motion = new ReplayMotionParser(ecs.mgr, describeUnit)
+  const tactics = new ReplayTacticsParser(ecs.mgr, playerSlot => {
+    const player = slot.players.get(playerSlot)
+    return player?.playerId ? { userId: player.playerId.toString(), team: player.team } : undefined
+  })
+  const fm = new FmParser(ecs, motion)
+  const kills = new KillParser(ecs, movement, fm, gm, slot.players)
+  const resolveUnit = (entityId: number) => {
+    const entity = ecs.mgr.getById(entityId)
+    if (!entity) return undefined
+    const unit = describeUnit(entity)
+    return unit.model ? unit : undefined
+  }
+  const spawns = new ReplaySpawnParser(ecs.mgr, describeUnit)
+  const modules = new ReplayModuleParser()
+  const ammunition = new ReplayAmmunitionParser(ecs.mgr, describeUnit)
   const damage: RawDamage[] = []
   const chat: ReplayChat[] = []
+  const awards = new Map<string, ReplayAward>()
+  let limitedAwards = false
   const errors: string[] = []
+  let packetErrors = 0
+  const recordPacketError = (pk: RawPacket, error: unknown): void => {
+    packetErrors++
+    if (errors.length >= 200) return
+    const message = error instanceof EofError ? 'Unexpected end of packet' : error instanceof Error ? error.message : String(error)
+    errors.push(`Packet ${pk.seq} (type ${pk.type}): ${message}`)
+  }
+  let teamWon: 0 | 1 | 2 = 0
   let endTime = 0
 
-  // Части в порядке номеров; заголовок у каждой свой, поток продолжается
+  // Each part has its own header and packet stream. The decoder state spans parts.
   let phaseStarted = performance.now()
   const ordered = parts
     .map((buf) => ({ buf, header: parseWrplHeader(buf) }))
     .filter((p) => p.header.isServer)
     .sort((a, b) => a.header.partNumber - b.header.partNumber)
   const headerOrderMs = performance.now() - phaseStarted
-  // Все части одного боя пишет одна версия игры; формат ECS — по первой.
-  if (ordered[0]) ecs.useReplayVersion(ordered[0].header.version)
+  const replayVersion = ordered[0]?.header.version ?? 0
+  ecs.useReplayVersion(replayVersion)
+  let savedImpactMounts = 0
+  const projectiles = new ReplayProjectileParser(ecs.mgr, describeUnit, {
+    positionOf: (uid) => kills.resolvePosition(ecs.mgr.uidLookup.get(uid) ?? null, uid),
+    onImpact: (impact, offenderUid) => {
+      if (savedImpactMounts >= MAX_SAVED_IMPACT_MOUNTS || !impact.offenderModel.startsWith('tankModels/')) return
+      const sample = gm.turretsAt(offenderUid, impact.time, replayVersion)
+      if (sample && sample.mounts.length <= MAX_SAVED_IMPACT_MOUNTS - savedImpactMounts) {
+        impact.turretAtImpact = sample
+        savedImpactMounts += sample.mounts.length
+      }
+    },
+  })
   let inflateMs = 0
   let packetDecodeMs = 0
 
   let seq = 0
-  let decodedParts = 0
+  let finalPacketPartNumber: number | null = null
   for (const { buf, header } of ordered) {
     let stream: Buffer
     phaseStarted = performance.now()
-    const packed = buf.subarray(1234 + header.settingsBlkSize)
+    const start = 1234 + header.settingsBlkSize
+    const end = header.resultsBlkOffset || buf.length
+    if (end <= start || end > buf.length) {
+      throw new InvalidReplayPartError(header.partNumber, 'Invalid replay packet stream bounds')
+    }
+    const packed = buf.subarray(start, end)
     const codec = packetStreamCodec(packed)
     try {
       stream = codec === 'zstd'
         ? zstdDecompressSync(packed, { maxOutputLength: MAX_REPLAY_STREAM_BYTES })
         : inflateSync(packed, { maxOutputLength: MAX_REPLAY_STREAM_BYTES })
     } catch (err) {
-      inflateMs += performance.now() - phaseStarted
-      errors.push(`часть ${header.partNumber}: ${codec}: ${(err as Error).message}`)
-      continue
+      const message = err instanceof Error ? err.message : String(err)
+      throw new InvalidReplayPartError(header.partNumber, `Cannot decompress ${codec} packet stream: ${message}`, { cause: err })
     }
     inflateMs += performance.now() - phaseStarted
     phaseStarted = performance.now()
-    for (const pk of iteratePackets(stream, seq)) {
+    for (const pk of iteratePartPackets(stream, seq, header.partNumber)) {
       seq = pk.seq + 1
       if (pk.time > endTime) endTime = pk.time
+      finalPacketPartNumber = isBattleEndPacket(pk) ? header.partNumber : null
       try {
         switch (pk.type) {
           case 2:
@@ -758,7 +919,7 @@ export function extractReplayEventsProfiled(
             const message = parseChat(pk)
             chat.push(message)
             if (message.channelValid === false && errors.length < 200) {
-              errors.push(`пакет ${pk.seq}: неизвестный канал чата ${message.channel}`)
+              errors.push(`Packet ${pk.seq}: unknown chat channel ${message.channel}`)
             }
             break
           }
@@ -770,12 +931,25 @@ export function extractReplayEventsProfiled(
             ) {
               const kind = pk.payload[2]
               const tail = pk.payload[3]
-              if (kind === 0x2d && tail === 0xf0) slot.parse(pk.payload)
-              else if ((kind === 0x74 || kind === 0x73) && tail === 0xf0) {
+              if (kind === 0x2d && tail === 0xf0) {
+                slot.parse(pk, false, error => recordPacketError(pk, error))
+              } else if (kind === 0x36 && tail === 0xd1) {
+                slot.parse(pk, true, error => recordPacketError(pk, error))
+                } else if (kind === 0xaa && tail === 0xf0) {
+                  slot.parse(pk, false, error => recordPacketError(pk, error), true)
+              } else if ((kind === 0x74 || kind === 0x73) && tail === 0xf0) {
                 gm.parse(pk.payload, pk.time)
-              } else if (kind === 0x58 && tail === 0xf0) kills.parse(pk)
-              else if (kind === 0x78 && tail === 0xf0) awards.push(parseAward(pk))
-              else if (kind === 0x56 && tail === 0xf0) {
+              } else if (kind === 0x58 && tail === 0xf0) {
+                kills.parse(pk)
+              } else if (kind === 0x78 && tail === 0xf0) {
+                  const award = parseAward(pk, slot.players)
+                  if (award.code === 'hidden_win_streak' && (award.team === 1 || award.team === 2)) teamWon = award.team
+                  if (/^[a-zA-Z0-9_./-]{1,128}$/.test(award.code)) {
+                    const key = `${award.time}/${award.slot}/${award.code}`
+                    if (awards.size >= 16_384) limitedAwards = true
+                    else if (!awards.has(key) || award.userId && !awards.get(key)?.userId) awards.set(key, award)
+                  }
+              } else if (kind === 0x56 && tail === 0xf0) {
                 damage.push(parseDamage(pk, 'critical', ecs))
               } else if (kind === 0x57 && tail === 0xf1) {
                 damage.push(parseDamage(pk, 'severe', ecs))
@@ -783,43 +957,33 @@ export function extractReplayEventsProfiled(
             } else if (isMovementPacket(pk.payload)) {
               movement.parse(pk)
             }
+            projectiles.parse(pk.payload, pk.time)
+            spawns.parse(pk.payload, pk.time)
+            ammunition.parse(pk.payload, pk.time)
+              tactics.parse(pk.payload, pk.time)
             break
           case 6:
-            ecs.parsePacket(pk.payload)
+              ecs.parsePacket(pk.payload, pk.time, tactics)
+            modules.readEntityMessage(pk.payload, pk.time, resolveUnit)
+            break
+          case 8:
+            modules.readClassCatalog(pk.payload)
             break
         }
       } catch (err) {
-        if (errors.length < 200) {
-          const kind = err instanceof EofError ? 'обрыв данных' : (err as Error).message
-          errors.push(`пакет ${pk.seq} (тип ${pk.type}): ${kind}`)
-        }
+        recordPacketError(pk, err)
       }
     }
     packetDecodeMs += performance.now() - phaseStarted
-    decodedParts += 1
   }
-  // Ни одна часть не распаковалась — это смена формата, а не бой без событий:
-  // пустой результат записался бы как успешный разбор (так было с 2.59).
-  if (ordered.length > 0 && decodedParts === 0) {
-    throw new Error(`пакетный поток не распакован ни в одной части: ${errors.slice(0, 3).join('; ')}`)
-  }
+  ecs.assertSupportedConstructFormat()
 
   for (const entityError of ecs.entityErrors) {
     if (errors.length >= 200) break
-    errors.push(`ECS-сущность ${entityError}`)
+    errors.push(`ECS entity ${entityError}`)
   }
 
   const finalizeStarted = performance.now()
-  // Победитель: последняя награда hidden_win_streak → команда игрока
-  let teamWon = 0
-  for (let i = awards.length - 1; i >= 0; i--) {
-    if (awards[i]!.name === 'hidden_win_streak') {
-      teamWon = slot.players.get(awards[i]!.slot)?.team ?? 0
-      if (teamWon) break
-    }
-  }
-
-  // Игроки из слотов
   const players: SlotPlayer[] = []
   for (const [n, p] of [...slot.players.entries()].sort((a, b) => a[0] - b[0])) {
     if (p.playerId === 0n || (p.name === '' && p.realNick === '')) continue
@@ -833,21 +997,14 @@ export function extractReplayEventsProfiled(
     })
   }
 
-  // Наземные траектории: GMSync по uid юнита → сущность → игрок
-  const units: ReplayUnitPath[] = []
+  // Include ongoing vehicles; retired UIDs were saved with their previous owners.
   for (const [uid, path] of gm.paths) {
-    const entity = ecs.mgr.uidLookup.get(uid) ?? null
-    if (!entity || path.length < 2) continue
-    units.push({
-      userId: userIdOf(entity, slot.players),
-      model: modelOf(entity),
-      source: 'ground',
-      path: thinPath(path),
-    })
+    const entity = ecs.mgr.uidLookup.get(uid)
+    if (entity) keepGroundPath(uid, entity, path)
   }
-  // Старый формат позиций (реплеи прошлых версий игры)
+  // Older replays use generation-tagged entities for ground positions.
   for (const [eid, path] of movement.paths) {
-    const entity = ecs.mgr.entities.get(MovementParser.eidToEntityIndex(eid)) ?? null
+    const entity = movement.entityForPath(eid)
     if (!entity || path.length < 2) continue
     units.push({
       userId: userIdOf(entity, slot.players),
@@ -857,7 +1014,7 @@ export function extractReplayEventsProfiled(
     })
   }
 
-  // Воздушные траектории: группируем записи лётной модели по сущностям
+  // Group flight-model updates by entity generation.
   const airPaths = new Map<EcsEntity, SpaceTime[]>()
   for (const upd of fm.updates) {
     for (const e of upd.entries) {
@@ -872,17 +1029,18 @@ export function extractReplayEventsProfiled(
   }
   for (const [entity, path] of airPaths) {
     if (path.length < 2) continue
+    const entityId = ecs.mgr.getId(entity)
     units.push({
       userId: userIdOf(entity, slot.players),
       model: modelOf(entity),
       source: 'air',
       path: thinPath(path),
+      ...(entityId === undefined ? {} : { entityId }),
     })
   }
 
-  // Зоны захвата: ECS-сущности с transform. В разных версиях игры менялись
-  // имена template и форма transform, поэтому проверяем также имена компонентов
-  // и не отбрасываем валидную точку (0, 0).
+  // Template names and transforms vary across game versions. Check component
+  // names too, and retain the valid point (0, 0).
   const zones: ReplayZone[] = []
   const seenZones = new Set<string>()
   for (const entity of ecs.mgr.entities.values()) {
@@ -897,19 +1055,47 @@ export function extractReplayEventsProfiled(
     zones.push({ name: zoneName(entity), x: point.x, z: point.z })
   }
 
+  const resolvedKills = kills.kills.filter((kill) => kill.victimId !== '' || kill.victimModel !== '')
+  if (ecs.hasUnknownComponents && (
+    (kills.kills.length > 0 && resolvedKills.length === 0)
+    || (players.length > 0 && gm.paths.size + movement.paths.size + airPaths.size > 0
+      && units.every((unit) => unit.userId === '' || unit.model === ''))
+  )) {
+    throw new EcsDictionaryError('Unknown ECS components prevented attribution of replay events')
+  }
+
+  const captures = captureZones.captures.sort((a, b) => a.time - b.time)
+  const captureAwards = [...awards.values()].sort((a, b) => a.time - b.time)
+  let captureStart = 0
+  for (const award of captureAwards) {
+    if (award.code !== 'hidden_base_capturer' || award.team === undefined) continue
+    while ((captures[captureStart]?.time ?? Infinity) < award.time - 250) captureStart++
+    let zoneId: number | undefined
+    for (let i = captureStart; i < captures.length; i++) {
+      const capture = captures[i]!
+      if (capture.time > award.time + 250) break
+      if (capture.team !== award.team) continue
+      if (zoneId !== undefined && zoneId !== capture.zoneId) {
+        zoneId = undefined
+        break
+      }
+      zoneId = capture.zoneId
+    }
+    if (zoneId !== undefined) award.zoneId = zoneId
+  }
+  const tacticalEvents = tactics.finish()
+  const limits = [
+    ...(limitedAwards ? ['awards'] : []),
+    ...(slot.scoreboard.limited ? ['scoreboard'] : []),
+    ...(tacticalEvents.limited ? ['tactics'] : []),
+    ...(motion.limited ? ['motion'] : []),
+    ...(modules.shotsLimited ? ['shotSignals'] : []),
+    ...(projectiles.limited ? ['projectiles'] : []),
+  ]
   const events: ReplayEvents = {
     teamWon,
     players,
-    kills: kills.kills.map((k) => ({
-      time: k.time,
-      killerId: userIdOf(k.killer, slot.players),
-      killerModel: modelOf(k.killer),
-      killerPos: k.killerPos,
-      victimId: userIdOf(k.victim, slot.players),
-      victimModel: modelOf(k.victim),
-      victimPos: k.victimPos,
-      weapon: k.weapon,
-    })).filter((k) => k.victimId !== '' || k.victimModel !== ''),
+    kills: resolvedKills,
     damage: damage.map((d) => ({
       time: d.time,
       variant: d.variant,
@@ -922,12 +1108,39 @@ export function extractReplayEventsProfiled(
     chat,
     units,
     zones,
+    captures,
+    projectileImpacts: projectiles.finish(),
+    spawns: spawns.finish(),
+    moduleEvents: modules.moduleEvents.sort((a, b) => a.time - b.time),
+    repairEvents: modules.repairEvents.sort((a, b) => a.time - b.time),
+    ammunition: ammunition.finish(),
+    captureProgress: captureZones.captureProgress.sort((a, b) => a.time - b.time),
+    telemetry: {
+      version: 1,
+      teamScore: slot.scoreboard.teamScore.sort((a, b) => a.time - b.time),
+      playerScore: slot.scoreboard.playerScore.sort((a, b) => a.time - b.time),
+      awards: captureAwards,
+      tactics: tacticalEvents,
+      groundWeapons: motion.groundWeapons.sort((a, b) => a.time - b.time),
+      groundPoses: motion.groundPoses.sort((a, b) => a.time - b.time),
+      aircraft: motion.aircraft.sort((a, b) => a.time - b.time),
+      shotSignals: modules.shotSignals.sort((a, b) => a.time - b.time),
+      trackedStores: projectiles.finishTrackedStores(),
+      unlinkedHitReports: projectiles.finishUnlinkedHits(),
+      coverage: {
+        packetErrors,
+        entityErrors: ecs.entityErrors.length,
+        groundStateErrors: gm.errors,
+        ...(limits.length ? { limits } : {}),
+      },
+    },
     endTime,
     errors,
   }
   const finalizeMs = performance.now() - finalizeStarted
   return {
     events,
+    finalPacketPartNumber,
     profile: {
       headerOrderMs,
       inflateMs,
@@ -941,13 +1154,16 @@ export function extractReplayEventsProfiled(
 export const DEFAULT_REPLAY_FETCH_CONCURRENCY = 2
 export const REPLAY_TOTAL_MAX_BYTES = 512 * 1024 * 1024
 const PROCESS_BUDGET_WAIT_TIMEOUT_MS = 30_000
-const replayProcessByteBudget = new AsyncByteBudget(
+let replayProcessByteBudget = new AsyncByteBudget(
   workerResourcePlan().replayProcessByteBudgetMb * 1024 * 1024,
 )
 let exactReplayReservationsEnabled = false
 
-export function configureReplayProcessBudget(options: { exactReservations: boolean }): void {
+export function configureReplayProcessBudget(options: { exactReservations: boolean; maxBudgetMb?: number }): void {
   exactReplayReservationsEnabled = options.exactReservations
+  if (options.maxBudgetMb !== undefined && replayProcessByteBudget.limitBytes > options.maxBudgetMb * 1024 * 1024) {
+    replayProcessByteBudget = new AsyncByteBudget(options.maxBudgetMb * 1024 * 1024)
+  }
 }
 
 export function replayProcessByteBudgetSnapshot(): ByteBudgetSnapshot {
@@ -988,10 +1204,15 @@ export interface ReplayPartsTiming {
 export interface ReplayPartsFetchOptions {
   concurrency?: number
   maxTotalBytes?: number
+  /** A confirmed missing suffix can be checked by the full battle parser for final results. */
+  allowMissingTail?: boolean
   priority?: ReplayFetchPrioritySource
-  /** Только для изолированных benchmark/smoke; undefined использует production cache. */
+  retryRateLimited?: boolean
+  /** Reuse a verified same-path redirect within one stored archive replay. */
+  reusePartRedirect?: boolean
+  /** Only for isolated benchmarks and smoke checks. Undefined uses the production cache. */
   cacheDirectory?: string | null
-  /** null отключает process budget только в изолированном benchmark/test. */
+  /** Null disables the process budget for isolated benchmarks and tests. */
   processByteBudget?: AsyncByteBudget | null
   processBudgetTimeoutMs?: number
   exactProcessReservation?: boolean
@@ -1056,7 +1277,8 @@ export async function fetchReplayPartsRetained(
     Number.isFinite(requestedProcessBudgetTimeoutMs) && requestedProcessBudgetTimeoutMs >= 0
       ? requestedProcessBudgetTimeoutMs
       : PROCESS_BUDGET_WAIT_TIMEOUT_MS
-  const requestedConcurrency = options.concurrency ?? DEFAULT_REPLAY_FETCH_CONCURRENCY
+  const requestedConcurrency = options.concurrency
+    ?? Math.max(DEFAULT_REPLAY_FETCH_CONCURRENCY, replayDownloadRouteCount())
   const concurrency = Number.isFinite(requestedConcurrency)
     ? Math.max(1, Math.min(3, Math.floor(requestedConcurrency)))
     : DEFAULT_REPLAY_FETCH_CONCURRENCY
@@ -1065,6 +1287,9 @@ export async function fetchReplayPartsRetained(
     ? Math.floor(requestedMaxTotalBytes)
     : REPLAY_TOTAL_MAX_BYTES
   const parts = new Array<Buffer>(partUrls.length)
+  const redirectHints: ReplayPartRedirectHints | undefined =
+    options.reusePartRedirect && partUrls.length > 1 ? new Map() : undefined
+  let missingTail: { index: number; error: ReplayPartRequestError } | undefined
   const partTimings = new Array<IndexedReplayPartTiming | undefined>(partUrls.length)
   const controller = new AbortController()
   const combinedSignal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal
@@ -1078,34 +1303,64 @@ export async function fetchReplayPartsRetained(
   let firstError: unknown = null
   let processBudgetWaitMs = 0
   let processBudgetPeakBytes = processBudget?.snapshot().usedBytes ?? 0
-  const processReservations = new Set<ByteBudgetReservation>()
-  let processReservationsReleased = false
-  const releaseProcessReservations = (): void => {
-    if (processReservationsReleased) return
-    processReservationsReleased = true
-    for (const reservation of processReservations) reservation.release()
-    processReservations.clear()
+  const replayLimitBytes = Math.min(maxTotalBytes, processBudget?.limitBytes ?? maxTotalBytes)
+  const claimBytes = Math.min(replayLimitBytes, partUrls.length * REPLAY_PART_MAX_BYTES)
+  const claimWholeReplay = processBudget !== null && partUrls.length > 1
+  let processReservation: ByteBudgetReservation | undefined
+  let finishedParts = 0
+  let finishedBytes = 0
+  const releaseProcessReservation = (): void => {
+    processReservation?.release()
+    processReservation = undefined
+  }
+  let capacityChanged = Promise.withResolvers<void>()
+  const wakeCapacity = (): void => {
+    capacityChanged.resolve()
+    capacityChanged = Promise.withResolvers<void>()
   }
 
-  const reservePartBytes = (index: number, bytes: number): void => {
-    const nextBudget = loadedBytes + reservedBytes + bytes
-    if (nextBudget > maxTotalBytes) {
-      throw new Error(
-        `replay ${index + 1}/${partUrls.length}: loaded/in-flight budget ` +
-        `${Math.ceil(nextBudget / 1024 / 1024)} МиБ больше лимита ` +
-        `${Math.ceil(maxTotalBytes / 1024 / 1024)} МиБ`,
-      )
+  const reservePartBytes = async (index: number, requested: number, exact: boolean): Promise<number> => {
+    for (;;) {
+      if (combinedSignal.aborted) throw abortError()
+      const remaining = replayLimitBytes - loadedBytes
+      const bytes = exact ? requested : Math.min(requested, remaining)
+      if (bytes <= 0 || bytes > remaining) {
+        throw new Error(`Replay part ${index + 1}/${partUrls.length}: replay exceeds its ${replayLimitBytes}-byte budget`)
+      }
+      if (reservedBytes + bytes <= remaining) {
+        reservedBytes += bytes
+        peakBudgetBytes = Math.max(peakBudgetBytes, loadedBytes + reservedBytes)
+        return bytes
+      }
+      // An in-flight reservation can shrink once its part is read. Retained bytes cannot.
+      await capacityChanged.promise
     }
-    reservedBytes += bytes
-    peakBudgetBytes = Math.max(peakBudgetBytes, loadedBytes + reservedBytes)
   }
   const releaseReservation = (bytes: number): void => {
-    reservedBytes = Math.max(0, reservedBytes - bytes)
+    reservedBytes -= bytes
+    wakeCapacity()
   }
   const commitReservation = (reserved: number, bytes: number): void => {
     releaseReservation(reserved)
     loadedBytes += bytes
     peakBudgetBytes = Math.max(peakBudgetBytes, loadedBytes + reservedBytes)
+  }
+  const acquireProcessReservation = async (bytes: number): Promise<void> => {
+    if (!processBudget) return
+    const budgetWaitStarted = performance.now()
+    processReservation = await processBudget.acquire(bytes, {
+      signal: combinedSignal,
+      timeoutMs: processBudgetTimeoutMs,
+      priority: () => replayFetchPriorityRank(options.priority),
+    })
+    processBudgetWaitMs += performance.now() - budgetWaitStarted
+    processBudgetPeakBytes = Math.max(processBudgetPeakBytes, processBudget.snapshot().usedBytes)
+  }
+  const finishPart = (bytes: number): void => {
+    if (!claimWholeReplay) return
+    finishedParts++
+    finishedBytes += bytes
+    processReservation?.shrinkTo(Math.min(claimBytes, finishedBytes + (partUrls.length - finishedParts) * REPLAY_PART_MAX_BYTES))
   }
   const fail = (error: unknown): void => {
     if (failed) return
@@ -1128,101 +1383,84 @@ export async function fetchReplayPartsRetained(
 
       let reserved = 0
       let activeStarted = false
-      let processReservation: ByteBudgetReservation | null = null
       let retainProcessReservation = false
+      const claimBeforeFetch = !claimWholeReplay && partUrls.length === 1
+        && (!exactProcessReservation || hasReplayPartCachePath(partUrls[index]!, options.cacheDirectory))
       const releasePartReservation = (): void => {
-        if (processReservation) {
-          processReservations.delete(processReservation)
-          processReservation.release()
-          processReservation = null
-        }
+        if (!claimWholeReplay) releaseProcessReservation()
         if (reserved > 0) {
           releaseReservation(reserved)
           reserved = 0
         }
       }
-      const reservePartMemory = async (requestedBytes: number): Promise<void> => {
-        const reservationBytes = exactProcessReservation
-          ? requestedBytes
-          : REPLAY_PART_MAX_BYTES
-        if (!Number.isSafeInteger(reservationBytes) || reservationBytes <= 0) {
+      const reservePartMemory = async (requestedBytes: number, exact: boolean): Promise<number> => {
+        if (!Number.isSafeInteger(requestedBytes) || requestedBytes <= 0) {
           throw new Error(
-            `replay ${index + 1}/${partUrls.length}: некорректный reservation ` +
-            `${reservationBytes}`,
+            `Replay part ${index + 1}/${partUrls.length}: invalid reservation of ${requestedBytes} bytes`,
           )
         }
         if (reserved > 0) {
-          if (reservationBytes > reserved) {
+          if (exact && requestedBytes > reserved) {
             throw new Error(
-              `replay ${index + 1}/${partUrls.length}: повторный reservation ` +
-              `${reservationBytes} больше уже удерживаемого ${reserved}`,
+              `Replay part ${index + 1}/${partUrls.length}: ${requestedBytes} bytes exceed the ${reserved}-byte reservation`,
             )
           }
-          return
+          return reserved
         }
-        reservePartBytes(index, reservationBytes)
-        reserved = reservationBytes
-        if (!processBudget) return
+        reserved = await reservePartBytes(index, requestedBytes, exact)
+        if (claimWholeReplay) return reserved
         try {
-          const budgetWaitStarted = performance.now()
-          processReservation = await processBudget.acquire(reservationBytes, {
-            signal: combinedSignal,
-            timeoutMs: processBudgetTimeoutMs,
-          })
-          processBudgetWaitMs += performance.now() - budgetWaitStarted
-          processReservations.add(processReservation)
-          processBudgetPeakBytes = Math.max(
-            processBudgetPeakBytes,
-            processBudget.snapshot().usedBytes,
-          )
+          await acquireProcessReservation(reserved)
         } catch (error) {
           releaseReservation(reserved)
           reserved = 0
           throw error
         }
+        return reserved
       }
       const commitPartMemory = (bytes: number): void => {
         if (bytes > reserved) {
-          throw new Error(
-            `replay ${index + 1}/${partUrls.length}: фактический размер ` +
-            `${bytes} больше reservation ${reserved}`,
-          )
+          throw new Error(`Replay part ${index + 1}/${partUrls.length}: ${bytes} bytes exceed the ${reserved}-byte reservation`)
         }
-        processReservation?.shrinkTo(bytes)
+        if (!claimWholeReplay) processReservation?.shrinkTo(bytes)
         commitReservation(reserved, bytes)
         reserved = 0
         retainProcessReservation = true
-        if (processBudget) {
-          processBudgetPeakBytes = Math.max(
-            processBudgetPeakBytes,
-            processBudget.snapshot().usedBytes,
-          )
-        }
       }
       try {
-        // Rollback-off обязан сохранять прежнюю семантику: worst-case budget
-        // выдаётся до cache/network I/O, а не после получения HTTP headers.
-        if (!exactProcessReservation) await reservePartMemory(REPLAY_PART_MAX_BYTES)
+        if (claimBeforeFetch) {
+          // A part lock cannot wait for memory held by another replay that needs that lock.
+          await reservePartMemory(REPLAY_PART_MAX_BYTES, false)
+        }
         active += 1
         activeStarted = true
         peakActive = Math.max(peakActive, active)
         const part = await fetchReplayPart(partUrls[index]!, {
           signal: combinedSignal,
           ...(options.priority === undefined ? {} : { priority: options.priority }),
+          ...(options.retryRateLimited === undefined ? {} : { retryRateLimited: options.retryRateLimited }),
+            ...(redirectHints ? { redirectHints } : {}),
           ...(options.cacheDirectory === undefined
             ? {}
             : { cacheDirectory: options.cacheDirectory }),
           memoryReservation: {
             reserve: reservePartMemory,
             commit: commitPartMemory,
-            release: releasePartReservation,
+            release: claimBeforeFetch ? () => undefined : releasePartReservation,
           },
           onTiming: (timing) => {
             partTimings[index] = { ...timing, index }
           },
         })
         parts[index] = part
+        finishPart(part.byteLength)
       } catch (error) {
+        if (options.allowMissingTail && index > 0 && error instanceof ReplayPartRequestError
+          && (error.status === 404 || error.status === 410)) {
+          if (!missingTail || index < missingTail.index) missingTail = { index, error }
+          finishPart(0)
+          continue
+        }
         fail(error)
         throw error
       } finally {
@@ -1232,11 +1470,21 @@ export async function fetchReplayPartsRetained(
     }
   }
 
-  const runners = Array.from(
-    { length: Math.min(concurrency, Math.max(1, partUrls.length)) },
-    () => runner(),
-  )
-  await Promise.allSettled(runners)
+  combinedSignal.addEventListener('abort', wakeCapacity, { once: true })
+  try {
+    // Reserve a replay's worst-case footprint up front so two partial replays cannot block each other.
+    if (claimWholeReplay) await acquireProcessReservation(claimBytes)
+    const runners = Array.from(
+      { length: Math.min(concurrency, Math.max(1, partUrls.length)) },
+      () => runner(),
+    )
+    await Promise.allSettled(runners)
+    if (missingTail && parts.slice(missingTail.index + 1).some((part) => part !== undefined)) fail(missingTail.error)
+  } catch (error) {
+    fail(error)
+  } finally {
+    combinedSignal.removeEventListener('abort', wakeCapacity)
+  }
 
   const timing = summarizeReplayPartsTiming({
     startedAtMs,
@@ -1259,10 +1507,10 @@ export async function fetchReplayPartsRetained(
   })
   emitReplayPartsTiming(options.onTiming, timing)
   if (failed) {
-    releaseProcessReservations()
+    releaseProcessReservation()
     throw new ReplayPartsFetchError(firstError, timing)
   }
-  return { parts, release: releaseProcessReservations }
+  return { parts: missingTail ? parts.slice(0, missingTail.index) : parts, release: releaseProcessReservation }
 }
 
 function summarizeReplayPartsTiming(input: {

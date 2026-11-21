@@ -348,7 +348,7 @@ async function verifyByteBudget(
   root: string,
 ): Promise<{ limitBytes: number; timing: ReplayPartsTiming; server: ServerStats }> {
   server.configure({})
-  const limitBytes = REPLAY_PART_MAX_BYTES + source.parts[0]!.byteLength - 1
+  const limitBytes = source.parts[0]!.byteLength + source.parts[1]!.byteLength - 1
   let timing: ReplayPartsTiming | null = null
   let caught: unknown
   try {
@@ -367,7 +367,7 @@ async function verifyByteBudget(
   const completedTiming = requireReplayTiming(timing, 'byte-budget run не вернул timing')
   assert.equal(completedTiming.outcome, 'error')
   assert.equal(completedTiming.completedParts, 1)
-  assert.equal(stats.totalRequests, 1)
+  assert.equal(stats.totalRequests, 2)
   assert.ok(completedTiming.peakBudgetBytes <= limitBytes)
   return { limitBytes, timing: completedTiming, server: stats }
 }

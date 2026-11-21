@@ -7,12 +7,13 @@
  * архитектуре wtbot. Распространяется на условиях GNU AGPL-3.0-or-later; полный
  * текст лицензии — в файле LICENSE в корне репозитория. Без каких-либо гарантий.
  */
-import { readFile, rm } from 'node:fs/promises'
+import { readFile, stat } from 'node:fs/promises'
 import { writeFileAtomic } from '../atomic-file.js'
 import { readResponseText } from '../http-response.js'
 import { BitReader } from './bit-reader.js'
 import { lz4DecompressBlock } from './lz4.js'
 import { readEID } from './packet-stream.js'
+import { readVehicleLoadout, type ReplayVehicleLoadout } from './replay-vehicle-loadout.js'
 
 /**
  * ECS-пакеты реплея (тип 6): создание игровых сущностей — порт
@@ -51,16 +52,50 @@ export class EcsObject {
 export interface EcsEntity {
   template: string
   data: EcsObject
+  vehicleLoadout?: ReplayVehicleLoadout
+}
+
+export interface EcsLifecycleObserver {
+  created(time: number, id: number, entity: EcsEntity): void
+  destroyed(time: number, id: number): void
 }
 
 export class EntityManager {
   entities = new Map<number, EcsEntity>()
   uidLookup = new Map<number, EcsEntity>()
+  private readonly identities = new WeakMap<EcsEntity, { eid: number; uid: number | undefined }>()
+
+  constructor(private readonly onUidRetired?: (uid: number, entity: EcsEntity) => void) {}
+
+  getId(entity: EcsEntity): number | undefined {
+    return this.identities.get(entity)?.eid
+  }
+
+  getById(eid: number): EcsEntity | undefined {
+    const current = this.entities.get(eid & 0x3fffff)
+    return current && this.getId(current) === eid ? current : undefined
+  }
 
   addEntity(eid: number, entity: EcsEntity): void {
-    this.entities.set(eid & 0x3fffff, entity)
-    const uid = entity.data.get('uid')
-    if (typeof uid === 'number') this.uidLookup.set(uid, entity)
+    const index = eid & 0x3fffff
+    const previous = this.entities.get(index)
+    const old = previous ? this.identities.get(previous) : undefined
+    const decodedUid = entity.data.get('uid')
+    const uid = typeof decodedUid === 'number' ? decodedUid : (old?.eid === eid ? old.uid : undefined)
+    // The same entity index may be recycled with a new generation and a different UID.
+    if (old?.uid !== undefined && (old.eid !== eid || old.uid !== uid)) {
+      const active = this.uidLookup.get(old.uid)
+      if (active && this.getId(active) === old.eid) {
+        this.onUidRetired?.(old.uid, active)
+        this.uidLookup.delete(old.uid)
+      }
+    }
+    this.entities.set(index, entity)
+    this.identities.set(entity, { eid, uid })
+    if (typeof decodedUid !== 'number') return
+    const active = this.uidLookup.get(decodedUid)
+    if (active && this.getId(active) !== eid) this.onUidRetired?.(decodedUid, active)
+    this.uidLookup.set(decodedUid, entity)
   }
 }
 
@@ -87,13 +122,31 @@ export interface ComponentHashMaps {
 }
 
 /** Сырой JSON готовится в main thread; тяжёлый JSON.parse остаётся в CPU worker. */
+const HASH_REFRESH_COOLDOWN_MS = 60_000
+let cachedHashes: { stamp: string; json: string } | null = null
 let hashesJsonPromise: Promise<string> | null = null
+let refreshHashesAfter = 0
+let hashDownloadFailure: { error: EcsDictionaryError; retryAt: number } | null = null
 
 export function ensureEcsHashesJson(): Promise<string> {
-  if (hashesJsonPromise) return hashesJsonPromise
-  hashesJsonPromise = loadEcsHashesJson().catch((error: unknown) => {
+  return hashesJsonPromise ?? trackHashesLoad(loadEcsHashesJson().catch((cause: unknown) => {
+    if (cause instanceof EcsDictionaryError) throw cause
+    throw new EcsDictionaryError('Cannot load the ECS hash dictionary', { cause })
+  }))
+}
+
+/** Refresh once for concurrent parser reports and bound requests while a game update rolls out. */
+export async function refreshEcsHashesJson(): Promise<string> {
+  if (hashesJsonPromise) await hashesJsonPromise.catch(() => undefined)
+  const now = Date.now()
+  if (now < refreshHashesAfter) return ensureEcsHashesJson()
+  refreshHashesAfter = now + HASH_REFRESH_COOLDOWN_MS
+  return trackHashesLoad(downloadEcsHashesJson())
+}
+
+function trackHashesLoad(load: Promise<string>): Promise<string> {
+  hashesJsonPromise = load.finally(() => {
     hashesJsonPromise = null
-    throw error
   })
   return hashesJsonPromise
 }
@@ -111,40 +164,78 @@ export async function readCachedEcsHashesJson(): Promise<string> {
 }
 
 async function loadEcsHashesJson(): Promise<string> {
-  let cached: string | null = null
-  try {
-    cached = await readFile(HASHES_FILE, 'utf8')
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
-  }
-  if (cached) {
+  const stamp = await hashesFileStamp()
+  if (cachedHashes && cachedHashes.stamp === stamp) return cachedHashes.json
+  if (stamp !== null) {
+    const json = await readFile(HASHES_FILE, 'utf8')
     try {
-      validateHashesEnvelope(cached)
-      return cached
-    } catch {
-      await rm(HASHES_FILE, { force: true }).catch(() => undefined)
+      validateHashesEnvelope(json)
+      cachedHashes = { stamp, json }
+      return json
+    } catch (error) {
+      if (!(error instanceof EcsDictionaryError)) throw error
     }
   }
+  return downloadEcsHashesJson()
+}
 
-  const response = await fetch(HASHES_URL, { signal: AbortSignal.timeout(20_000) })
-  if (!response.ok) throw new Error(`HTTP ${response.status} при скачивании ecshashes.json`)
-  const json = await readResponseText(response, 8 * 1024 * 1024, 'ecshashes.json')
-  validateHashesEnvelope(json)
-  await writeFileAtomic(HASHES_FILE, json)
-  console.log('[wrpl] словарь ECS-хэшей сохранён в', HASHES_FILE)
-  return json
+async function hashesFileStamp(): Promise<string | null> {
+  try {
+    const { dev, ino, size, mtimeMs, ctimeMs } = await stat(HASHES_FILE)
+    return `${dev}:${ino}:${size}:${mtimeMs}:${ctimeMs}`
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error
+    return null
+  }
+}
+
+async function downloadEcsHashesJson(): Promise<string> {
+  if (hashDownloadFailure && Date.now() < hashDownloadFailure.retryAt) throw hashDownloadFailure.error
+  try {
+    const response = await fetch(HASHES_URL, { signal: AbortSignal.timeout(20_000) })
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
+      throw new Error(`HTTP ${response.status}`)
+    }
+    const json = await readResponseText(response, 8 * 1024 * 1024, 'ecshashes.json')
+    validateHashesEnvelope(json)
+    await writeFileAtomic(HASHES_FILE, json)
+    hashDownloadFailure = null
+    console.log('[wrpl] ECS hash dictionary saved to', HASHES_FILE)
+    return json
+  } catch (cause) {
+    const reason = cause instanceof Error ? cause.message : String(cause)
+    const error = new EcsDictionaryError(`Cannot download the ECS hash dictionary: ${reason}`, { cause })
+    hashDownloadFailure = { error, retryAt: Date.now() + HASH_REFRESH_COOLDOWN_MS }
+    throw error
+  }
 }
 
 function validateHashesEnvelope(json: string): void {
   if (!/^\s*\{/.test(json) || !/"components"\s*:/.test(json) || !/"dataComponents"\s*:/.test(json)) {
-    throw new Error('ecshashes.json имеет неверный формат')
+    throw new EcsDictionaryError('Invalid ecshashes.json envelope')
+  }
+}
+
+export class EcsDictionaryError extends Error {
+  constructor(message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'EcsDictionaryError'
   }
 }
 
 export function parseComponentHashMaps(json: string): ComponentHashMaps {
-  const raw = JSON.parse(json) as {
+  let raw: {
     components: Record<string, string>
     dataComponents: Record<string, { name: string; comp: string; has_loader: boolean }>
+  }
+  try {
+    raw = JSON.parse(json)
+    if (!raw.components || !raw.dataComponents || typeof raw.components !== 'object' || typeof raw.dataComponents !== 'object') {
+      throw new Error('Missing component tables')
+    }
+  } catch (cause) {
+    throw new EcsDictionaryError('Invalid ECS hash dictionary', { cause })
   }
   const maps: ComponentHashMaps = {
     componentNames: new Map(),
@@ -156,6 +247,9 @@ export function parseComponentHashMaps(json: string): ComponentHashMaps {
     maps.componentNames.set(Number.parseInt(k, 16), v)
   }
   for (const [k, v] of Object.entries(raw.dataComponents)) {
+    if (!v || typeof v.name !== 'string' || typeof v.comp !== 'string') {
+      throw new EcsDictionaryError(`Invalid ECS component definition ${k}`)
+    }
     maps.dataComponents.set(Number.parseInt(k, 16), {
       name: v.name,
       comp: Number.parseInt(v.comp, 16),
@@ -175,21 +269,27 @@ export function parseComponentHashMaps(json: string): ComponentHashMaps {
       if (p) maps.dataComponentParsers.set(hash, p)
     }
   }
+  const mappedNames = new Set([...maps.dataComponentParsers.keys()].map((hash) => maps.dataComponents.get(hash)?.name))
+  for (const required of ['uid', 'unit__className', 'unit__playerId']) {
+    if (!mappedNames.has(required)) throw new EcsDictionaryError(`ECS hash dictionary has no reader for ${required}`)
+  }
   return maps
 }
 
-/**
- * Версия заголовка .wrpl, с которой construct-сообщение ECS содержит
- * дополнительный байт между шаблоном и счётчиком компонентов (игра 2.59,
- * заголовок 101404; у 2.57 — 101387 — байта нет). Во всех разобранных
- * реплеях байт нулевой; иное значение — новый формат, и разбор должен упасть
- * громко, а не прочитать 0 компонентов.
- */
+/** Game version 2.59 added a zero format byte between the template and component count. */
 export const ECS_CONSTRUCT_PREFIX_VERSION = 101404
 const MAX_ENTITY_ERRORS = 100
+const VEHICLE_STORAGE_COMPONENTS = new Set(['unit_storage__aircraft', 'unit_storage__tank', 'unit_storage__ship'])
+
+export class UnsupportedEcsConstructFormatError extends Error {
+  constructor(prefix: number, template: string) {
+    super(`Unsupported ECS construct format 0x${prefix.toString(16)} (${template})`)
+    this.name = 'UnsupportedEcsConstructFormatError'
+  }
+}
 
 export class EcsParser {
-  mgr = new EntityManager()
+  mgr: EntityManager
   templates = new Map<number, Template>()
   componentDefs = new Map<number, HashedComponent>()
   internedStrings = new Map<number, string>()
@@ -198,18 +298,29 @@ export class EcsParser {
   constructPrefix = false
   /** Сбои разбора отдельных сущностей; пакет при этом продолжает разбираться. */
   entityErrors: string[] = []
+  hasUnknownComponents = false
+  private replayVersion = 0
+  private sawSupportedConstruct = false
+  private unsupportedConstruct: UnsupportedEcsConstructFormatError | null = null
 
-  constructor(maps: ComponentHashMaps) {
+  constructor(maps: ComponentHashMaps, onUidRetired?: (uid: number, entity: EcsEntity) => void) {
     this.maps = maps
+    this.mgr = new EntityManager(onUidRetired)
   }
 
-  /** Настраивает формат по версии заголовка реплея. */
+  /** The replay header determines the ECS packet and storage layouts. */
   useReplayVersion(version: number): void {
+    this.replayVersion = version
     this.constructPrefix = version >= ECS_CONSTRUCT_PREFIX_VERSION
   }
 
+  /** Corruption can affect one block. A replay with only unsupported constructs cannot be decoded. */
+  assertSupportedConstructFormat(): void {
+    if (!this.sawSupportedConstruct && this.unsupportedConstruct) throw this.unsupportedConstruct
+  }
+
   /** Пакет типа 6: 0x24 — создание сущностей, 0x25 — то же в LZ4 */
-  parsePacket(payload: Buffer): void {
+  parsePacket(payload: Buffer, time = 0, observer?: EcsLifecycleObserver): void {
     let r = new BitReader(payload)
     let control = r.readByte()
     if (control === 0x25) {
@@ -217,30 +328,45 @@ export class EcsParser {
       r = new BitReader(decomp)
       control = 0x24
     }
+    if (control === 0x26 && observer) {
+      const count = r.readByte() + 1
+      const ids: number[] = []
+      for (let i = 0; i < count; i++) ids.push(readEID(r))
+      if (r.remainingBits !== 0) return
+      for (const id of ids) observer.destroyed(time, id)
+      return
+    }
     if (control !== 0x24) return
     const messageCount = r.readByte()
-    for (let i = 0; i <= messageCount; i++) this.parseConstructMessage(r)
+    for (let i = 0; i <= messageCount; i++) this.parseConstructMessage(r, time, observer)
   }
 
-  private parseConstructMessage(r: BitReader): void {
+  private parseConstructMessage(r: BitReader, time: number, observer: EcsLifecycleObserver | undefined): void {
     const eid = readEID(r)
     const blockSize = r.readCompressed()
     const block = Buffer.from(r.readBytes(blockSize))
-    // Граница блока известна заранее, поэтому сбой одной сущности (например,
-    // незнакомый сериализатор подвесного вооружения в 2.59) не должен
-    // обрывать остальные сущности пакета — среди них техника игроков.
+    // Once the block is read, a malformed entity cannot affect the next one.
     const br = new BitReader(block)
-    const templ = this.parseTemplate(br)
-    const entity: EcsEntity = { template: templ.name, data: new EcsObject() }
+    let entity: EcsEntity | undefined
     try {
+      const templ = this.parseTemplate(br)
+      entity = { template: templ.name, data: new EcsObject() }
       this.deserializeConstruction(br, templ, entity)
+      this.sawSupportedConstruct = true
     } catch (error) {
       if (this.entityErrors.length < MAX_ENTITY_ERRORS) {
-        this.entityErrors.push(`${templ.name}: ${error instanceof Error ? error.message : String(error)}`)
+        this.entityErrors.push(`${entity?.template ?? `Entity ${eid}`}: ${error instanceof Error ? error.message : String(error)}`)
+      }
+      if (error instanceof UnsupportedEcsConstructFormatError) {
+        this.unsupportedConstruct ??= error
+        return
       }
     }
-    // Уже прочитанные компоненты сохраняем: uid и модель часто идут раньше сбоя.
-    this.mgr.addEntity(eid, entity)
+    // A partial entity can already contain its UID and model.
+    if (entity) {
+      this.mgr.addEntity(eid, entity)
+      observer?.created(time, eid, entity)
+    }
   }
 
   private parseTemplate(r: BitReader): Template {
@@ -268,20 +394,29 @@ export class EcsParser {
     const total = templ.components.length
     if (this.constructPrefix) {
       const prefix = r.readByte()
-      if (prefix !== 0) throw new Error(`ECS construct: неизвестный байт формата 0x${prefix.toString(16)} (${templ.name})`)
+      if (prefix !== 0) throw new UnsupportedEcsConstructFormatError(prefix, templ.name)
     }
     const compCount = total < 256 ? r.readByte() : r.readCompressed()
     let comp = 0
     for (let i = 0; i < compCount; i++) {
       const ofs = total < 256 ? r.readByte() : r.readCompressed()
       comp = i === 0 ? ofs : comp + ofs + 1
-      if (comp >= total) throw new Error(`индекс компонента ${comp} вне шаблона ${templ.name} (${total})`)
+      if (comp >= total) throw new Error(`Component index ${comp} is outside template ${templ.name} (${total})`)
       const def = this.componentDefs.get(templ.components[comp]!)
-      if (!def) throw new Error(`нет определения компонента ${templ.components[comp]}`)
-      const value = this.deserializeComponent(r, def.typeHash, def.nameHash)
+      if (!def) throw new Error(`Missing definition for component ${templ.components[comp]}`)
       const named = this.maps.dataComponents.get(def.nameHash)
-      if (!named) throw new Error(`неизвестный хэш компонента 0x${def.nameHash.toString(16)} (обнови ${HASHES_FILE})`)
-      entity.data.add(named.name, value)
+      if (!named) {
+        this.hasUnknownComponents = true
+        throw new Error(`Unknown ECS component hash 0x${def.nameHash.toString(16)}`)
+      }
+      if (def.typeHash !== 0 && VEHICLE_STORAGE_COMPONENTS.has(named.name)
+        && this.maps.dataComponentParsers.get(def.nameHash) === storageParser) {
+        const loadout = readVehicleLoadout(r, readStorageSize(r), this.replayVersion)
+        if (loadout) entity.vehicleLoadout = loadout
+        entity.data.add(named.name, null)
+      } else {
+        entity.data.add(named.name, this.deserializeComponent(r, def.typeHash, def.nameHash))
+      }
     }
   }
 
@@ -332,11 +467,15 @@ function listOf(item: (r: BitReader, ctx: EcsParser) => unknown): ComponentParse
   }
 }
 
-/** Хранилища моделей техники: varint-размер в битах + блоб */
-const storageParser: ComponentParser = (r) => {
+/** The storage size is encoded in bits. */
+function readStorageSize(r: BitReader): number {
   const bits = r.readCompressed()
-  if (bits > r.remainingBits) throw new Error(`ECS storage: размер ${bits} превышает остаток буфера`)
-  r.ignoreBits(bits)
+  if (bits > r.remainingBits) throw new Error(`ECS storage: ${bits} bits exceed the remaining length`)
+  return bits
+}
+
+const storageParser: ComponentParser = (r) => {
+  r.ignoreBits(readStorageSize(r))
   return null
 }
 

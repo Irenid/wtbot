@@ -1,7 +1,11 @@
 export interface ByteBudgetAcquireOptions {
   signal?: AbortSignal
   timeoutMs?: number
+  /** Current priority from 0 (background) through 2 (live). */
+  priority?: () => number
 }
+
+const PRIORITY_AGING_MS = 10_000
 
 export interface ByteBudgetSnapshot {
   limitBytes: number
@@ -29,6 +33,7 @@ interface Waiter {
   resolve: (reservation: ByteBudgetReservation) => void
   reject: (error: Error) => void
   signal: AbortSignal | undefined
+  priority: (() => number) | undefined
   abortListener: (() => void) | null
   timer: NodeJS.Timeout | null
 }
@@ -133,6 +138,7 @@ export class AsyncByteBudget {
         resolve,
         reject,
         signal: options.signal,
+        priority: options.priority,
         abortListener: null,
         timer: null,
       }
@@ -197,9 +203,19 @@ export class AsyncByteBudget {
 
   private drain(): void {
     for (;;) {
-      const waiter = this.waiters[0]
+      const now = performance.now()
+      let selectedIndex = -1
+      let selectedPriority = -1
+      for (const [index, candidate] of this.waiters.entries()) {
+        const base = candidate.priority?.() ?? 1
+        const priority = Math.min(2, base + Math.floor((now - candidate.queuedAt) / PRIORITY_AGING_MS))
+        if (priority <= selectedPriority) continue
+        selectedIndex = index
+        selectedPriority = priority
+      }
+      const waiter = this.waiters[selectedIndex]
       if (!waiter || waiter.bytes > this.availableBytes()) return
-      this.waiters.shift()
+      this.waiters.splice(selectedIndex, 1)
       this.cleanupWaiter(waiter)
       const waitMs = performance.now() - waiter.queuedAt
       waiter.resolve(this.grant(waiter.bytes, waitMs))

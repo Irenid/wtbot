@@ -22,6 +22,7 @@ import type { SquadronDay } from '../web/squadron-day.js'
 
 /** Короткая сводка событий, которую можно вернуть без клонирования траекторий. */
 export interface BattleEventSummary {
+  finalPacket?: boolean
   teamWon: number
   endTimeMs: number
   players: number

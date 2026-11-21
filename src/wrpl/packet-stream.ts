@@ -36,21 +36,21 @@ function readVariableLengthSize(buf: Buffer, pos: number): { size: number; next:
     throw new Error(`неверный первый байт префикса размера: 0x${first.toString(16)}`)
   }
   if (first & 0x40) {
-    if (pos + 2 > buf.length) return null
+    if (pos + 2 > buf.length) throw new Error('Truncated replay packet size')
     return { size: ((first << 8) | buf[pos + 1]!) ^ 0x4000, next: pos + 2 }
   }
   if (first & 0x20) {
-    if (pos + 3 > buf.length) return null
+    if (pos + 3 > buf.length) throw new Error('Truncated replay packet size')
     return { size: ((first << 16) | (buf[pos + 1]! << 8) | buf[pos + 2]!) ^ 0x200000, next: pos + 3 }
   }
   if (first & 0x10) {
-    if (pos + 4 > buf.length) return null
+    if (pos + 4 > buf.length) throw new Error('Truncated replay packet size')
     return {
       size: ((first << 24) | (buf[pos + 1]! << 16) | (buf[pos + 2]! << 8) | buf[pos + 3]!) ^ 0x10000000,
       next: pos + 4,
     }
   }
-  if (pos + 5 > buf.length) return null
+  if (pos + 5 > buf.length) throw new Error('Truncated replay packet size')
   return { size: buf.readUInt32LE(pos + 1), next: pos + 5 }
 }
 
@@ -65,7 +65,7 @@ export function* iteratePackets(stream: Buffer, startSeq = 0): Generator<RawPack
     pos = vls.next
     if (vls.size === 0) continue
 
-    if (pos + 2 > stream.length) return
+    if (vls.size < 2 || vls.size > stream.length - pos) throw new Error('Invalid replay packet size')
     const h0 = stream[pos]!
     let type: number
     let payloadSize: number
@@ -75,13 +75,11 @@ export function* iteratePackets(stream: Buffer, startSeq = 0): Generator<RawPack
       pos += 2
     } else {
       type = h0
-      if (pos + 6 > stream.length) return
+      if (vls.size < 6) throw new Error('Truncated replay packet timestamp')
       time = stream.readUInt32LE(pos + 2)
       payloadSize = vls.size - 6
       pos += 6
     }
-    if (payloadSize < 0) return
-    if (pos + payloadSize > stream.length) return
     const payload = stream.subarray(pos, pos + payloadSize)
     pos += payloadSize
     yield { seq: seq++, time, type, payload }
@@ -101,6 +99,13 @@ export function readEID(r: BitReader): number {
   const second16 = r.readU16()
   const ret = second16 * 0x10000 + first16
   return ((ret & 0x00ffffff) >>> 2) | ((ret >>> 24) & 0xff) * 2 ** 22
+}
+
+/** Maps a generation-bearing MPI object address to the ECS entity ID. */
+export function entityIdFromExtendedMpiId(id: number): number | undefined {
+  // The low eight bits carry the ECS generation. Bits 8 and 9 are reserved.
+  if (!Number.isInteger(id) || id < 0 || id > 0xffff_ffff || (id & 0x300) !== 0) return undefined
+  return (id >>> 10) | ((id & 0xff) << 22)
 }
 
 /** Размер поля в битах: 3-битный код или varint (idfieldserializer.ReadSize) */
@@ -127,7 +132,7 @@ export const SKIP_FIELD = Symbol('skip')
  */
 export function deserializeIdFields32(
   r: BitReader,
-  fieldReader: (fieldNum: number) => typeof SKIP_FIELD | void,
+  fieldReader: (fieldNum: number, fieldSizeBits: number) => typeof SKIP_FIELD | void,
 ): void {
   const start = r.bitOffset
   if (start & 7) throw new Error('IdFieldSerializer32 не выровнен по байту')
@@ -152,31 +157,30 @@ export function deserializeIdFields32(
     while (fieldNum < 32 && ((fields >>> fieldNum) & 1) === 0) fieldNum++
     if (fieldNum >= 32) throw new Error('IdFieldSerializer32: бит поля вне диапазона')
     fields = (fields & ~(1 << fieldNum)) >>> 0
-    const before = r.bitOffset
-    const res = fieldReader(fieldNum)
     const fieldSize = sizes[ordinal]
     if (fieldSize === undefined) throw new Error('IdFieldSerializer32: отсутствует размер поля')
-    if (res === SKIP_FIELD) r.setBitOffset(before + fieldSize)
+    const fieldEnd = r.bitOffset + fieldSize
+    if (fieldEnd > start + offset * 8) throw new Error('Replay field extends past the field table')
+    fieldReader(fieldNum, fieldSize)
+    if (r.bitOffset > fieldEnd) throw new Error(`Replay field ${fieldNum} exceeds its declared width`)
+    r.setBitOffset(fieldEnd)
     ordinal++
   }
 }
 
-/**
- * IdFieldSerializer255: до 255 полей, индексы и размеры отдельными
- * таблицами. Размер поля передаётся колбэку; после чтения смещение
- * принудительно ставится на конец поля.
- */
+/** IdFieldSerializer255 keeps indices and widths in separate trailing tables. */
 export function deserializeIdFields255(
   r: BitReader,
   fieldReader: (fieldIndex: number, fieldSizeBits: number) => typeof SKIP_FIELD | void,
 ): void {
   const start = r.bitOffset
-  if (start & 7) throw new Error('IdFieldSerializer255 не выровнен по байту')
+  if (start & 7) throw new Error('IdFieldSerializer255 is not byte-aligned')
   const offset = r.readU16()
   const count = r.readU16()
 
   const fieldsCount = count & 0x0fff
   if (fieldsCount >= 255) throw new Error(`IdFieldSerializer255: fieldsCount ${fieldsCount}`)
+  if (fieldsCount === 0) return
   const bitsPerId = count >>> 12
   const startBody = r.bitOffset
 
@@ -187,7 +191,7 @@ export function deserializeIdFields255(
   const alignedToByte = (n: number): number => n + 8 - (((n - 1) & 7) + 1)
   const bitsForIndices = alignedToByte(bitsPerId * fieldsCount)
   const indicesAt = startBody - 32 + offset * 8 - bitsForIndices
-  if (indicesAt < 0) throw new Error('IdFieldSerializer255: таблица индексов вне буфера')
+  if (indicesAt < startBody) throw new Error('IdFieldSerializer255 index table overlaps field data')
   r.setBitOffset(indicesAt)
   const indexes: number[] = []
   for (let i = 0; i < fieldsCount; i++) {
@@ -196,8 +200,12 @@ export function deserializeIdFields255(
 
   r.setBitOffset(startBody)
   for (let i = 0; i < fieldsCount; i++) {
-    const before = r.bitOffset
-    fieldReader(indexes[i]!, sizes[i]!)
-    r.setBitOffset(before + sizes[i]!)
+    const field = indexes[i]!
+    const width = sizes[i]!
+    const fieldEnd = r.bitOffset + width
+    if (fieldEnd > indicesAt) throw new Error(`Replay field ${field} overlaps the index table`)
+    fieldReader(field, width)
+    if (r.bitOffset > fieldEnd) throw new Error(`Replay field ${field} exceeds its declared width`)
+    r.setBitOffset(fieldEnd)
   }
 }

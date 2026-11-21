@@ -11,12 +11,12 @@ import { parseComponentHashMaps } from './ecs.js'
 import { rle0kiDecompress } from './gm-sync.js'
 import { lz4DecompressBlock } from './lz4.js'
 import { deserializeIdFields32, deserializeIdFields255, readEID } from './packet-stream.js'
-import { extractReplayEvents, packetStreamCodec } from './replay-events.js'
+import { extractReplayEventsProfiled, packetStreamCodec } from './replay-events.js'
 import { parseWrplHeader } from './replay.js'
 import { unpackVromfs } from './vromfs.js'
 
 /**
- * Untrusted binary input (AGENTS.md section 7): every decoder, fed random
+ * Untrusted binary input (src/wrpl/AGENTS.md): every decoder, fed random
  * bytes and mutations of valid input, returns or throws an Error — within a
  * time budget, never a hang, a non-Error throw or an allocation past its
  * limits. Seeded: a failure repeats on every run and prints its input. A
@@ -225,20 +225,22 @@ test('WRPL: damaged headers and replay parts give clean errors or events', { ski
     const input = mutate(next, parts[0]!.subarray(0, 2_048))
     contained('wrpl header', input, () => parseWrplHeader(input))
   }
-  const intact = extractReplayEvents(parts, hashes)
+  const { events: intact } = extractReplayEventsProfiled(parts, hashes)
   assert.ok(intact.units.length > 0, 'the intact replay has tracks')
   // Damage inside the packet stream itself: decompressed, damaged, packed again with the same codec,
   // so the packet, ECS and GMSync parsers read it (damaged compressed bytes stop at inflate).
   const big = parts[1]!
   const streamAt = 1234 + parseWrplHeader(big).settingsBlkSize
+  const header = Buffer.from(big.subarray(0, streamAt))
+  header.writeInt32LE(0, 684) // This synthetic part keeps only the event stream, without results.
   const packed = big.subarray(streamAt)
   const zstd = packetStreamCodec(packed) === 'zstd'
   const stream = zstd ? zstdDecompressSync(packed) : inflateSync(packed)
   for (let i = 0; i < runs(16); i += 1) {
     const damagedStream = mutate(next, stream)
     const repacked = zstd ? zstdCompressSync(damagedStream) : deflateSync(damagedStream, { level: 1 })
-    const damaged = [parts[0]!, Buffer.concat([big.subarray(0, streamAt), repacked]), parts[2]!, parts[3]!]
-    const events = contained('replay events', damagedStream, () => extractReplayEvents(damaged, hashes)) as { errors: string[] } | undefined
+    const damaged = [parts[0]!, Buffer.concat([header, repacked]), parts[2]!, parts[3]!]
+    const events = contained('replay events', damagedStream, () => extractReplayEventsProfiled(damaged, hashes).events) as { errors: string[] } | undefined
     if (events !== undefined) assert.ok(Array.isArray(events.errors))
   }
 })

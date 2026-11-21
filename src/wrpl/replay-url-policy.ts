@@ -100,26 +100,30 @@ export function assertReplayPartUrl(raw: string): void {
   if (problem !== null) throw new Error(`ссылка на часть WRPL отклонена: ${problem}`)
 }
 
-/**
- * Скачивание с ручным следованием перенаправлениям: каждый Location проходит
- * ту же проверку хоста, иначе CDN-редирект увёл бы запрос во внутреннюю сеть.
- */
+/** Validate each redirect target before taking a new CDN request slot. */
 export async function fetchReplayUrl(
   url: string,
-  signal: AbortSignal,
+  signal: AbortSignal | undefined,
   headers?: Record<string, string>,
+  request: (url: string, init: RequestInit) => Promise<Response> = fetch,
+  onRedirect?: (from: string, to: string) => void,
 ): Promise<Response> {
   let current = url
   for (let redirects = 0; ; redirects += 1) {
-    const response = await fetch(current, { signal, redirect: 'manual', ...(headers ? { headers } : {}) })
+    const response = await request(current, {
+      ...(signal ? { signal } : {}),
+      redirect: 'manual',
+      ...(headers ? { headers } : {}),
+    })
     if (![301, 302, 303, 307, 308].includes(response.status)) return response
     const location = response.headers.get('location')
     await response.body?.cancel().catch(() => undefined)
-    if (location === null) throw new Error(`HTTP ${response.status} без заголовка Location`)
-    if (redirects >= MAX_REPLAY_REDIRECTS) throw new Error('слишком много перенаправлений при скачивании части WRPL')
+    if (location === null) throw new Error(`HTTP ${response.status} without a Location header`)
+    if (redirects >= MAX_REPLAY_REDIRECTS) throw new Error('Too many redirects downloading a WRPL part')
     const next = new URL(location, current).toString()
     const problem = replayUrlProblem(next, false)
-    if (problem !== null) throw new Error(`перенаправление части WRPL отклонено: ${problem}`)
+    if (problem !== null) throw new Error(`WRPL part redirect rejected: ${problem}`)
+    onRedirect?.(current, next)
     current = next
   }
 }

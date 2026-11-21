@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { extractMissionInfo } from './mission-info.js'
+import { extractMissionSummaries, summarizeMissionDocument } from './mission-info.js'
 
-test('повёрнутая battleArea Test Site сохраняет реальный размер и положение', () => {
-  const mission = extractMissionInfo([{
+test('the rotated Test Site battle area keeps its world bounds', () => {
+  const document = summarizeMissionDocument(JSON.stringify({
     mission: {
       briefing: {
         battleArea: { target: 'dom_battle_area_arcade' },
@@ -20,7 +20,8 @@ test('повёрнутая battleArea Test Site сохраняет реальн�
         ],
       },
     },
-  }])
+  }))
+  const mission = extractMissionSummaries([document])
 
   assert.ok(mission.area)
   assert.ok(Math.abs(mission.area.x0 - 1153.59) < 0.01)
