@@ -194,6 +194,30 @@ most two images / 64 MiB per worker, with the existing idle release.
 Flights span a median 27% of the air map's side (p90 49%, 400 battles,
 2026-10-12): the whole map would leave them a quarter of the image.
 
+## Battle replay on the site
+
+`/battles/:key` opens on the overview of the recorded battle. The terrain
+image carries the grid, restricted areas, capture points and bases. The canvas
+adds team-coloured vehicle paths and kill markers in the same world rectangle.
+Air paths are dashed. The Other units layer includes tracks with no roster
+match, such as airfield guns and radar. If the terrain image is unavailable,
+the coordinate grid retains the capture points from the mission definition,
+with replay positions as the fallback.
+
+The timeline and event feed control the same replay time. Selecting a kill
+pins its recorded victim position and switches to the air view when that view
+contains a position outside the ground map. Events with no victim position
+still appear in the feed. During playback the renderer interpolates the
+vehicle position and both ends of its last 45 seconds of travel. The scene
+builder simplifies tracks against the interpolated position at each recorded
+timestamp, preserving stops and speed changes on straight paths.
+
+Measured on 2026-11-24 against stored replay samples from 12 battles on eight
+missions. At the 95th percentile, position error fell from 24.4 to 1.5 m for
+ground vehicles and from 514.6 to 13.5 m for aircraft. The compressed scene
+grew by about 3.5 kB per battle. The air view covered all 33 of 132 located
+kills that fell outside the ground view.
+
 ## Results
 
 `npm run maps:build -- --db <copy.db> --compare` on 2026-10-12: 193 missions in

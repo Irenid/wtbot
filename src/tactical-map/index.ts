@@ -89,7 +89,7 @@ async function sourcesStamp(dir: string): Promise<string> {
   return (await Promise.all([...required, ...optional])).join(';')
 }
 
-const MISSION_PATTERN = /^gamedata\/missions\/[a-z0-9_./-]+\.blk$/
+const MISSION_PATTERN = /^gamedata\/missions\/(?:[a-z0-9_-]+\/)*[a-z0-9_-]+\.blk$/
 
 interface MapRequest {
   missionSettings: string
@@ -103,7 +103,7 @@ const inflight = new Map<string, Promise<GameTacticalMap | null>>()
 const inflightSpecs = new Map<string, Promise<TacticalMapSpec | null>>()
 const failures = new Map<string, number>()
 
-function normalizedMission(missionSettings: string): string | null {
+export function normalizedMission(missionSettings: string): string | null {
   const mission = missionSettings.trim().toLowerCase().replace(/\\/g, '/')
   return MISSION_PATTERN.test(mission) ? mission : null
 }
@@ -152,10 +152,15 @@ async function ensureOne(request: MapRequest): Promise<GameTacticalMap | null> {
       const image = Buffer.from(built.image)
       await writeFileAtomic(file.replace(/\.jpg$/, '.json'), `${JSON.stringify(built.meta)}\n`)
       await writeFileAtomic(file, image)
+      failures.delete(file)
       await pruneStaleMaps(mission, hash)
       return { image, mime: built.mime, meta: built.meta }
     } catch (error) {
-      failures.set(file, Date.now() + FAILURE_TTL_MS)
+      const now = Date.now()
+      for (const [key, expiresAt] of failures) {
+        if (expiresAt <= now) failures.delete(key)
+      }
+      failures.set(file, now + FAILURE_TTL_MS)
       console.warn(`[maps] ${mission} (${request.team}): ${error instanceof Error ? error.message : String(error)}`)
       return null
     } finally {

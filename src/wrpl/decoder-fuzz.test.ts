@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from 'node:fs'
 import path from 'node:path'
 import test from 'node:test'
 import { deflateSync, inflateSync, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
-import { decodeDdsxTexture, parseDdsxHeader, readDxpPack } from '../tactical-map/dxp.js'
+import { decodeDdsxTexture, parseDdsxHeader, readDxpIndex } from '../tactical-map/dxp.js'
 import { oodleDecompress } from '../tactical-map/oodle.js'
 import { BitReader } from './bit-reader.js'
 import { parseBlk } from './blk.js'
@@ -210,7 +210,7 @@ test('DDSx and DxP2: random headers and packs fail cleanly', () => {
     if (header !== undefined) contained('ddsx texture', ddsx, () => decodeDdsxTexture(header, ddsx.subarray(32)))
     const pack = Buffer.concat([Buffer.from('DxP2', 'latin1'), randomBytes(next, 12 + next(256))])
     if (next(2) === 0) pack.writeUInt32LE(2, 4)
-    contained('dxp pack', pack, () => readDxpPack(pack))
+    contained('dxp pack', pack, () => readDxpIndex(pack, pack.length))
   }
 })
 

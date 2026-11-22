@@ -6,9 +6,9 @@ import test from 'node:test'
 import { zstdCompressSync } from 'node:zlib'
 import { BLK_ORDER, parseBlk, type BlkMap } from '../wrpl/blk.js'
 import { unpackVromfs, vromfsBlkNames } from '../wrpl/vromfs.js'
-import { decodeDdsxTexture, readDxpPack, unpackDdsxData } from './dxp.js'
+import { decodeDdsxTexture, dxpIndexSize, readDxpIndex, unpackDdsxData } from './dxp.js'
 import { GameFiles, TACTICAL_MAP_OPTIONAL_SOURCES, TACTICAL_MAP_SOURCES } from './game-files.js'
-import { pruneStaleMaps } from './index.js'
+import { normalizedMission, pruneStaleMaps } from './index.js'
 import { interpretMission, type MissionOptions } from './mission.js'
 import { areaRect, buildTacticalMapModel, gridLabels, gridStep, viewRect, type BlkSource, type GroundShape } from './model.js'
 import { balanceBucket, balanceBucketRange, balanceLevelOfBr, pickPerspective } from './perspective.js'
@@ -107,7 +107,8 @@ test('DxP2 packs: Oodle DDSx, DXT1, DXT5 alpha and the reversed mip order', () =
     { name: 'test_tankmap', format: 'DXT1', width: 8, height: 8, levels: 2, flags: OODLE | REV_MIPS, data: Buffer.concat([small, big]) },
     { name: 'test_alpha', format: 'DXT5', width: 4, height: 4, levels: 1, flags: OODLE, data: dxt5 },
   ])
-  const pack = readDxpPack(file)
+  const index = file.subarray(0, dxpIndexSize(file))
+  const pack = readDxpIndex(index, file.length)
   assert.deepEqual([...pack.keys()], ['test_tankmap', 'test_alpha'])
   const decode = (name: string) => {
     const entry = pack.get(name)!
@@ -120,7 +121,7 @@ test('DxP2 packs: Oodle DDSx, DXT1, DXT5 alpha and the reversed mip order', () =
   const alpha = decode('test_alpha')
   assert.deepEqual([...alpha.data.subarray(0, 4)], [255, 255, 255, 0])
   // A record pointing past the end is refused.
-  assert.throws(() => readDxpPack(file.subarray(0, file.length - 4)), /out of bounds/)
+  assert.throws(() => readDxpIndex(index, file.length - 4), /out of bounds/)
 })
 
 /** A plain VRFs archive with the given files (the last one may be the shared name map). */
@@ -819,4 +820,17 @@ test('maps carry the zone icons of every letter the atlas has', () => {
   const names = mapIconNames(MAP_SPAWN_KINDS.tank)
   assert.ok(names.includes('basezone_small_mark_a') && names.includes('basezone_small_mark_p'))
   assert.ok(names.includes('objective_tank_outline') && !names.includes('objective_fighter'))
+})
+
+test('normalizedMission accepts valid mission paths and rejects traversal or malformed segments', () => {
+  assert.equal(
+    normalizedMission('  GameData\\Missions\\cta\\tanks\\Poland\\poland_dom.blk '),
+    'gamedata/missions/cta/tanks/poland/poland_dom.blk',
+  )
+  assert.equal(normalizedMission('gamedata/missions/finland_02.blk'), 'gamedata/missions/finland_02.blk')
+  assert.equal(normalizedMission('gamedata/missions/../../etc/passwd.blk'), null)
+  assert.equal(normalizedMission('gamedata/missions/./finland.blk'), null)
+  assert.equal(normalizedMission('gamedata/missions//finland.blk'), null)
+  assert.equal(normalizedMission('gamedata/missions/finland.txt'), null)
+  assert.equal(normalizedMission('../gamedata/missions/finland.blk'), null)
 })

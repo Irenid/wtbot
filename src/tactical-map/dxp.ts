@@ -76,11 +76,6 @@ export function dxpIndexSize(head: Buffer): number {
   return DUMP_START + head.readUInt32LE(12)
 }
 
-/** The entries of a texture pack, keyed by name; data stays in the file buffer. */
-export function readDxpPack(file: Buffer): Map<string, DxpEntry> {
-  return readDxpIndex(file, file.length)
-}
-
 /**
  * The entries from the pack's first dxpIndexSize() bytes; `fileLength` bounds
  * the data offsets, which then are read from the file one texture at a time.
