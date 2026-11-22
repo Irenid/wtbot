@@ -1,7 +1,9 @@
 import { DatabaseSync, type StatementSync } from 'node:sqlite'
 import { createHash } from 'node:crypto'
 import { existsSync, mkdirSync } from 'node:fs'
+import { constants, zstdCompressSync, zstdDecompressSync } from 'node:zlib'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import {
   PLAYER_EXTERNAL_SNAPSHOT_STATUSES,
   PLAYER_IDENTITY_MATCH_CONFIDENCES,
@@ -31,8 +33,12 @@ import {
   statSharkAccount,
   type PlayerAccount,
 } from '../player-stats/account.js'
-import { CLAN_SEASON_SCHEDULES, STAGE_SWITCH_DELAY_SEC, stageAt, type ClanSeasonSchedule } from '../clan-season.js'
+import {
+  CLAN_SEASON_SCHEDULES, STAGE_SWITCH_DELAY_SEC, recommendedStageAt, stageWindow,
+  type ClanSeasonSchedule, type ClanSeasonStageWindow,
+} from '../clan-season.js'
 import { FORUM_SEASON_ID_PREFIX } from '../clan-season-forum.js'
+import { fakeNamesFromItem, listedUserIdsFromItem, realNamesFromItem, resolveReplayPartUrls } from '../wrpl/replay.js'
 import { fillSquadronTags, type SquadronTagPlayer } from '../wrpl/squadron-tags.js'
 import {
   cachedNickIndex,
@@ -55,7 +61,6 @@ let insertVoicePresenceStatement: StatementSync | null = null
 let deleteVoicePresenceStatement: StatementSync | null = null
 let selectVoicePresenceStatement: StatementSync | null = null
 let selectPlayerRatingStatement: StatementSync | null = null
-let selectPlayerBattleStatsStatement: StatementSync | null = null
 let selectPlayerReplayStatsStatement: StatementSync | null = null
 let selectPlayerReplayVehiclesStatement: StatementSync | null = null
 let selectCommandTotalStatement: StatementSync | null = null
@@ -65,8 +70,6 @@ let selectItemBreakdownStatement: StatementSync | null = null
 let selectLatestItemSummariesStatement: StatementSync | null = null
 let selectIngestStatsStatement: StatementSync | null = null
 let selectBattlePostSummaryStatement: StatementSync | null = null
-let selectSquadronPlaceStatement: StatementSync | null = null
-let selectSquadronResultsStatement: StatementSync | null = null
 /**
  * getBattleTeamPsr by session, least recently used first. Readings up to a
  * battle's start never change after it, so entries need no data_version check.
@@ -77,7 +80,7 @@ const BATTLE_TEAM_PSR_CACHE_MAX = 8_192
 let selectDataVersionStatement: StatementSync | null = null
 let commandStatsCache: VersionedCache<CommandStats> | null = null
 let itemStatsCache: VersionedCache<ItemStats> | null = null
-let ingestStatsCache: VersionedCache<IngestStats> | null = null
+let ingestStatsCache: (VersionedCache<IngestStats> & { checkedAt: number; nextRetryAt: number | null }) | null = null
 let lastDataVersion = 0
 let lastDataVersionAt = 0
 let lastWtPlayerSnapshotCleanupAt = 0
@@ -94,7 +97,6 @@ function resetPreparedStatements(): void {
   deleteVoicePresenceStatement = null
   selectVoicePresenceStatement = null
   selectPlayerRatingStatement = null
-  selectPlayerBattleStatsStatement = null
   selectPlayerReplayStatsStatement = null
   selectPlayerReplayVehiclesStatement = null
   selectCommandTotalStatement = null
@@ -104,8 +106,6 @@ function resetPreparedStatements(): void {
   selectLatestItemSummariesStatement = null
   selectIngestStatsStatement = null
   selectBattlePostSummaryStatement = null
-  selectSquadronPlaceStatement = null
-  selectSquadronResultsStatement = null
   battleTeamPsrCache.clear()
   selectDataVersionStatement = null
   commandStatsCache = null
@@ -187,6 +187,8 @@ export function warmupDbHotPages(includeTableScans = true): number {
 
 export interface InitDbOptions {
   allowCreate?: boolean
+  /** A second process may open the schema after the primary process has initialized it. */
+  existingSchema?: boolean
 }
 
 export interface DbMigration {
@@ -278,6 +280,24 @@ function addColumnIfMissing(
   database.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`)
 }
 
+const MIN_COMPRESSED_SNAPSHOT_INPUT_BYTES = 4 * 1024
+const MAX_COMPRESSED_SNAPSHOT_INPUT_BYTES = 64 * 1024 * 1024
+
+function compressPlayerSnapshotJson(rawJson: string): Buffer | null {
+  const bytes = Buffer.byteLength(rawJson)
+  if (bytes < MIN_COMPRESSED_SNAPSHOT_INPUT_BYTES || bytes > MAX_COMPRESSED_SNAPSHOT_INPUT_BYTES) return null
+  const compressed = zstdCompressSync(Buffer.from(rawJson), {
+    params: { [constants.ZSTD_c_compressionLevel]: 1 },
+  })
+  return compressed.byteLength < bytes ? compressed : null
+}
+
+function decodePlayerSnapshotJson(stored: string | Uint8Array | null): string | null {
+  return stored instanceof Uint8Array
+    ? zstdDecompressSync(stored, { maxOutputLength: MAX_COMPRESSED_SNAPSHOT_INPUT_BYTES }).toString('utf8')
+    : stored
+}
+
 /**
  * The declared foreign keys (cascades from identities, snapshots and seasons)
  * hold on the main connection after migrations: SQLite's table-rebuild
@@ -333,7 +353,8 @@ function battlesTableDdl(name: string): string {
       -- путь к файлу миссии из заголовка реплея (для границ карты хитмапа
       -- при перерисовке из БД, когда самого реплея уже нет)
       mission_settings TEXT,
-      ingested_at  INTEGER NOT NULL DEFAULT (unixepoch())
+      ingested_at  INTEGER NOT NULL DEFAULT (unixepoch()),
+      scene_revision TEXT NOT NULL DEFAULT '0'
     ) WITHOUT ROWID;
   `
 }
@@ -415,6 +436,48 @@ const CLAN_SEASONS_DDL = `
     CREATE INDEX IF NOT EXISTS idx_clan_season_stages_time
       ON clan_season_stages (starts_at, ends_at);
 `
+
+const SETUP_DECISIONS_DDL = `
+    CREATE TABLE IF NOT EXISTS setup_decisions (
+      id                 TEXT    PRIMARY KEY,
+      clan               TEXT    NOT NULL,
+      decided_at         INTEGER NOT NULL,
+      stage_starts_at    INTEGER NOT NULL,
+      cap                INTEGER NOT NULL CHECK (cap BETWEEN 1 AND 255),
+      match_starts_after INTEGER NOT NULL,
+      match_starts_before INTEGER NOT NULL,
+      roster_key         TEXT    NOT NULL,
+      anchor_user_id     TEXT    NOT NULL,
+      request_hash       TEXT    NOT NULL,
+      request_json       TEXT    NOT NULL CHECK (json_valid(request_json)),
+      spawned_json       TEXT    NOT NULL DEFAULT '[]' CHECK (json_valid(spawned_json)),
+      choice             INTEGER NOT NULL CHECK (choice IN (0, 1)),
+      probability        REAL    NOT NULL CHECK (probability IN (0.5, 1)),
+      state              TEXT    NOT NULL DEFAULT 'pending' CHECK (state IN ('pending', 'matched', 'expired', 'ambiguous')),
+      next_check_at      INTEGER NOT NULL,
+      session_id         TEXT,
+      team               INTEGER CHECK (team IN (1, 2)),
+      result_json        TEXT CHECK (result_json IS NULL OR json_valid(result_json)),
+      CHECK (decided_at <= match_starts_after AND match_starts_after < match_starts_before),
+      CHECK ((state = 'matched' AND session_id IS NOT NULL AND team IS NOT NULL AND result_json IS NOT NULL)
+        OR (state <> 'matched' AND session_id IS NULL AND team IS NULL AND result_json IS NULL)),
+      UNIQUE (clan, stage_starts_at, roster_key, decided_at),
+      UNIQUE (session_id, team)
+    ) WITHOUT ROWID;
+
+    CREATE INDEX IF NOT EXISTS idx_setup_decisions_pending
+      ON setup_decisions (next_check_at, id) WHERE state = 'pending';
+    CREATE INDEX IF NOT EXISTS idx_setup_decisions_clan_time
+      ON setup_decisions (clan, decided_at DESC, id);
+`
+
+function resetArchiveReplayCursor(database: DatabaseSync): void {
+  database.prepare(`
+    INSERT INTO bot_state (key, value)
+    VALUES (?, printf('%d:%d::0', unixepoch(), unixepoch() - 14 * 86400))
+    ON CONFLICT (key) DO UPDATE SET value = excluded.value
+  `).run(GROUND_TRACK_REPAIR_KEY)
+}
 
 const DB_MIGRATIONS: readonly DbMigration[] = [
   {
@@ -1034,6 +1097,84 @@ const DB_MIGRATIONS: readonly DbMigration[] = [
       `)
     },
   },
+    {
+      version: 26,
+      apply(database) {
+        addColumnIfMissing(database, 'clan_rating_history', 'position', 'INTEGER')
+      },
+    },
+  {
+    version: 27,
+    apply(database) {
+      addColumnIfMissing(database, 'player_external_snapshots', 'raw_json_zstd', 'BLOB')
+      // Read one payload at a time, with no cursor open over the table being updated.
+      const rows = database
+        .prepare('SELECT id FROM player_external_snapshots WHERE raw_json IS NOT NULL')
+        .all() as { id: number }[]
+      const read = database.prepare('SELECT raw_json FROM player_external_snapshots WHERE id = ?')
+      const update = database.prepare(`
+        UPDATE player_external_snapshots SET raw_json = NULL, raw_json_zstd = ? WHERE id = ?
+      `)
+      for (const { id } of rows) {
+        const { raw_json } = read.get(id) as { raw_json: string }
+        const compressed = compressPlayerSnapshotJson(raw_json)
+        if (compressed !== null) update.run(compressed, id)
+      }
+    },
+  },
+  {
+    version: 28,
+    apply(database) {
+      addColumnIfMissing(database, 'battle_ingest', 'download_failures', 'INTEGER NOT NULL DEFAULT 0')
+      // Adopt legacy CDN failures still within the expected retention window.
+      database.exec(`
+        UPDATE battle_ingest SET status = 'download_error', download_failures = attempts, attempts = 0
+        WHERE status = 'error'
+          AND (error IN ('fetch failed', 'terminated', 'The operation was aborted due to timeout')
+            OR error GLOB 'HTTP 408 при *' OR error GLOB 'HTTP 429 при *'
+            OR error GLOB 'HTTP 5[0-9][0-9] при *')
+          AND EXISTS (
+            SELECT 1 FROM items i WHERE i.source = 'wt-replays' AND i.external_id = battle_ingest.session_id
+              AND CAST(COALESCE(json_extract(i.data, '$.endTime'), json_extract(i.data, '$.startTime')) AS INTEGER)
+                >= unixepoch() - 14 * 86400
+          )
+          AND NOT EXISTS (SELECT 1 FROM battles b WHERE b.session_id = battle_ingest.session_id);
+      `)
+    },
+  },
+  {
+    version: 29,
+    apply(database) {
+      // Begin at the CDN retention boundary. Stage a small batch at a time during ingest.
+      database.prepare(`
+        INSERT INTO bot_state (key, value)
+        VALUES (?, printf('%d:%d::0', unixepoch(), unixepoch() - 14 * 86400))
+        ON CONFLICT (key) DO NOTHING
+      `).run(GROUND_TRACK_REPAIR_KEY)
+    },
+  },
+  {
+    version: 30,
+    apply(database) {
+      addColumnIfMissing(database, 'battles', 'scene_revision', "TEXT NOT NULL DEFAULT '0'")
+    },
+  },
+  {
+    version: 31,
+    // Metre-rounded tracks need a fresh parse to recover centimetre positions.
+    apply: resetArchiveReplayCursor,
+  },
+  {
+    version: 32,
+    // Replay-only telemetry needs another pass even for battles already reparsed by v31.
+    apply: resetArchiveReplayCursor,
+  },
+  {
+    version: 33,
+    apply(database) {
+      database.exec(SETUP_DECISIONS_DDL)
+    },
+  },
 ]
 
 export const DB_SCHEMA_VERSION = validateMigrations(DB_MIGRATIONS)
@@ -1043,6 +1184,9 @@ export function initDb(dbPath: string, options: InitDbOptions = {}): void {
   dbWorkerPath = null
   const isMemoryDatabase = dbPath === ':memory:'
   const resolvedPath = path.resolve(dbPath)
+  if (options.existingSchema && (isMemoryDatabase || !existsSync(resolvedPath))) {
+    throw new Error('The parser service requires an initialized SQLite file')
+  }
   if (!isMemoryDatabase && !existsSync(resolvedPath) && options.allowCreate !== true) {
     throw new Error(
       `Файл SQLite не найден: ${resolvedPath}. Проверьте DB_PATH или явно задайте WTBOT_ALLOW_NEW_DB=1`,
@@ -1052,7 +1196,11 @@ export function initDb(dbPath: string, options: InitDbOptions = {}): void {
   const database = new DatabaseSync(dbPath)
   db = database
   try {
+    database.exec('PRAGMA busy_timeout = 5000;')
     assertSupportedDbVersion(database, DB_SCHEMA_VERSION)
+    if (options.existingSchema && dbUserVersion(database) !== DB_SCHEMA_VERSION) {
+      throw new Error(`The parser service requires SQLite schema v${DB_SCHEMA_VERSION}; start wtbot first`)
+    }
   // Новая база — сразу с auto_vacuum = INCREMENTAL: режим меняется только до
   // первой таблицы, позже — лишь полным VACUUM (минуты на гигабайтах).
   if (pragmaNumber(database, 'page_count') === 0) db.exec('PRAGMA auto_vacuum = INCREMENTAL;')
@@ -1070,7 +1218,6 @@ export function initDb(dbPath: string, options: InitDbOptions = {}): void {
   // блобов (v17) горячие таблицы и индексы — около 0,5 ГиБ: mmap их покрывает.
   db.exec('PRAGMA mmap_size = 1073741824;')
   db.exec('PRAGMA cache_size = -65536;')
-  db.exec('PRAGMA busy_timeout = 5000;')
   // После большой транзакции (миграция, VACUUM) WAL-файл не остаётся гигабайтным.
   db.exec('PRAGMA journal_size_limit = 67108864;')
   // PRAGMA optimize (runDbMaintenance, closeDb) анализирует выборку, а не всю таблицу.
@@ -1078,6 +1225,12 @@ export function initDb(dbPath: string, options: InitDbOptions = {}): void {
   db.function('wtbot_casefold', { deterministic: true }, (value) =>
     typeof value === 'string' ? normalizePlayerSearchKey(value) : '',
   )
+    if (options.existingSchema) {
+      enforceForeignKeys(database)
+      database.exec('PRAGMA temp_store = MEMORY;')
+      dbWorkerPath = resolvedPath
+      return
+    }
   db.exec(`
     CREATE TABLE IF NOT EXISTS command_usage (
       id       INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1173,6 +1326,7 @@ export function initDb(dbPath: string, options: InitDbOptions = {}): void {
       air_kills    INTEGER,
       ground_kills INTEGER,
       deaths       INTEGER,
+      position     INTEGER,
       PRIMARY KEY (clan_core, captured_at)
     ) WITHOUT ROWID;
 
@@ -1186,6 +1340,7 @@ export function initDb(dbPath: string, options: InitDbOptions = {}): void {
     );
 
 ${CLAN_SEASONS_DDL}
+${SETUP_DECISIONS_DDL}
 
     -- Снимки личного кланового рейтинга (ПКР) участников: новая строка
     -- пишется только когда рейтинг изменился, поэтому два последних снимка
@@ -1289,6 +1444,7 @@ ${CLAN_SEASONS_DDL}
       error             TEXT,
       -- Уровень, даты, история кланов и ников, места в рейтингах WT (account.ts).
       account_json      TEXT,
+      raw_json_zstd     BLOB,
       CHECK (source <> '' AND parser_version <> ''),
       CHECK (status IN ('ok', 'private', 'not_found', 'rate_limited', 'schema_error', 'error')),
       CHECK (content_hash IS NULL OR length(content_hash) = 64)
@@ -1536,7 +1692,8 @@ ${PLAYER_EXTERNAL_COUNTRIES_DDL}
       status     TEXT    NOT NULL,
       attempts   INTEGER NOT NULL DEFAULT 0,
       error      TEXT,
-      updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+      updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+      download_failures INTEGER NOT NULL DEFAULT 0
     );
 
     -- The announcement state of each battle (not one "done up to" mark), so a
@@ -2026,6 +2183,8 @@ export function saveItems(source: string, items: ParsedItem[]): SaveItemsResult 
       updated_at = unixepoch()
     WHERE excluded.content_hash <> items.content_hash
   `)
+  const selectFailedReplay = source === 'wt-replays' ? prepareReplayPartsRecovery(database) : null
+  const requeueChangedReplay = selectFailedReplay && database.prepare('DELETE FROM battle_ingest WHERE session_id = ?')
 
   let changed = 0
   database.exec('BEGIN IMMEDIATE')
@@ -2063,7 +2222,9 @@ export function saveItems(source: string, items: ParsedItem[]): SaveItemsResult 
       const migratedFallback = source === 'wt-players'
         ? reconcileWtPlayerFallback(database, item)
         : false
+      const reopen = selectFailedReplay !== null && replayPartsChanged(selectFailedReplay, item)
       const result = stmt.run(source, item.externalId, item.title, data, hash)
+      if (reopen && Number(result.changes) > 0) requeueChangedReplay?.run(item.externalId)
       changed += migratedFallback || Number(result.changes) > 0 ? 1 : 0
       if (source === 'wt-players') captureWtPlayerSnapshot(database, item.externalId, item)
     }
@@ -2338,19 +2499,9 @@ export interface ClanSeasonContext {
     endsAt: number
     active: boolean
   } | null
-  stages: {
-    week: number
-    startsAt: number
-    endsAt: number
-    maxBr: number
-  }[]
-  /** The stage whose max BR plays at the context's moment (stageAt); null between stages or once the season has ended. */
-  currentStage: {
-    week: number
-    startsAt: number
-    endsAt: number
-    maxBr: number
-  } | null
+  stages: ClanSeasonStageWindow[]
+  /** The cap for the current or next playable window. */
+  currentStage: ClanSeasonStageWindow | null
   /** STAGE_SWITCH_DELAY_SEC: a stage's max BR plays from this long after its startsAt (the SPA's countdown). */
   stageSwitchDelaySec: number
 }
@@ -2385,12 +2536,12 @@ export function getClanSeasonContext(
     ends_at: number
     max_br: number
   }[]
-  const mappedStages = stages.map((stage) => ({
+  const mappedStages = stages.map((stage) => stageWindow({
     week: stage.week,
     startsAt: stage.starts_at,
     endsAt: stage.ends_at,
     maxBr: stage.max_br,
-  }))
+  }, seasonRow.ends_at))
   const active = nowSec < seasonRow.ends_at
   return {
     season: {
@@ -2401,7 +2552,7 @@ export function getClanSeasonContext(
       active,
     },
     stages: mappedStages,
-    currentStage: active ? stageAt(mappedStages, nowSec) : null,
+    currentStage: active ? recommendedStageAt(mappedStages, nowSec) : null,
     stageSwitchDelaySec: STAGE_SWITCH_DELAY_SEC,
   }
 }
@@ -2801,21 +2952,6 @@ export function getWtPlayerSnapshotAtOrBefore(
 
 // ---------- Анализ нейросетью ----------
 
-/** Записи, которые ещё не анализировались, — очередь для нейросети */
-export function getUnanalyzedItems(limit = 10): StoredItem[] {
-  const rows = getDb()
-    .prepare(`
-      SELECT i.id, i.source, i.external_id, i.title, i.data, i.updated_at, NULL AS analysis
-      FROM items i
-      LEFT JOIN analyses a ON a.item_id = i.id
-      WHERE a.id IS NULL
-      ORDER BY i.id DESC
-      LIMIT ?
-    `)
-    .all(limit) as unknown as ItemRow[]
-  return rows.map(toStoredItem)
-}
-
 export function saveAnalysis(itemId: number, result: string, model: string): void {
   getDb()
     .prepare(`
@@ -2854,35 +2990,11 @@ export function getClanNameByTag(tag: string): string | null {
   return row?.name ?? null
 }
 
-/** A squadron's official place and the crawl that read it (Unix seconds). */
-export interface SquadronPlace {
-  place: number
-  readAt: number
-}
-
-/**
- * A squadron's place in the warthunder.com leaderboard by its tag as decorated in replays (the
- * clans key): the leaderboard's own number, not a recount. The top 100 are reread every 20 min,
- * the rest at full crawls. null — never read, or the last full crawl missed it (disbanded or
- * fallen to zero: its place is stale).
- */
-export function getSquadronLeaderboardPlace(tag: string): SquadronPlace | null {
-  selectSquadronPlaceStatement ??= getDb().prepare(`
-    SELECT position, rating_at FROM clans
-    WHERE tag = ? AND position IS NOT NULL AND rating_at IS NOT NULL
-  `)
-  const row = selectSquadronPlaceStatement.get(tag) as { position: number; rating_at: number } | undefined
-  if (!row || row.position <= 0) return null
-  const fullCrawlAt = getLastFullClanCrawlAt()
-  if (fullCrawlAt !== null && row.rating_at < fullCrawlAt) return null
-  return { place: row.position, readAt: row.rating_at }
-}
-
 /** A squadron's leaderboard figures by tag core (src/bot/squadron-stats.ts keeps them in channel names). */
 export interface SquadronFigures {
   /** Members on the leaderboard row; null — the row has no count. */
   members: number | null
-  /** null — never read, or the last full crawl missed it (stale; see getSquadronLeaderboardPlace). */
+  /** null — never read, or the last full crawl missed it (stale). */
   place: number | null
 }
 
@@ -2903,31 +3015,6 @@ export function getSquadronFigures(core: string): SquadronFigures | null {
   const fresh = own.position !== null && own.position > 0 && own.rating_at !== null &&
     (fullCrawlAt === null || own.rating_at >= fullCrawlAt)
   return { members: own.members, place: fresh ? own.position : null }
-}
-
-/** A squadron's battles with a stored winner. */
-export interface SquadronResults {
-  wins: number
-  losses: number
-}
-
-/**
- * A squadron's battles started in [fromTs, toTs] by its tag as decorated in replays, counted once
- * each. Rows of a player without a team (≤ 0) are left out. The period's battles drive the join:
- * from the tag's index a busy squadron reads its whole history (6–8 ms against 0.9–2 ms for a
- * day of 1,165 battles, 2026-10-14 copy).
- */
-export function getSquadronResults(tag: string, fromTs: number, toTs: number): SquadronResults {
-  selectSquadronResultsStatement ??= getDb().prepare(`
-    SELECT
-      COUNT(DISTINCT CASE WHEN b.team_won = bp.team THEN b.session_id END) AS wins,
-      COUNT(DISTINCT CASE WHEN b.team_won > 0 AND b.team_won <> bp.team THEN b.session_id END) AS losses
-    FROM battles b CROSS JOIN battle_players bp
-    WHERE b.start_time >= ? AND b.start_time <= ?
-      AND bp.clan_tag = ? AND bp.session_id = b.session_id AND bp.team > 0
-  `)
-  const row = selectSquadronResultsStatement.get(fromTs, toTs, tag) as { wins: number; losses: number } | undefined
-  return { wins: row?.wins ?? 0, losses: row?.losses ?? 0 }
 }
 
 /** Награды клана за прошлые сезоны: [номер сезона, звание вида «place1@historical»]. */
@@ -2986,8 +3073,8 @@ export interface ClanRequirements {
   battles: { difficulty: string; count: number }[]
 }
 
-/** How long `clan_crawls` keeps a crawl: the site's day figures look back up to ~2 days. */
-export const CLAN_CRAWL_KEEP_SEC = 3 * 86_400
+/** Keep standings through the 14-day gathering refresh and its 7-day comparison window. */
+export const CLAN_CRAWL_KEEP_SEC = 22 * 86_400
 
 /**
  * One leaderboard crawl in one transaction: the tag → name dictionary and each squadron's figures
@@ -2995,12 +3082,12 @@ export const CLAN_CRAWL_KEEP_SEC = 3 * 86_400
  * it). History by core tag gets a row only when the rating, battles, wins, kills or deaths change;
  * `clan_crawls` records which squadrons the crawl read (`full` — the whole leaderboard, not only
  * the top CLAN_TOP_CRAWL_PLACES). A squadron without a rating updates its name only and keeps its
- * figures.
+ * figures. Targeted reads record the row's official place with each change point.
  */
 export function saveClanLeaderboard(
   entries: readonly ClanLeaderboardEntry[],
   capturedAt: number,
-  options: { full?: boolean } = {},
+  options: { full?: boolean; targeted?: boolean } = {},
 ): void {
   if (!Number.isSafeInteger(capturedAt) || capturedAt <= 0) {
     throw new RangeError('The leaderboard capturedAt must be positive Unix seconds')
@@ -3052,15 +3139,16 @@ export function saveClanLeaderboard(
     LIMIT 1
   `)
   const insertHistory = database.prepare(`
-    INSERT INTO clan_rating_history (clan_core, captured_at, rating, battles, wins, air_kills, ground_kills, deaths)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO clan_rating_history (clan_core, captured_at, rating, battles, wins, air_kills, ground_kills, deaths, position)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (clan_core, captured_at) DO UPDATE SET
       rating = excluded.rating,
       battles = excluded.battles,
       wins = excluded.wins,
       air_kills = excluded.air_kills,
       ground_kills = excluded.ground_kills,
-      deaths = excluded.deaths
+      deaths = excluded.deaths,
+      position = excluded.position
   `)
   const insertCrawl = database.prepare(`
     INSERT INTO clan_crawls (captured_at, full_crawl, cores) VALUES (?, ?, ?)
@@ -3122,11 +3210,13 @@ export function saveClanLeaderboard(
         ? [last.rating, last.battles, last.wins, last.air_kills, last.ground_kills, last.deaths]
         : null
       if (previous === null || previous.some((value, index) => value !== point[index])) {
-        insertHistory.run(core, capturedAt, ...point)
+          insertHistory.run(core, capturedAt, ...point, options.targeted ? entry.position : null)
       }
     }
-    insertCrawl.run(capturedAt, options.full === true ? 1 : 0, JSON.stringify([...cores]))
-    pruneCrawls.run(capturedAt - CLAN_CRAWL_KEEP_SEC)
+      if (!options.targeted) {
+        insertCrawl.run(capturedAt, options.full === true ? 1 : 0, JSON.stringify([...cores]))
+        pruneCrawls.run(capturedAt - CLAN_CRAWL_KEEP_SEC)
+      }
     database.exec('COMMIT')
   } catch (err) {
     database.exec('ROLLBACK')
@@ -3375,7 +3465,7 @@ interface PlayerExternalSnapshotRow {
   last_checked_at: number
   source_updated_at: number | null
   status: PlayerExternalSnapshotStatus
-  raw_json: string | null
+  raw_json: string | Uint8Array | null
   content_hash: string | null
   parser_version: string
   error: string | null
@@ -3501,19 +3591,8 @@ function toPlayerIdentityAlias(row: PlayerIdentityAliasRow): PlayerIdentityAlias
 
 function toPlayerExternalSnapshot(row: PlayerExternalSnapshotRow): PlayerExternalSnapshot {
   return {
-    id: row.id,
-    identityId: row.identity_id,
-    source: row.source,
-    sourcePlayerId: row.source_player_id,
-    nick: row.nick,
-    fetchedAt: row.fetched_at,
-    lastCheckedAt: row.last_checked_at,
-    sourceUpdatedAt: row.source_updated_at,
-    status: row.status,
-    rawJson: row.raw_json,
-    contentHash: row.content_hash,
-    parserVersion: row.parser_version,
-    error: row.error,
+    ...toPlayerExternalSnapshotMeta(row),
+    rawJson: decodePlayerSnapshotJson(row.raw_json),
   }
 }
 
@@ -3863,20 +3942,20 @@ export function findKnownPlayerMatches(player: string): KnownPlayerMatch[] {
     }))
 }
 
-function selectPlayerExternalSnapshotById(
+function selectPlayerExternalSnapshotMetaById(
   database: DatabaseSync,
   snapshotId: number,
-): PlayerExternalSnapshotRow | undefined {
+): PlayerExternalSnapshotMetaRow | undefined {
   return database
     .prepare(`
       SELECT
         id, identity_id, source, source_player_id, nick, fetched_at,
-        last_checked_at, source_updated_at, status, raw_json, content_hash,
+        last_checked_at, source_updated_at, status, content_hash,
         parser_version, error
       FROM player_external_snapshots
       WHERE id = ?
     `)
-    .get(snapshotId) as PlayerExternalSnapshotRow | undefined
+    .get(snapshotId) as PlayerExternalSnapshotMetaRow | undefined
 }
 
 interface ValidatedPlayerStats {
@@ -4027,9 +4106,10 @@ function replacePlayerExternalMetrics(
   }
 }
 
-/** Сохраняет raw snapshot или обновляет время проверки идентичного ответа. */
+/** Store the source response or update the check time of an identical snapshot. */
 export function savePlayerExternalSnapshot(
   input: PlayerExternalSnapshotInput,
+  database: DatabaseSync = getDb(),
 ): SavePlayerExternalSnapshotResult {
   const identityId = playerStatsIdentityId(input.identityId)
   const source = requiredPlayerStatsText(input.source, 'source')
@@ -4040,40 +4120,37 @@ export function savePlayerExternalSnapshot(
     ? null
     : playerStatsTimestamp(input.sourceUpdatedAt, 'sourceUpdatedAt')
   if (!playerExternalSnapshotStatuses.has(input.status)) {
-    throw new Error(`Неизвестный status внешнего snapshot: ${input.status}`)
+    throw new Error(`Unknown player snapshot status: ${input.status}`)
   }
   const parserVersion = requiredPlayerStatsText(input.parserVersion, 'parserVersion')
   const error = optionalPlayerStatsText(input.error, 'error')
   const normalized = validateNormalizedPlayerStats(input.normalized)
-  if (input.status === 'ok' && input.rawJson === null) {
-    throw new Error('Успешный внешний snapshot должен содержать rawJson')
+  // Match the UTF-8 text SQLite stores for a bound string.
+  const rawJson = input.rawJson === null ? null : input.rawJson.toWellFormed()
+  if (input.status === 'ok' && rawJson === null) {
+    throw new Error('A successful player snapshot requires rawJson')
   }
   if (input.status !== 'ok' && normalized !== undefined) {
-    throw new Error('Нормализованные метрики допустимы только для успешного snapshot')
+    throw new Error('Normalized metrics require a successful player snapshot')
   }
-  if (input.rawJson !== null) {
+  if (rawJson !== null) {
     try {
-      JSON.parse(input.rawJson)
+      JSON.parse(rawJson)
     } catch (err) {
-      throw new Error('rawJson внешнего snapshot должен быть валидным JSON', { cause: err })
+      throw new Error('Player snapshot rawJson must be valid JSON', { cause: err })
     }
   }
-  const contentHash = input.rawJson === null
-    ? null
-    : createHash('sha256').update(input.rawJson).digest('hex')
+  const contentHash = rawJson === null ? null : createHash('sha256').update(rawJson).digest('hex')
+  const compressed = rawJson === null ? null : compressPlayerSnapshotJson(rawJson)
 
-  const database = getDb()
   database.exec('BEGIN IMMEDIATE')
   try {
     if (selectPlayerIdentityById(database, identityId) === undefined) {
-      throw new Error(`Identity ${identityId} не найдена`)
+      throw new Error(`Player identity ${identityId} was not found`)
     }
-    const matching = database
+    const candidates = database
       .prepare(`
-        SELECT
-          id, identity_id, source, source_player_id, nick, fetched_at,
-          last_checked_at, source_updated_at, status, raw_json, content_hash,
-          parser_version, error
+        SELECT id, COALESCE(raw_json_zstd, raw_json) AS raw_json
         FROM player_external_snapshots
         WHERE identity_id = ?
           AND source = ?
@@ -4081,30 +4158,35 @@ export function savePlayerExternalSnapshot(
           AND nick IS ?
           AND source_updated_at IS ?
           AND status = ?
-          AND raw_json IS ?
           AND content_hash IS ?
           AND parser_version = ?
           AND error IS ?
         ORDER BY id DESC
-        LIMIT 1
       `)
-      .get(
+      .iterate(
         identityId,
         source,
         sourcePlayerId,
         nick,
         sourceUpdatedAt,
         input.status,
-        input.rawJson,
         contentHash,
         parserVersion,
         error,
-      ) as PlayerExternalSnapshotRow | undefined
+      ) as Iterable<Pick<PlayerExternalSnapshotRow, 'id' | 'raw_json'>>
+
+    let matchingId: number | undefined
+    for (const candidate of candidates) {
+      if (decodePlayerSnapshotJson(candidate.raw_json) === rawJson) {
+        matchingId = candidate.id
+        break
+      }
+    }
 
     let snapshotId: number
     let created: boolean
-    if (matching !== undefined) {
-      snapshotId = matching.id
+    if (matchingId !== undefined) {
+      snapshotId = matchingId
       created = false
       database
         .prepare(`
@@ -4119,8 +4201,8 @@ export function savePlayerExternalSnapshot(
           INSERT INTO player_external_snapshots (
             identity_id, source, source_player_id, nick, fetched_at,
             last_checked_at, source_updated_at, status, raw_json,
-            content_hash, parser_version, error
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            raw_json_zstd, content_hash, parser_version, error
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         `)
         .run(
           identityId,
@@ -4131,7 +4213,8 @@ export function savePlayerExternalSnapshot(
           fetchedAt,
           sourceUpdatedAt,
           input.status,
-          input.rawJson,
+          compressed === null ? rawJson : null,
+          compressed,
           contentHash,
           parserVersion,
           error,
@@ -4144,10 +4227,10 @@ export function savePlayerExternalSnapshot(
       replacePlayerExternalMetrics(database, snapshotId, normalized)
     }
 
-    const saved = selectPlayerExternalSnapshotById(database, snapshotId)
-    if (saved === undefined) throw new Error(`Не удалось прочитать внешний snapshot ${snapshotId}`)
+    const saved = selectPlayerExternalSnapshotMetaById(database, snapshotId)
+    if (saved === undefined) throw new Error(`Could not read player snapshot ${snapshotId}`)
     database.exec('COMMIT')
-    return { snapshot: toPlayerExternalSnapshot(saved), created }
+    return { snapshot: { ...toPlayerExternalSnapshotMeta(saved), rawJson }, created }
   } catch (err) {
     database.exec('ROLLBACK')
     throw err
@@ -4164,7 +4247,8 @@ export function getLatestPlayerExternalSnapshot(
     ? getDb().prepare(`
         SELECT
           id, identity_id, source, source_player_id, nick, fetched_at,
-          last_checked_at, source_updated_at, status, raw_json, content_hash,
+          last_checked_at, source_updated_at, status,
+          COALESCE(raw_json_zstd, raw_json) AS raw_json, content_hash,
           parser_version, error
         FROM player_external_snapshots
         WHERE identity_id = ?
@@ -4174,7 +4258,8 @@ export function getLatestPlayerExternalSnapshot(
     : getDb().prepare(`
         SELECT
           id, identity_id, source, source_player_id, nick, fetched_at,
-          last_checked_at, source_updated_at, status, raw_json, content_hash,
+          last_checked_at, source_updated_at, status,
+          COALESCE(raw_json_zstd, raw_json) AS raw_json, content_hash,
           parser_version, error
         FROM player_external_snapshots
         WHERE identity_id = ? AND source = ?
@@ -4563,23 +4648,6 @@ export function getPlayerRating(nick: string): (ClanRating & { clanTag: string }
     rating: last.rating,
     delta: prev && prev.clan_tag === last.clan_tag ? last.rating - prev.rating : null,
   }
-}
-
-/**
- * Сколько клановых боёв игрока разобрано и когда был последний.
- * Читает индексированный base nick: платформенный суффикс не вызывает LIKE-скан.
- */
-export function getPlayerBattleStats(nick: string): { battles: number; lastBattleAt: number | null } {
-  selectPlayerBattleStatsStatement ??= getDb().prepare(`
-      SELECT COUNT(*) AS battles, MAX(b.start_time) AS last
-      FROM battle_players bp
-      JOIN battles b ON b.session_id = bp.session_id
-      WHERE bp.nick_base = ?
-    `)
-  const row = selectPlayerBattleStatsStatement.get(normalizeWtNick(nick)) as
-    | { battles: number; last: number | null }
-    | undefined
-  return { battles: row?.battles ?? 0, lastBattleAt: row?.last ?? null }
 }
 
 /** Полуоткрытый период [from, to) в Unix-секундах. */
@@ -5270,8 +5338,8 @@ function saveBattleRows(database: DatabaseSync, b: BattleInput): void {
           session_id, session_hex, mission_name, level, game_mode, battle_type,
           environment, status, start_time, duration_sec, end_time_ms, team_won,
           game_version, player_count, kill_count, air_unit_count, chat_count,
-          mission_settings, ingested_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch())
+          mission_settings, ingested_at, scene_revision
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, unixepoch(), lower(hex(randomblob(12))))
         ON CONFLICT (session_id) DO UPDATE SET
           session_hex = excluded.session_hex,
           mission_name = excluded.mission_name,
@@ -5290,7 +5358,8 @@ function saveBattleRows(database: DatabaseSync, b: BattleInput): void {
           air_unit_count = excluded.air_unit_count,
           chat_count = excluded.chat_count,
           mission_settings = excluded.mission_settings,
-          ingested_at = unixepoch()
+          ingested_at = unixepoch(),
+          scene_revision = excluded.scene_revision
       `)
       .run(
         b.sessionId, b.sessionHex, b.missionName, b.level, b.gameMode, b.battleType,
@@ -5387,7 +5456,11 @@ export function replaceRepairedBattleEvents(
   insertBattleKillRows(database, input.sessionId, input.kills)
   insertBattleChatRows(database, input.sessionId, input.chat)
   database
-    .prepare('UPDATE battles SET kill_count = ?, chat_count = ?, air_unit_count = ? WHERE session_id = ?')
+    .prepare(`
+      UPDATE battles
+      SET kill_count = ?, chat_count = ?, air_unit_count = ?, scene_revision = lower(hex(randomblob(12)))
+      WHERE session_id = ?
+    `)
     .run(input.kills.length, input.chat.length, input.airUnitCount, input.sessionId)
   return true
 }
@@ -5461,6 +5534,10 @@ export function updateBattlePlayerFacts(
     const played = p.playedVehicles === null ? null : JSON.stringify(p.playedVehicles)
     const values = [p.team, p.vehicle, played, p.botUserId, p.teamKills, p.slotNick] as const
     rows += Number(update.run(...values, input.sessionId, p.userId, ...values).changes)
+  }
+  if (rows > 0) {
+    database.prepare('UPDATE battles SET scene_revision = lower(hex(randomblob(12))) WHERE session_id = ?')
+      .run(input.sessionId)
   }
   return rows
 }
@@ -5653,10 +5730,17 @@ export function getBattleForRender(sessionId: string): BattleForRender | null {
 
 // ---------- Очередь разбора боёв (battle_ingest) ----------
 
-export type BattleIngestStatus = 'ok' | 'error' | 'no_parts' | 'expired'
+export type BattleIngestStatus = 'ok' | 'error' | 'download_error' | 'no_parts' | 'expired'
 
-/** Единый terminal threshold для ingest, API backlog и автоанонса. */
+/** Terminal threshold for ordinary ingest errors, shared with the announcer. */
 export const BATTLE_INGEST_MAX_ATTEMPTS = 3
+
+// Download failures use a persistent 1-minute backoff that doubles up to 30 minutes.
+const REPLAY_DOWNLOAD_RETRY_AT = 'updated_at + min(1800, 60 * (1 << min(max(download_failures - 1, 0), 5)))'
+const RETRYABLE_BATTLE_INGEST = `
+  (status = 'error' AND attempts < :maxAttempts)
+  OR (status = 'download_error' AND ${REPLAY_DOWNLOAD_RETRY_AT} <= :now)
+`
 
 function markBattleIngestRow(
   database: DatabaseSync,
@@ -5677,24 +5761,144 @@ function markBattleIngestRow(
   }
   database
     .prepare(`
-      INSERT INTO battle_ingest (session_id, status, attempts, error, updated_at)
-      VALUES (?, ?, 1, ?, unixepoch())
+      INSERT INTO battle_ingest (session_id, status, attempts, error, updated_at, download_failures)
+      VALUES (:sessionId, :status, :status <> 'download_error', :error, unixepoch(), :status = 'download_error')
       ON CONFLICT (session_id) DO UPDATE SET
         status = excluded.status,
-        attempts = battle_ingest.attempts + 1,
+        attempts = battle_ingest.attempts + excluded.attempts,
+        download_failures = CASE WHEN excluded.status = 'download_error'
+          THEN battle_ingest.download_failures + 1 ELSE 0
+        END,
         error = excluded.error,
         updated_at = unixepoch()
     `)
-    .run(sessionId, status, error)
+    .run({ sessionId, status, error })
 }
 
-/** Записывает исход разбора боя; при повторе увеличивает счётчик попыток */
+/** Records the outcome and counts consecutive attempts for download errors separately. */
 export function markBattleIngest(sessionId: string, status: BattleIngestStatus, error: string | null = null): void {
   markBattleIngestRow(getDb(), sessionId, status, error)
   ingestStatsCache = null
 }
 
+/** A failure for old URLs must not block an ingest of the corrected listing. */
+export function markBattleIngestForItem(item: Pick<PendingBattleItem, 'externalId' | 'data'>, status: BattleIngestStatus, error: string | null = null): boolean {
+  const database = getDb()
+  let marked = false
+  runImmediateTransaction(database, () => {
+    const current = currentReplayListing(database, item.externalId)
+    if (current === null || hasChangedReplayParts(replayPartListing(item.data), replayPartListing(current))) return
+    markBattleIngestRow(database, item.externalId, status, error)
+    marked = true
+  })
+  if (marked) ingestStatsCache = null
+  return marked
+}
+
 const MAX_INGEST_REQUEUE_BATCH = 500
+const GROUND_TRACK_REPAIR_KEY = 'wt-replays:ground-track-repair-v1'
+
+function currentReplayListing(database: DatabaseSync, sessionId: string): Record<string, unknown> | null {
+  const row = database.prepare(`
+    SELECT CASE WHEN json_valid(data) THEN data ELSE '{}' END AS data
+    FROM items WHERE source = 'wt-replays' AND external_id = ?
+  `).get(sessionId) as { data: string } | undefined
+  if (row === undefined) return null
+  const data: unknown = JSON.parse(row.data)
+  return isRecordValue(data) ? data : {}
+}
+
+function replayPartListing(data: unknown): string[] {
+  if (!isRecordValue(data)) return []
+  return resolveReplayPartUrls(data).urls.map(raw => {
+    const url = new URL(raw)
+    url.hash = ''
+    url.searchParams.sort()
+    return url.href
+  })
+}
+
+function hasChangedReplayParts(previous: readonly string[], next: readonly string[]): boolean {
+  if (next.length === 0) return false
+  const previousUrls = new Set(previous)
+  const nextUrls = new Set(next)
+  return previousUrls.size !== nextUrls.size || next.some(url => !previousUrls.has(url))
+}
+
+/** Only compare listing fields that affect decoding or final-result acceptance. */
+function replayParseMetadata(data: Record<string, unknown>): string {
+  const text = (value: unknown): string | null => typeof value === 'string' ? value : null
+  const start = data['startTime']
+  const end = data['endTime']
+  const duration = typeof start === 'number' && typeof end === 'number' && Number.isFinite(start) && Number.isFinite(end)
+    && end >= start ? end - start : null
+  const pairs = fakeNamesFromItem(data)
+  return JSON.stringify([
+    text(data['missionName'])?.trim() ?? null, text(data['gameMode']), text(data['gameVersion']), duration,
+    [...new Set(listedUserIdsFromItem(data))].sort(),
+    [...realNamesFromItem(data)].sort(),
+    [...new Map(pairs)].sort(),
+    [...new Map(pairs.map(([fake, real]) => [real, fake]))].sort(),
+  ])
+}
+
+function prepareReplayPartsRecovery(database: DatabaseSync): StatementSync {
+  return database.prepare(`
+    SELECT CASE WHEN json_valid(i.data) THEN i.data ELSE '{}' END AS data FROM battle_ingest bi
+    CROSS JOIN items i ON i.source = 'wt-replays' AND i.external_id = bi.session_id
+    WHERE bi.session_id = ? AND (
+      bi.status IN ('download_error', 'expired', 'no_parts')
+      OR (bi.status = 'error' AND bi.attempts >= ${BATTLE_INGEST_MAX_ATTEMPTS})
+      OR (bi.status = 'ok' AND bi.error IS NOT NULL)
+    )
+  `)
+}
+
+function replayPartsChanged(selectFailedReplay: StatementSync, item: ParsedItem): boolean {
+  const previous = selectFailedReplay.get(item.externalId) as { data: string } | undefined
+  return previous !== undefined && hasChangedReplayParts(replayPartListing(JSON.parse(previous.data)), replayPartListing(item.data))
+}
+
+/** Unchanged terminal download failures wait for a listing with new part URLs. */
+const RECOVERABLE_REPLAY_INGEST = `
+  updated_at < ? AND status = 'error' AND attempts >= ?
+  AND NOT EXISTS (SELECT 1 FROM battles WHERE session_id = battle_ingest.session_id)
+`
+
+export function planReplayRecovery(items: readonly ParsedItem[], startedAt: number): {
+  items: ParsedItem[]
+  retryIds: string[]
+} {
+  const database = getDb()
+  const canRetry = database.prepare(`SELECT 1 FROM battle_ingest WHERE session_id = ? AND ${RECOVERABLE_REPLAY_INGEST}`)
+  const selectFailedReplay = prepareReplayPartsRecovery(database)
+  const retryIds: string[] = []
+  const recover: ParsedItem[] = []
+  for (const item of items) {
+    if (canRetry.get(item.externalId, startedAt, BATTLE_INGEST_MAX_ATTEMPTS)) {
+      retryIds.push(item.externalId)
+      recover.push(item)
+    } else if (!hasItem('wt-replays', item.externalId) || replayPartsChanged(selectFailedReplay, item)) {
+      recover.push(item)
+    }
+  }
+  return { items: recover, retryIds }
+}
+
+export function retryReplayRecovery(sessionIds: readonly string[], startedAt: number): number {
+  if (sessionIds.length === 0) return 0
+  const database = getDb()
+  const remove = database.prepare(`
+    DELETE FROM battle_ingest WHERE session_id = ? AND ${RECOVERABLE_REPLAY_INGEST}
+      AND EXISTS (SELECT 1 FROM items WHERE source = 'wt-replays' AND external_id = battle_ingest.session_id)
+  `)
+  let changed = 0
+  runImmediateTransaction(database, () => {
+    for (const id of sessionIds) changed += Number(remove.run(id, startedAt, BATTLE_INGEST_MAX_ATTEMPTS).changes)
+  })
+  if (changed > 0) ingestStatsCache = null
+  return changed
+}
 
 /** Operator retry after checking replay availability; only exhausted ingests without stored battle data qualify. */
 export function requeueFailedBattleIngest(sessionIds: readonly string[]): number {
@@ -5722,6 +5926,52 @@ export function requeueFailedBattleIngest(sessionIds: readonly string[]): number
   return changed
 }
 
+/** Gives unused ingest slots to the oldest 2.61 replays that predate the parser repair. */
+export function queueGroundTrackRepairs(limit: number): number {
+  if (limit <= 0) return 0
+  const state = getBotState(GROUND_TRACK_REPAIR_KEY)
+  if (!state || state.startsWith('done:')) return 0
+  const [beforeText, startText, afterSessionId, countText] = state.split(':')
+  const before = Number(beforeText)
+  const afterStart = Number(startText)
+  const alreadyQueued = Number(countText)
+  if (afterSessionId === undefined || ![before, afterStart, alreadyQueued].every(Number.isSafeInteger)) return 0
+
+  const database = getDb()
+  const rows = database.prepare(`
+    SELECT b.session_id, b.start_time
+    FROM battles b INDEXED BY idx_battles_start
+    CROSS JOIN battle_ingest s ON s.session_id = b.session_id
+    CROSS JOIN items i ON i.source = 'wt-replays' AND i.external_id = b.session_id
+    WHERE (b.start_time, b.session_id) > (:afterStart, :afterSessionId)
+      AND b.start_time <= :before AND b.ingested_at <= :before
+      AND b.game_version GLOB '2.61.*'
+      AND (s.status = 'ok' OR (s.status = 'error' AND s.attempts >= :maxAttempts))
+    ORDER BY b.start_time, b.session_id
+    LIMIT :limit
+  `).all({ before, afterStart, afterSessionId, limit, maxAttempts: BATTLE_INGEST_MAX_ATTEMPTS }) as {
+    session_id: string; start_time: number
+  }[]
+  const remove = database.prepare(`
+    DELETE FROM battle_ingest WHERE session_id = :sessionId
+      AND (status = 'ok' OR (status = 'error' AND attempts >= :maxAttempts))
+      AND EXISTS (SELECT 1 FROM battles b WHERE b.session_id = :sessionId AND b.ingested_at <= :before)
+  `)
+  let changed = 0
+  runImmediateTransaction(database, () => {
+    if (getBotState(GROUND_TRACK_REPAIR_KEY, database) !== state) return
+    for (const row of rows) {
+      changed += Number(remove.run({ sessionId: row.session_id, before, maxAttempts: BATTLE_INGEST_MAX_ATTEMPTS }).changes)
+    }
+    const total = alreadyQueued + changed
+    const last = rows.at(-1)
+    const cursor = last && rows.length === limit ? `${before}:${last.start_time}:${last.session_id}:${total}` : `done:${total}`
+    setBotState(GROUND_TRACK_REPAIR_KEY, cursor)
+  })
+  if (changed) ingestStatsCache = null
+  return changed
+}
+
 /**
  * Атомарная запись успешного ingest для отдельного SQLite connection.
  * CPU worker использует её, чтобы fsync/checkpoint не блокировали event loop.
@@ -5730,12 +5980,22 @@ export function saveIngestedBattle(
   database: DatabaseSync,
   b: BattleInput,
   sessionId: string,
-): void {
+  listing?: Record<string, unknown>,
+): boolean {
+  if (b.sessionId !== sessionId) throw new Error('Replay session does not match the requested battle')
+  let saved = false
   runImmediateTransaction(database, () => {
+    if (listing !== undefined) {
+      const current = currentReplayListing(database, sessionId)
+      if (current === null || hasChangedReplayParts(replayPartListing(listing), replayPartListing(current))
+        || replayParseMetadata(listing) !== replayParseMetadata(current)) return
+    }
     saveBattleRows(database, b)
     markBattleIngestRow(database, sessionId, 'ok', null)
+    saved = true
   })
-  ingestStatsCache = null
+  if (saved) ingestStatsCache = null
+  return saved
 }
 
 /** Статус разбора боя (null — ещё не брались) — для решения автоанонса «ждать или пропустить» */
@@ -5746,34 +6006,114 @@ export function getBattleIngestState(sessionId: string): { status: BattleIngestS
   return row ?? null
 }
 
-/**
- * Записи wt-replays, которые ещё надо разобрать: не разобранные успешно,
- * не помеченные бесполезными (нет частей / части ушли с CDN) и не
- * исчерпавшие лимит попыток. Новые (большой id) первыми — их части ещё
- * живы на CDN.
- */
+export interface ScoutCommittedReplay {
+  endTime: number
+  firstSeenAt: number
+  ingestedAt: number
+  players: { userId: string; team: number }[]
+}
+
+/** One newly committed replay, joined by session ID without reading its events or listing payload. */
+export function getScoutCommittedReplay(sessionId: string): ScoutCommittedReplay | null {
+  const rows = getDb().prepare(`
+    SELECT b.start_time + b.duration_sec AS end_time, i.first_seen_at, b.ingested_at, bp.user_id, bp.team
+    FROM battles b
+    JOIN items i ON i.source = 'wt-replays' AND i.external_id = b.session_id
+    JOIN battle_players bp ON bp.session_id = b.session_id
+    WHERE b.session_id = ? AND b.duration_sec > 0 AND bp.team IN (1, 2) AND bp.user_id NOT LIKE '-%'
+  `).all(sessionId) as {
+    end_time: number; first_seen_at: number; ingested_at: number; user_id: string; team: number
+  }[]
+  const first = rows[0]
+  return first ? {
+    endTime: first.end_time,
+    firstSeenAt: first.first_seen_at,
+    ingestedAt: first.ingested_at,
+    players: rows.map((row) => ({ userId: row.user_id, team: row.team })),
+  } : null
+}
+
 export type PendingBattleOrder = 'newest' | 'oldest'
 
+const PENDING_BATTLE_EDGE_ITEMS = 256
+
+/** Read discoveries by session key so an active ingest batch can prioritize them. */
+export function getPendingBattleDiscoveries(
+  sessionIds: readonly string[],
+  firstSeenSince: number,
+  now: number,
+): PendingBattleItem[] {
+  const rows = getDb().prepare(`
+    SELECT i.id, i.source, i.external_id, i.title, i.data, i.updated_at,
+                    i.first_seen_at, NULL AS analysis
+    FROM json_each(:sessionIds) requested
+    CROSS JOIN items i ON i.source = 'wt-replays' AND i.external_id = requested.value
+    LEFT JOIN (
+      SELECT session_id, (${RETRYABLE_BATTLE_INGEST}) AS retryable FROM battle_ingest
+    ) bi ON bi.session_id = i.external_id
+    WHERE i.first_seen_at >= :firstSeenSince
+      AND (bi.session_id IS NULL OR bi.retryable)
+    ORDER BY i.id DESC
+  `).all({ sessionIds: JSON.stringify([...new Set(sessionIds)]), firstSeenSince, maxAttempts: BATTLE_INGEST_MAX_ATTEMPTS, now }) as unknown as Array<
+    ItemRow & { first_seen_at: number }
+  >
+  return rows.map((row) => ({ ...toStoredItem(row), firstSeenAt: row.first_seen_at }))
+}
+
+/** Replays without an ingest state or with an error that can still be retried. */
 export function getPendingBattleItems(
   maxAttempts: number,
   limit: number,
   order: PendingBattleOrder = 'newest',
+  now = Math.floor(Date.now() / 1000),
 ): PendingBattleItem[] {
-  const rows = getDb()
+  const database = getDb()
+  const direction = order === 'oldest' ? 'ASC' : 'DESC'
+  const selectItems = (candidateIds: string) => database
     .prepare(`
       SELECT i.id, i.source, i.external_id, i.title, i.data, i.updated_at,
              i.first_seen_at, NULL AS analysis
       FROM items i
-      LEFT JOIN battle_ingest bi ON bi.session_id = i.external_id
-      WHERE i.source = 'wt-replays'
-        AND (
-          bi.session_id IS NULL
-          OR (bi.status = 'error' AND bi.attempts < ?)
-        )
-      ORDER BY i.id ${order === 'oldest' ? 'ASC' : 'DESC'}
-      LIMIT ?
+      WHERE i.id IN (${candidateIds})
+      ORDER BY i.id ${direction}
     `)
-    .all(maxAttempts, limit) as unknown as Array<ItemRow & { first_seen_at: number }>
+      .all({ maxAttempts, now, limit }) as unknown as Array<ItemRow & { first_seen_at: number }>
+
+  // A backlog can fill the batch from a short, ordered window of item IDs.
+  let rows = limit > 0 && limit <= PENDING_BATTLE_EDGE_ITEMS
+    ? selectItems(`
+        SELECT edge.id
+        FROM (
+          SELECT id, source, external_id FROM items ORDER BY id ${direction} LIMIT ${PENDING_BATTLE_EDGE_ITEMS}
+        ) edge
+        LEFT JOIN battle_ingest bi ON bi.session_id = edge.external_id
+        WHERE edge.source = 'wt-replays'
+            AND (bi.session_id IS NULL OR ${RETRYABLE_BATTLE_INGEST})
+          ORDER BY edge.id ${direction} LIMIT :limit
+      `)
+    : []
+
+  if (rows.length !== limit) {
+    // ORDER BY lets SQLite merge the two session ID indexes. CROSS JOIN
+    // puts eligible sessions outside the item lookups. Read JSON after LIMIT.
+    rows = selectItems(`
+      WITH missing AS (
+        SELECT external_id AS session_id FROM items WHERE source = 'wt-replays'
+        EXCEPT
+        SELECT session_id FROM battle_ingest
+        ORDER BY session_id
+      ), eligible AS (
+        SELECT session_id FROM missing
+        UNION ALL
+          SELECT session_id FROM battle_ingest WHERE ${RETRYABLE_BATTLE_INGEST}
+      )
+      SELECT candidate.id
+      FROM eligible e
+      CROSS JOIN items candidate ON candidate.source = 'wt-replays' AND candidate.external_id = e.session_id
+        ORDER BY candidate.id ${direction} LIMIT :limit
+    `)
+  }
+
   return rows.map((row) => ({ ...toStoredItem(row), firstSeenAt: row.first_seen_at }))
 }
 
@@ -5787,9 +6127,11 @@ export interface IngestStats {
   kills: number
 }
 
-export function getIngestStats(): IngestStats {
+export function getIngestStats(now = Math.floor(Date.now() / 1000)): IngestStats {
   const dataVersion = getDataVersion()
-  if (ingestStatsCache?.dataVersion === dataVersion) return ingestStatsCache.value
+  if (ingestStatsCache?.dataVersion === dataVersion
+    && now >= ingestStatsCache.checkedAt
+    && (ingestStatsCache.nextRetryAt === null || ingestStatsCache.nextRetryAt > now)) return ingestStatsCache.value
   // battle_ingest создаётся исключительно для wt-replays items. Поэтому точная
   // очередь = все replay items - любое terminal/nonterminal state + retryable
   // errors. Это эквивалентно LEFT JOIN selection, но не делает 23k point lookup
@@ -5798,8 +6140,10 @@ export function getIngestStats(): IngestStats {
     WITH ingest_state AS (
       SELECT
         COUNT(*) AS states,
-        COALESCE(SUM(CASE WHEN status IN ('error', 'expired', 'no_parts') THEN 1 ELSE 0 END), 0) AS failed,
-        COALESCE(SUM(CASE WHEN status = 'error' AND attempts < ? THEN 1 ELSE 0 END), 0) AS retryable
+        COALESCE(SUM(CASE WHEN status IN ('error', 'download_error', 'expired', 'no_parts') THEN 1 ELSE 0 END), 0) AS failed,
+        COALESCE(SUM(CASE WHEN ${RETRYABLE_BATTLE_INGEST} THEN 1 ELSE 0 END), 0) AS retryable,
+        MIN(CASE WHEN status = 'download_error' AND ${REPLAY_DOWNLOAD_RETRY_AT} > :now
+          THEN ${REPLAY_DOWNLOAD_RETRY_AT} END) AS next_retry_at
       FROM battle_ingest
     ),
     item_state AS (
@@ -5818,14 +6162,16 @@ export function getIngestStats(): IngestStats {
       battle_totals.ingested,
       item_state.total - ingest_state.states + ingest_state.retryable AS pending,
       ingest_state.failed,
+      ingest_state.next_retry_at,
       battle_totals.players,
       battle_totals.kills
     FROM ingest_state, item_state, battle_totals
   `)
-  const row = selectIngestStatsStatement.get(BATTLE_INGEST_MAX_ATTEMPTS) as {
+  const row = selectIngestStatsStatement.get({ maxAttempts: BATTLE_INGEST_MAX_ATTEMPTS, now }) as {
     ingested: number
     pending: number
     failed: number
+    next_retry_at: number | null
     players: number
     kills: number
   }
@@ -5836,7 +6182,7 @@ export function getIngestStats(): IngestStats {
     players: row.players,
     kills: row.kills,
   }
-  ingestStatsCache = { dataVersion, value }
+  ingestStatsCache = { dataVersion, value, checkedAt: now, nextRetryAt: row.next_retry_at }
   return value
 }
 
@@ -5849,35 +6195,27 @@ export interface AnnounceStats {
   failed: number
 }
 
-/** Сводка отдельной очереди Discord-анонсов, не смешивать с ingest.pending. */
+/** Counts from the Discord announcement queue after its saved item ID. */
 export function getAnnounceStats(maxAttempts = 3): AnnounceStats {
   if (!Number.isSafeInteger(maxAttempts) || maxAttempts < 1 || maxAttempts > 100) {
-    throw new RangeError('Лимит попыток автоанонса должен быть целым от 1 до 100')
+    throw new RangeError('Announcement attempt limit must be an integer from 1 to 100')
   }
+  // The watermark bounds the primary-key range even when replay items dominate the table.
   const row = getDb().prepare(`
     WITH baseline AS (
       SELECT CAST(COALESCE((SELECT value FROM bot_state WHERE key = 'battles:lastAnnouncedId'), '0') AS INTEGER) AS id
     )
     SELECT
-      baseline.id AS baseline_id,
-      COALESCE(SUM(CASE WHEN i.id > baseline.id
-        AND (a.item_id IS NULL OR (a.status IN ('pending', 'failed') AND a.attempts < ?))
-        THEN 1 ELSE 0 END), 0) AS pending,
-      COALESCE(SUM(CASE WHEN i.id > baseline.id AND a.item_id IS NULL THEN 1 ELSE 0 END), 0) AS unattempted,
-      COALESCE(SUM(CASE WHEN i.id > baseline.id
-        AND a.status IN ('pending', 'failed') AND a.attempts < ?
-        THEN 1 ELSE 0 END), 0) AS retrying,
-      COALESCE(SUM(CASE WHEN i.id > baseline.id AND a.status = 'ok' THEN 1 ELSE 0 END), 0) AS sent,
-      COALESCE(SUM(CASE WHEN i.id > baseline.id
-        AND a.status = 'failed' AND a.attempts >= ?
-        THEN 1 ELSE 0 END), 0) AS failed
-    FROM items i
-    CROSS JOIN baseline
+      CASE WHEN EXISTS (SELECT 1 FROM items WHERE source = 'wt-replays') THEN baseline.id END AS baseline_id,
+      COUNT(i.id) FILTER (WHERE a.item_id IS NULL) AS unattempted,
+      COUNT(*) FILTER (WHERE a.status IN ('pending', 'failed') AND a.attempts < ?) AS retrying,
+      COUNT(*) FILTER (WHERE a.status = 'ok') AS sent,
+      COUNT(*) FILTER (WHERE a.status = 'failed' AND a.attempts >= ?) AS failed
+    FROM baseline
+    LEFT JOIN items i NOT INDEXED ON i.id > baseline.id AND i.source = 'wt-replays'
     LEFT JOIN announce_state a ON a.item_id = i.id
-    WHERE i.source = 'wt-replays'
-  `).get(maxAttempts, maxAttempts, maxAttempts) as {
+  `).get(maxAttempts, maxAttempts) as {
     baseline_id: number
-    pending: number
     unattempted: number
     retrying: number
     sent: number
@@ -5885,7 +6223,7 @@ export function getAnnounceStats(maxAttempts = 3): AnnounceStats {
   }
   return {
     baselineId: row.baseline_id,
-    pending: row.pending,
+    pending: row.unattempted + row.retrying,
     unattempted: row.unattempted,
     retrying: row.retrying,
     sent: row.sent,
@@ -6002,14 +6340,15 @@ export const SITE_SQL = {
     GROUP BY user_id, nick_search, nick
     LIMIT ?
   `,
-  // The typo-tolerant search's index (src/nick-search.ts): every replay key
-  // with its battle count. A covering scan, 50 ms over 20,031 keys
-  // (2026-10-08): only the worker task search-player-nicks runs it.
+  // Filter bot keys once per group while building the typo-tolerant search index.
   playerSearchKeys: `
-    SELECT nick_search AS key, COUNT(*) AS battles
-    FROM battle_players
-    WHERE user_id <> '' AND nick_search NOT GLOB 'coop/bot*'
-    GROUP BY nick_search
+    WITH replay_keys AS MATERIALIZED (
+      SELECT nick_search AS key, COUNT(*) AS battles
+      FROM battle_players
+      WHERE user_id <> ''
+      GROUP BY nick_search
+    )
+    SELECT key, battles FROM replay_keys WHERE key NOT GLOB 'coop/bot*' ORDER BY key
   `,
   namedPlayerSearchKeys: `
     SELECT canonical_nick_search AS key FROM player_identities WHERE canonical_nick_search <> ''
@@ -6077,6 +6416,12 @@ export const SITE_SQL = {
     WHERE seen_at >= ?
     GROUP BY clan_tag, nick
   `,
+  clanMembersAt: `
+    SELECT nick, rating, seen_at, MAX(id)
+    FROM clan_rating_snapshots
+    WHERE clan_tag = ? AND seen_at BETWEEN ? AND ?
+    GROUP BY nick
+  `,
   clanRosterAll: `
     SELECT clan_core, nick, last_present_at FROM clan_roster
   `,
@@ -6099,7 +6444,8 @@ export const SITE_SQL = {
   // /scout: a squadron's player rows with their battles, newest first (src/scout/).
   scoutTeamRows: `
     SELECT bp.session_id, bp.team, bp.user_id, bp.nick, bp.vehicle, bp.vehicles,
-           b.start_time, b.duration_sec, b.ingested_at
+           bp.kills, bp.ground_kills, bp.deaths, b.team_won,
+           b.start_time, b.duration_sec, b.ingested_at, b.game_version
     FROM battle_players bp
     JOIN battles b ON b.session_id = bp.session_id
     WHERE bp.clan_tag IN (${siteInSlots(SITE_IN_SLOTS)})
@@ -6108,17 +6454,32 @@ export const SITE_SQL = {
     ORDER BY b.start_time DESC
     LIMIT ?
   `,
-  // /scout by picture: players to match OCR'd nicks against, their latest nick and tag (one row per player).
-  // CROSS JOIN keeps battles (time index) outside: an empty database's plan scans every player first.
-  // A slot the AI drove is named `coop/Bot…` on the player's own id: its slot_nick is the player's nick, a row
-  // without one is skipped (a player's last battle ending as a bot made him unmatchable, 69 of 21,095 on 2026-10-15).
+  // Find the latest battle using only the time and player-key indexes. Read nick and tag
+  // once per player; only AI-driven slots missing a slot nick need an older battle.
   scoutRecentPlayers: `
+    WITH latest AS (
+      SELECT bp.user_id, b.session_id, MAX(b.start_time) AS last_seen
+      FROM battles b
+      CROSS JOIN battle_players bp ON bp.session_id = b.session_id
+      WHERE b.start_time >= $from AND bp.user_id NOT LIKE '-%'
+      GROUP BY bp.user_id
+    ),
+    candidates AS MATERIALIZED (
+      SELECT l.user_id, COALESCE(bp.slot_nick, bp.nick) AS nick, bp.clan_tag, l.last_seen,
+             bp.slot_nick IS NOT NULL OR bp.nick NOT LIKE 'coop/%' AS has_nick
+      FROM latest l
+      CROSS JOIN battle_players bp ON bp.session_id = l.session_id AND bp.user_id = l.user_id
+    )
+    SELECT user_id, nick, clan_tag, last_seen FROM candidates WHERE has_nick
+    UNION ALL
     SELECT bp.user_id, COALESCE(bp.slot_nick, bp.nick) AS nick, bp.clan_tag, MAX(b.start_time) AS last_seen
-    FROM battles b
-    CROSS JOIN battle_players bp ON bp.session_id = b.session_id
-    WHERE b.start_time >= ? AND bp.user_id NOT LIKE '-%'
+    FROM candidates c
+    CROSS JOIN battle_players bp ON bp.user_id = c.user_id
+    CROSS JOIN battles b ON b.session_id = bp.session_id
+    WHERE NOT c.has_nick AND b.start_time >= $from
       AND (bp.slot_nick IS NOT NULL OR bp.nick NOT LIKE 'coop/%')
     GROUP BY bp.user_id
+    ORDER BY user_id
   `,
   // /scout by picture: a squadron's players who hid their nick (src/scout/anonymous.ts), each with the nick and
   // last start of their latest anonymous battle; the partial idx_bp_fake_name holds only such rows.
@@ -6140,14 +6501,16 @@ export const SITE_SQL = {
     SELECT bp.vehicle AS vehicle, count(*) AS spawns
     FROM battles b
     CROSS JOIN battle_players bp ON bp.session_id = b.session_id
-    WHERE b.start_time >= ? AND b.start_time < ?
+    WHERE b.start_time >= $from AND b.start_time < $to
+      AND b.duration_sec > 0 AND b.start_time + b.duration_sec < $to AND b.ingested_at < $to
       AND bp.team > 0 AND bp.vehicle IS NOT NULL AND bp.user_id NOT LIKE '-%'
     GROUP BY bp.vehicle
   `,
-  // /scout by picture: StatShark battles per vehicle from each player's latest successful snapshot.
+  // /scout by picture: StatShark battles per vehicle (total and Realistic Battles) from each player's latest successful snapshot.
   scoutStatSharkBattles: `
     SELECT i.wt_user_id AS user_id, s.fetched_at, v.vehicle_id,
-           sum(coalesce(v.victories, 0) + coalesce(v.defeats, 0)) AS battles
+           sum(coalesce(v.victories, 0) + coalesce(v.defeats, 0)) AS battles,
+           sum(CASE WHEN v.mode = 'realistic' THEN coalesce(v.victories, 0) + coalesce(v.defeats, 0) ELSE 0 END) AS rb_battles
     FROM player_identities i
     JOIN player_external_snapshots s ON s.id = (
       SELECT s2.id FROM player_external_snapshots s2
@@ -6162,13 +6525,24 @@ export const SITE_SQL = {
   // /scout by picture: the recognised players' own rows, newest first.
   scoutPlayerRows: `
     SELECT bp.session_id, bp.team, bp.user_id, bp.nick, bp.vehicle, bp.vehicles,
-           b.start_time, b.duration_sec, b.ingested_at
+           bp.kills, bp.ground_kills, bp.deaths, b.team_won,
+           b.start_time, b.duration_sec, b.ingested_at, b.game_version
     FROM battle_players bp
     JOIN battles b ON b.session_id = bp.session_id
     WHERE bp.user_id IN (${siteInSlots(SITE_ALIAS_IN_SLOTS)})
       AND b.start_time >= ? AND b.start_time < ?
+      AND b.start_time + b.duration_sec < ? AND (b.ingested_at < ? OR b.session_id = ?)
     ORDER BY b.start_time DESC
     LIMIT ?
+  `,
+  // /scout by picture: compact rosters of up to 16 recent sessions (previous opponent air, rematch, anchor team counts and co-play recovery).
+  scoutSessionRosters: `
+    SELECT bp.session_id, bp.team, bp.user_id, COALESCE(bp.slot_nick, bp.nick) AS nick,
+           bp.clan_tag, bp.vehicle, bp.fake_name IS NOT NULL AS is_anon, b.team_won
+    FROM battle_players bp
+    JOIN battles b ON b.session_id = bp.session_id
+    WHERE bp.session_id IN (${siteInSlots(SITE_ALIAS_IN_SLOTS)})
+      AND bp.team IN (1, 2) AND bp.user_id NOT LIKE '-%'
   `,
   // Every distinct squadron tag in replays: one index seek per tag (~860 tags).
   scoutBattleTags: `
@@ -6184,7 +6558,8 @@ export const SITE_SQL = {
     SELECT tag, name, position FROM clans
   `,
   scoutStages: `
-    SELECT starts_at, ends_at, max_br FROM clan_season_stages ORDER BY starts_at
+    SELECT st.week, st.starts_at, st.ends_at, st.max_br, s.ends_at AS season_ends_at
+    FROM clan_season_stages st JOIN clan_seasons s ON s.season_id = st.season_id ORDER BY st.starts_at
   `,
   psrSnapshots: `
     SELECT rating, seen_at FROM clan_rating_snapshots
@@ -6274,11 +6649,6 @@ export const SITE_SQL = {
     FROM battles
     WHERE session_id = ?
   `,
-  battleBySessionOrHex: `
-    SELECT session_id
-    FROM battles
-    WHERE session_id = ? OR session_hex = ?
-  `,
   battlePlayersBySession: `
     SELECT user_id, nick, clan_tag, team, kills, ground_kills, naval_kills, ai_kills,
            ai_ground_kills, assists, deaths, capture_zone, damage_zone, score,
@@ -6309,12 +6679,14 @@ export const SITE_SQL = {
     SELECT events_blob FROM battle_events
     WHERE session_id = ?
   `,
+  battleSceneRevisionById: `
+    SELECT session_hex, scene_revision FROM battles WHERE session_id = ?
+  `,
   siteBattleCounts: `
-    SELECT COUNT(*) AS total,
-           COALESCE(SUM(CASE WHEN start_time >= ? THEN 1 ELSE 0 END), 0) AS recent,
-           MAX(start_time) AS last_start
-    FROM battles
-    WHERE start_time >= 0
+    SELECT
+      (SELECT COUNT(*) FROM battles WHERE start_time >= 0) AS total,
+      (SELECT COUNT(*) FROM battles WHERE start_time >= MAX(?, 0)) AS recent,
+      (SELECT MAX(start_time) FROM battles WHERE start_time >= 0) AS last_start
   `,
   siteReplayPlayerCount: `
     SELECT COUNT(*) AS players FROM (
@@ -6368,7 +6740,7 @@ export const SITE_SQL = {
     LIMIT 1
   `,
   clanOfficialRatingEvents: `
-    SELECT captured_at, rating, battles, wins
+    SELECT captured_at, rating, battles, wins, position
     FROM clan_rating_history
     WHERE clan_core = ? AND captured_at > ? AND captured_at <= ?
     ORDER BY captured_at
@@ -6386,12 +6758,6 @@ export const SITE_SQL = {
     FROM battles b
     CROSS JOIN battle_players bp ON bp.session_id = b.session_id
     WHERE b.start_time >= ? AND b.start_time + b.duration_sec > ? AND bp.team > 0 AND bp.clan_tag <> ''
-  `,
-  battleTeamClans: `
-    SELECT team, clan_tag, COUNT(*) AS players
-    FROM battle_players
-    WHERE session_id = ?
-    GROUP BY team, clan_tag
   `,
   battleTeamClansBatch: `
     SELECT session_id, team, clan_tag, COUNT(*) AS players
@@ -6423,8 +6789,7 @@ export const SITE_SQL = {
       AND (killer_id = ? OR victim_id = ?)
   `,
   // Voice members match battle rows and PSR snapshots by the base nick
-  // (normalizeWtNick). voiceDashboard is the bot's only query of
-  // idx_bp_nick_base (getPlayerBattleStats serves voice-api-benchmark).
+  // (normalizeWtNick). voiceDashboard is the only query using idx_bp_nick_base.
   voiceDashboard: `
     WITH battle_stats AS (
       SELECT bp.nick_base, COUNT(*) AS battles, MAX(b.start_time) AS last_battle_at
@@ -6859,12 +7224,12 @@ export interface SiteBattleCounts {
   lastStartAt: number | null
 }
 
-/** Счётчики боёв для плиток главной: всего, за период, время последнего. */
-export function getSiteBattleCounts(sinceTs: number): SiteBattleCounts {
+/** Total battles, recent battles and the latest start time for the home page. */
+export function getSiteBattleCounts(sinceTs: number, database?: DatabaseSync): SiteBattleCounts {
   if (!Number.isSafeInteger(sinceTs) || sinceTs < 0) {
-    throw new RangeError('sinceTs должен быть неотрицательным Unix-временем')
+    throw new RangeError('sinceTs must be a nonnegative Unix timestamp')
   }
-  const row = siteStatement('siteBattleCounts').get(sinceTs) as unknown as {
+  const row = siteStatementOn(database, 'siteBattleCounts').get(sinceTs) as unknown as {
     total: number
     recent: number
     last_start: number | null
@@ -6872,18 +7237,18 @@ export function getSiteBattleCounts(sinceTs: number): SiteBattleCounts {
   return { total: row.total, recent: row.recent, lastStartAt: row.last_start }
 }
 
-/** Число уникальных игроков в локальных реплеях (покрывающий idx_bp_user_id). */
-export function getSiteReplayPlayerCount(): number {
-  const row = siteStatement('siteReplayPlayerCount').get() as unknown as { players: number }
+/** Number of distinct players in local replays. */
+export function getSiteReplayPlayerCount(database?: DatabaseSync): number {
+  const row = siteStatementOn(database, 'siteReplayPlayerCount').get() as unknown as { players: number }
   return row.players
 }
 
-/** Бои по дням без фильтра по игроку — для графика активности на главной. */
-export function getSiteBattlesByDay(fromTs: number): { day: string; battles: number }[] {
+/** Daily battle counts for the home page activity chart. */
+export function getSiteBattlesByDay(fromTs: number, database?: DatabaseSync): { day: string; battles: number }[] {
   if (!Number.isSafeInteger(fromTs) || fromTs < 0) {
-    throw new RangeError('fromTs должен быть неотрицательным Unix-временем')
+    throw new RangeError('fromTs must be a nonnegative Unix timestamp')
   }
-  return siteStatement('siteBattlesByDayAll').all(fromTs) as unknown as { day: string; battles: number }[]
+  return siteStatementOn(database, 'siteBattlesByDayAll').all(fromTs) as unknown as { day: string; battles: number }[]
 }
 
 export interface SiteClanMemberLatest {
@@ -6911,6 +7276,14 @@ export function getSiteClanLatestMembers(database?: DatabaseSync): SiteClanMembe
     rating: row.rating,
     seenAt: row.seen_at,
   }))
+}
+
+/** One tag's last recorded rating per member within the requested season, as of at. */
+export function getSiteClanMembersAt(clanTag: string, since: number, at: number, database?: DatabaseSync): SiteClanMemberLatest[] {
+  const rows = siteStatementOn(database, 'clanMembersAt').all(clanTag, since, at) as {
+    nick: string; rating: number; seen_at: number
+  }[]
+  return rows.map(row => ({ clanTag, nick: row.nick, rating: row.rating, seenAt: row.seen_at }))
 }
 
 export interface SiteClanRatingEvent {
@@ -7172,16 +7545,6 @@ export function getSiteClanDictionary(database?: DatabaseSync): SiteClanDictiona
   }))
 }
 
-/** The squadron's official rating at atTs (getSiteClanOfficialStatsAt); null — no point. */
-export function getSiteClanOfficialRatingAt(
-  clanCore: string,
-  fromTs: number,
-  atTs: number,
-): { capturedAt: number; rating: number } | null {
-  const stats = getSiteClanOfficialStatsAt(clanCore, fromTs, atTs)
-  return stats ? { capturedAt: stats.capturedAt, rating: stats.rating } : null
-}
-
 /**
  * Tagged teams of battles that ended after endAfter, started from startFrom on (the bound keeps
  * the start-time index range short): one row per battle, team and tag.
@@ -7228,8 +7591,9 @@ export function getSiteClanOfficialRatingEvents(
   fromTs: number,
   toTs: number,
   limit = 10_000,
+  database?: DatabaseSync,
 ): {
-  events: { capturedAt: number; rating: number; battles: number | null; wins: number | null }[]
+  events: { capturedAt: number; rating: number; battles: number | null; wins: number | null; place?: number }[]
   truncated: boolean
 } {
   if (!clanCore) return { events: [], truncated: false }
@@ -7237,14 +7601,18 @@ export function getSiteClanOfficialRatingEvents(
     throw new RangeError('Границы истории рейтинга клана должны быть неотрицательным Unix-временем')
   }
   const normalizedLimit = siteLimit(limit, 10_000, 'Лимит истории рейтинга клана')
-  const rows = siteStatement('clanOfficialRatingEvents').all(clanCore, fromTs, toTs, normalizedLimit) as unknown as {
+  const rows = siteStatementOn(database, 'clanOfficialRatingEvents').all(clanCore, fromTs, toTs, normalizedLimit) as unknown as {
     captured_at: number
     rating: number
     battles: number | null
     wins: number | null
+      position: number | null
   }[]
   return {
-    events: rows.map((row) => ({ capturedAt: row.captured_at, rating: row.rating, battles: row.battles, wins: row.wins })),
+    events: rows.map((row) => ({
+      capturedAt: row.captured_at, rating: row.rating, battles: row.battles, wins: row.wins,
+      ...(row.position !== null && row.position > 0 ? { place: row.position } : {}),
+    })),
     truncated: rows.length === normalizedLimit,
   }
 }
@@ -7253,18 +7621,6 @@ export interface SiteBattleTeamClanRow {
   team: number
   clanTag: string
   players: number
-}
-
-/** Клановые теги по командам одной сессии — подписи «X против Y» в ленте. */
-export function getSiteBattleTeamClans(sessionId: string): SiteBattleTeamClanRow[] {
-  const normalized = sessionId.trim()
-  if (!normalized) throw new RangeError('Нужен непустой session id')
-  const rows = siteStatement('battleTeamClans').all(normalized) as unknown as {
-    team: number
-    clan_tag: string
-    players: number
-  }[]
-  return rows.map((row) => ({ team: row.team, clanTag: row.clan_tag, players: row.players }))
 }
 
 /** Клановые теги по командам нескольких сессий одним индексным запросом. */
@@ -7299,12 +7655,37 @@ export interface ScoutTeamRow {
   /** The lineup, JSON array of vehicle ids. */
   vehicles: string
   startTime: number
+  gameVersion?: string
   durationSec: number
   ingestedAt: number
+  /** Whether this row's team won the battle (null — draw/unknown; omitted in minimal fixtures). */
+  won?: boolean | null | undefined
+  /** Whether the player died without any air or ground kill in this battle. */
+  diedNoKills?: boolean | undefined
+  /** Whether the player scored >= 2 total air + ground kills in this battle. */
+  hotHand?: boolean | undefined
+  /** Whether the player scored >= 1 air kill in this battle. */
+  airKill?: boolean | undefined
+}
+
+export interface ScoutSessionRosterRow {
+  sessionId: string
+  team: number
+  clanTag: string
+  vehicle: string | null
+  teamWon: number
+  /** Player user id (present on DB reads; optional in minimal fixtures). */
+  userId?: string | undefined
+  /** Display nick (slot_nick fallback to nick; optional in minimal fixtures). */
+  nick?: string | undefined
+  /** True when the player hid their nick behind an anonymiser fake_name. */
+  isAnonymous?: boolean | undefined
 }
 
 /** A squadron is ~400 battles in two weeks at most (2026-10-08); the cap keeps a heavy one bounded. */
 export const SCOUT_MAX_ROWS = 12_000
+/** Up to 8 active players over 120 days can exceed 12,000 rows; 24,000 prevents background truncation. */
+export const SCOUT_PLAYER_MAX_ROWS = 24_000
 
 /** A squadron's player rows in battles started in [fromTs, toTs), newest first; rawTags — its tag variants. */
 export function getScoutTeamRows(
@@ -7326,9 +7707,14 @@ export function getScoutTeamRows(
     nick: string
     vehicle: string | null
     vehicles: string
+    kills: number
+    ground_kills: number
+    deaths: number
+    team_won: number
     start_time: number
     duration_sec: number
     ingested_at: number
+    game_version: string | null
   }[]
   return rows.map((row) => ({
     sessionId: row.session_id,
@@ -7338,24 +7724,31 @@ export function getScoutTeamRows(
     vehicle: row.vehicle,
     vehicles: row.vehicles,
     startTime: row.start_time,
+    ...(row.game_version ? { gameVersion: row.game_version } : {}),
     durationSec: row.duration_sec,
     ingestedAt: row.ingested_at,
+    won: row.team_won > 0 ? row.team_won === row.team : null,
+    diedNoKills: row.deaths > 0 && row.kills + row.ground_kills === 0,
+    hotHand: row.kills + row.ground_kills >= 2,
+    airKill: row.kills > 0,
   }))
 }
 
 /** Players seen in battles since fromTs, each with the nick and tag of their latest battle. */
 export function getScoutRecentPlayers(fromTs: number, database?: DatabaseSync): { userId: string; nick: string; clanTag: string }[] {
   const statement = database ? database.prepare(SITE_SQL.scoutRecentPlayers) : siteStatement('scoutRecentPlayers')
-  return (statement.all(fromTs) as { user_id: string; nick: string; clan_tag: string }[])
+  return (statement.all({ $from: fromTs }) as { user_id: string; nick: string; clan_tag: string }[])
     .map((row) => ({ userId: row.user_id, nick: row.nick, clanTag: row.clan_tag }))
 }
 
-/** Rows of up to 16 players in battles started in [fromTs, toTs), newest first. */
+/** Rows of up to 16 players, newest first. One verified late replay may bypass the ingestion cutoff. */
 export function getScoutPlayerRows(
   userIds: readonly string[],
   fromTs: number,
   toTs: number,
   database?: DatabaseSync,
+  availableBefore = Number.MAX_SAFE_INTEGER,
+  lateSessionId?: string,
 ): ScoutTeamRow[] {
   const ids = [...new Set(userIds.filter((id) => /^-?\d{1,20}$/.test(id)))].slice(0, SITE_ALIAS_IN_SLOTS)
   if (ids.length === 0) return []
@@ -7363,9 +7756,12 @@ export function getScoutPlayerRows(
     throw new RangeError('Invalid /scout period')
   }
   const statement = database ? database.prepare(SITE_SQL.scoutPlayerRows) : siteStatement('scoutPlayerRows')
-  const rows = statement.all(...padSiteList(ids, SITE_ALIAS_IN_SLOTS), fromTs, toTs, SCOUT_MAX_ROWS) as unknown as {
+  const rows = statement.all(
+    ...padSiteList(ids, SITE_ALIAS_IN_SLOTS), fromTs, toTs, availableBefore, availableBefore, lateSessionId ?? null, SCOUT_PLAYER_MAX_ROWS,
+  ) as unknown as {
     session_id: string; team: number; user_id: string; nick: string; vehicle: string | null; vehicles: string
-    start_time: number; duration_sec: number; ingested_at: number
+    kills: number; ground_kills: number; deaths: number; team_won: number
+    start_time: number; duration_sec: number; ingested_at: number; game_version: string | null
   }[]
   return rows.map((row) => ({
     sessionId: row.session_id,
@@ -7375,18 +7771,47 @@ export function getScoutPlayerRows(
     vehicle: row.vehicle,
     vehicles: row.vehicles,
     startTime: row.start_time,
+    ...(row.game_version ? { gameVersion: row.game_version } : {}),
     durationSec: row.duration_sec,
     ingestedAt: row.ingested_at,
+    won: row.team_won > 0 ? row.team_won === row.team : null,
+    diedNoKills: row.deaths > 0 && row.kills + row.ground_kills === 0,
+    hotHand: row.kills + row.ground_kills >= 2,
+    airKill: row.kills > 0,
   }))
 }
 
-/** Spawns per vehicle in squadron battles started in [fromTs, toTs): the BR's popularity for /scout's new-vehicle guess. */
+/** Compact rosters for up to 16 recent sessions (both teams): primary-key lookup on battle_players.session_id. */
+export function getScoutSessionRosters(
+  sessionIds: readonly string[],
+  database?: DatabaseSync,
+): ScoutSessionRosterRow[] {
+  const ids = [...new Set(sessionIds.filter((id) => id !== ''))].slice(0, SITE_ALIAS_IN_SLOTS)
+  if (ids.length === 0) return []
+  const statement = database ? database.prepare(SITE_SQL.scoutSessionRosters) : siteStatement('scoutSessionRosters')
+  return (statement.all(...padSiteList(ids, SITE_ALIAS_IN_SLOTS)) as {
+    session_id: string; team: number; user_id: string; nick: string
+    clan_tag: string; vehicle: string | null; is_anon: number; team_won: number
+  }[]).map((row) => ({
+    sessionId: row.session_id,
+    team: row.team,
+    userId: row.user_id,
+    nick: row.nick,
+    clanTag: row.clan_tag,
+    vehicle: row.vehicle,
+    isAnonymous: row.is_anon === 1,
+    teamWon: row.team_won,
+  }))
+}
+
+/** Spawns per vehicle from squadron battles started at or after fromTs and available before toTs. */
 export function getScoutCapSpawns(fromTs: number, toTs: number, database?: DatabaseSync): [string, number][] {
   if (!Number.isSafeInteger(fromTs) || !Number.isSafeInteger(toTs) || fromTs < 0 || toTs <= fromTs) {
     throw new RangeError('Invalid /scout period')
   }
   const statement = database ? database.prepare(SITE_SQL.scoutCapSpawns) : siteStatement('scoutCapSpawns')
-  return (statement.all(fromTs, toTs) as { vehicle: string; spawns: number }[]).map((row) => [row.vehicle, row.spawns])
+  return (statement.all({ $from: fromTs, $to: toTs }) as { vehicle: string; spawns: number }[])
+    .map((row) => [row.vehicle, row.spawns])
 }
 
 export interface ScoutStatSharkBattles {
@@ -7395,6 +7820,8 @@ export interface ScoutStatSharkBattles {
   fetchedAt: number
   /** Battles per vehicle outside squadron battles (StatShark leaves those out). */
   vehicles: [string, number][]
+  /** Realistic-battle counts per vehicle (subset of `vehicles` where mode = 'realistic'). */
+  rbVehicles?: [string, number][] | undefined
 }
 
 /** Players of up to 8 squadron tags who hid their nick in a battle since fromTs (src/scout/anonymous.ts). */
@@ -7422,18 +7849,83 @@ export function getScoutStatSharkBattles(userIds: readonly string[], database?: 
   if (ids.length === 0) return []
   const statement = database ? database.prepare(SITE_SQL.scoutStatSharkBattles) : siteStatement('scoutStatSharkBattles')
   const byPlayer = new Map<string, ScoutStatSharkBattles>()
-  for (const row of statement.all(...padSiteList(ids, SITE_ALIAS_IN_SLOTS)) as { user_id: string; fetched_at: number; vehicle_id: string; battles: number }[]) {
+  for (const row of statement.all(...padSiteList(ids, SITE_ALIAS_IN_SLOTS)) as {
+    user_id: string; fetched_at: number; vehicle_id: string; battles: number; rb_battles: number
+  }[]) {
     let entry = byPlayer.get(row.user_id)
-    if (!entry) byPlayer.set(row.user_id, (entry = { userId: row.user_id, fetchedAt: row.fetched_at, vehicles: [] }))
+    if (!entry) byPlayer.set(row.user_id, (entry = { userId: row.user_id, fetchedAt: row.fetched_at, vehicles: [], rbVehicles: [] }))
     entry.vehicles.push([row.vehicle_id, row.battles])
+    if (row.rb_battles > 0) entry.rbVehicles!.push([row.vehicle_id, row.rb_battles])
   }
   return [...byPlayer.values()]
 }
 
-export function getScoutStages(database?: DatabaseSync): { startsAt: number; endsAt: number; maxBr: number }[] {
+export function getScoutStages(database?: DatabaseSync): ClanSeasonStageWindow[] {
   const statement = database ? database.prepare(SITE_SQL.scoutStages) : siteStatement('scoutStages')
-  return (statement.all() as { starts_at: number; ends_at: number; max_br: number }[])
-    .map((row) => ({ startsAt: row.starts_at, endsAt: row.ends_at, maxBr: row.max_br }))
+  return (statement.all() as { week: number; starts_at: number; ends_at: number; max_br: number; season_ends_at: number }[])
+    .map(row => stageWindow({ week: row.week, startsAt: row.starts_at, endsAt: row.ends_at, maxBr: row.max_br }, row.season_ends_at))
+}
+
+export interface ScoutMissionRow { mission: string; title: string; level: string }
+
+/** The exact stored mission variants and their replay titles. Used in a worker. */
+export function getScoutMissionCatalog(database: DatabaseSync): ScoutMissionRow[] {
+  return database.prepare(`
+    SELECT mission_settings AS mission, mission_name AS title, level
+    FROM battles
+    WHERE game_mode = 'realistic' AND mission_settings <> '' AND mission_name <> ''
+    GROUP BY mission_settings, mission_name, level
+    ORDER BY count(*) DESC, mission_settings, mission_name
+    LIMIT 1024
+  `).all() as unknown as ScoutMissionRow[]
+}
+
+/** Select on the compact table. Each events blob is fetched separately by session id. */
+export function getScoutPositionBattles(mission: string, before: number, limit: number, database: DatabaseSync): {
+  sessionId: string; startTime: number; availableAt: number
+}[] {
+  return (database.prepare(`
+    SELECT session_id, start_time, max(ingested_at, start_time + duration_sec) AS available_at
+    FROM battles
+    WHERE mission_settings = ? AND game_mode = 'realistic' AND duration_sec > 0
+      AND start_time < ? AND max(ingested_at, start_time + duration_sec) <= ?
+    ORDER BY start_time DESC
+    LIMIT ?
+  `).all(mission, before, before, limit) as { session_id: string; start_time: number; available_at: number }[])
+    .map(row => ({ sessionId: row.session_id, startTime: row.start_time, availableAt: row.available_at }))
+}
+
+export interface ScoutPositionRosterRow {
+  userId: string
+  team: number
+  clanTag: string
+  vehicle: string | null
+  nick: string
+  botUserId: string | null
+  slotNick: string | null
+}
+
+export function scoutPositionReplayReader(database: DatabaseSync): (sessionId: string) => {
+  blob: Uint8Array
+  roster: ScoutPositionRosterRow[]
+} | null {
+  const events = database.prepare('SELECT events_blob FROM battle_events WHERE session_id = ?')
+  const players = database.prepare(`
+    SELECT user_id, team, clan_tag, vehicle, nick, bot_user_id, slot_nick FROM battle_players
+    WHERE session_id = ? AND team IN (1, 2) AND squad_id IN (4096, 4097)
+  `)
+  return sessionId => {
+    const replay = events.get(sessionId) as { events_blob: Uint8Array } | undefined
+    if (!replay) return null
+    const roster = (players.all(sessionId) as {
+      user_id: string; team: number; clan_tag: string; vehicle: string | null; nick: string
+      bot_user_id: string | null; slot_nick: string | null
+    }[]).map(row => ({
+      userId: row.user_id, team: row.team, clanTag: row.clan_tag, vehicle: row.vehicle,
+      nick: row.nick, botUserId: row.bot_user_id, slotNick: row.slot_nick,
+    }))
+    return { blob: replay.events_blob, roster }
+  }
 }
 
 /** A squadron member on its claninfo page (clan_roster, refreshed with its PSR snapshots). */
@@ -7475,15 +7967,30 @@ export function getPlatoonNickPlayers(keys: readonly string[], database: Databas
 /** One squadron battle of a player, what a platoon's strength reads (src/platoons/strength.ts). */
 export interface PlatoonPlayerRow {
   userId: string
+  nick: string
+  sessionId: string
+  killCount: number
   startTime: number
+  endTime: number
+  ingestedAt: number
+  sceneRevision?: string
+  gameVersion?: string
   /** null — no winner stored. */
   won: boolean | null
   clanTag: string
   /** Air, ground and naval kills. */
   kills: number
+  airKills: number
+  score: number
+  team: number
   deaths: number
   assists: number
+  captures: number
+  teamKills: number
+  disconnected: boolean
   vehicle: string | null
+  /** Tracked vehicle spawns in order, JSON array, when the replay recorded them. */
+  playedVehicles: string | null
   /** The lineup, JSON array of vehicle ids. */
   lineup: string
 }
@@ -7497,45 +8004,418 @@ export function getPlatoonPlayerRows(
   fromTs: number,
   toTs: number,
   database: DatabaseSync = getDb(),
+  options?: { finishedSquadronOnly: true },
 ): PlatoonPlayerRow[] {
+  // The original voice ranking accepts all historical rows. Setup advice needs finished squadron battles.
+  const finished = options?.finishedSquadronOnly === true
+  const squadronFilter = finished ? `AND b.duration_sec > 0 AND b.start_time + b.duration_sec < ? AND b.ingested_at < ?
+    AND ((bp.team = 1 AND bp.squad_id = 4096) OR (bp.team = 2 AND bp.squad_id = 4097))
+    AND bp.bot_user_id IS NULL AND bp.slot_nick IS NULL AND bp.nick NOT GLOB 'coop/*'` : ''
   const statement = database.prepare(`
-    SELECT bp.user_id, b.start_time, b.team_won, bp.team, bp.clan_tag,
-           bp.kills + bp.ground_kills + bp.naval_kills AS kills, bp.deaths, bp.assists, bp.vehicle, bp.vehicles
+    SELECT bp.user_id, bp.session_id, b.kill_count, b.start_time, b.start_time + b.duration_sec AS end_time,
+           b.ingested_at, ${finished ? 'b.scene_revision' : 'NULL'} AS scene_revision, b.game_version,
+           b.team_won, bp.team, bp.clan_tag, bp.nick_base,
+           bp.kills + bp.ground_kills + bp.naval_kills AS kills, bp.kills AS air_kills, bp.score, bp.deaths, bp.assists,
+           bp.capture_zone, bp.team_kills, bp.disconnected, bp.vehicle, bp.vehicles, bp.played_vehicles
     FROM battle_players bp JOIN battles b ON b.session_id = bp.session_id
     WHERE bp.user_id = ? AND b.start_time >= ? AND b.start_time < ?
-    ORDER BY b.start_time DESC LIMIT ?
+    ${squadronFilter}
+    ORDER BY b.start_time DESC, bp.session_id DESC LIMIT ?
   `)
   return [...new Set(userIds.filter((id) => /^[1-9]\d{0,19}$/.test(id)))].flatMap((userId) =>
-    (statement.all(userId, fromTs, toTs, PLATOON_MAX_PLAYER_ROWS) as {
-      user_id: string; start_time: number; team_won: number; team: number; clan_tag: string
-      kills: number; deaths: number; assists: number; vehicle: string | null; vehicles: string
+    (statement.all(userId, fromTs, toTs, ...(finished ? [toTs, toTs] : []), PLATOON_MAX_PLAYER_ROWS) as {
+      user_id: string; session_id: string; kill_count: number; start_time: number; end_time: number
+      ingested_at: number; scene_revision: string | null; game_version: string | null
+      team_won: number; team: number; clan_tag: string; nick_base: string
+      capture_zone: number; team_kills: number; disconnected: number
+      kills: number; air_kills: number; score: number; deaths: number; assists: number
+      vehicle: string | null; vehicles: string; played_vehicles: string | null
     }[]).map((row) => ({
       userId: row.user_id,
+      nick: row.nick_base,
+      sessionId: row.session_id,
+      killCount: row.kill_count,
       startTime: row.start_time,
+      endTime: row.end_time,
+      ingestedAt: row.ingested_at,
+      ...(row.scene_revision !== null ? { sceneRevision: row.scene_revision } : {}),
+      ...(row.game_version ? { gameVersion: row.game_version } : {}),
       won: row.team_won === 1 || row.team_won === 2 ? row.team_won === row.team : null,
       clanTag: row.clan_tag,
       kills: row.kills,
+      airKills: row.air_kills,
+      score: row.score,
+      team: row.team,
       deaths: row.deaths,
       assists: row.assists,
+      captures: row.capture_zone,
+      teamKills: row.team_kills,
+      disconnected: row.disconnected > 0,
       vehicle: row.vehicle,
+      playedVehicles: row.played_vehicles,
       lineup: row.vehicles,
     })))
 }
 
-/** Each nick's latest PSR snapshot since `sinceTs` (the season's start), any squadron. */
+/** Observed spawns across the stored replay archive, including battles outside the strength sample. */
+export function getPlatoonSetupPlayedVehicles(
+  userIds: readonly string[],
+  beforeTs: number,
+  database: DatabaseSync = getDb(),
+): Map<string, string[]> {
+  const statement = database.prepare(`
+    SELECT DISTINCT spawn.value AS vehicle_id
+    FROM battle_players bp JOIN battles b ON b.session_id = bp.session_id
+    CROSS JOIN json_each(CASE WHEN json_valid(bp.played_vehicles) THEN bp.played_vehicles ELSE '[]' END) AS spawn
+    WHERE bp.user_id = ? AND bp.bot_user_id IS NULL AND bp.slot_nick IS NULL AND bp.nick NOT GLOB 'coop/*'
+      AND b.duration_sec > 0 AND b.start_time + b.duration_sec < ? AND b.ingested_at < ?
+      AND typeof(spawn.key) = 'integer' AND spawn.type = 'text' AND spawn.value <> ''
+    ORDER BY vehicle_id
+  `)
+  const result = new Map<string, string[]>()
+  for (const userId of new Set(userIds.filter(id => /^[1-9]\d{0,19}$/.test(id)))) {
+    const rows = statement.all(userId, beforeTs, beforeTs) as { vehicle_id: string }[]
+    if (rows.length) result.set(userId, rows.map(row => row.vehicle_id))
+  }
+  return result
+}
+
+interface PlatoonSetupKill {
+  killer_id: string
+  killer_model: string
+  victim_id: string
+  victim_model: string
+}
+
+/** Read the kill feed by session and resolve sides without loading the events blob. */
+export function* getPlatoonSetupCombat(
+  sessions: Iterable<string>, database: DatabaseSync = getDb(),
+): Generator<{ sessionId: string; kill: PlatoonSetupKill; enemyKill: boolean }> {
+  const feed = database.prepare('SELECT killer_id, killer_model, victim_id, victim_model FROM battle_kills WHERE session_id = ?')
+  const roster = database.prepare(`SELECT user_id, team FROM battle_players WHERE session_id = ? AND team IN (1, 2)
+    AND user_id GLOB '[1-9]*' AND user_id NOT GLOB '*[^0-9]*'
+    AND bot_user_id IS NULL AND slot_nick IS NULL AND nick NOT GLOB 'coop/*'`)
+  for (const sessionId of sessions) {
+    const players = roster.all(sessionId) as { user_id: string; team: number }[]
+    const sides = new Map(players.map(({ user_id, team }) => [user_id, team]))
+    for (const kill of feed.iterate(sessionId) as Iterable<PlatoonSetupKill>) {
+      const killer = sides.get(kill.killer_id)
+      const victim = sides.get(kill.victim_id)
+      yield { sessionId, kill, enemyKill: killer !== undefined && victim !== undefined && killer !== victim }
+    }
+  }
+}
+
+export interface PlatoonSetupMetaBattle {
+  sessionId: string
+  startTime: number
+  availableAt: number
+  winner: 1 | 2
+  gameVersion?: string | null
+  /** Exact mission and replay revision for the contextual setup scan. */
+  mission?: string | null
+  level?: string | null
+  ingestedAt?: number
+  /** JSON array of [team, clan tag, first tracked vehicle or null, account ID]. */
+  roster: string
+}
+
+/** Team score for the bounded recent replay sample. Each lookup reads just one battle's player rows. */
+export function* getPlatoonSetupTeamScores(sessions: Iterable<string>, database: DatabaseSync = getDb()):
+  Generator<{ sessionId: string; team: number; score: number }> {
+  const statement = database.prepare(`
+    SELECT team, SUM(score) AS score FROM battle_players
+    WHERE session_id = ? AND ((team = 1 AND squad_id = 4096) OR (team = 2 AND squad_id = 4097))
+      AND user_id GLOB '[1-9]*' AND user_id NOT GLOB '*[^0-9]*' AND length(user_id) <= 20
+      AND bot_user_id IS NULL AND slot_nick IS NULL AND nick NOT GLOB 'coop/*'
+    GROUP BY team HAVING COUNT(*) = 8 AND SUM(score) > 0
+  `)
+  for (const sessionId of sessions) {
+    for (const row of statement.iterate(sessionId) as Iterable<{ team: number; score: number }>) yield { sessionId, ...row }
+  }
+}
+
+/** The battle start index drives the read. Only the requested stage needs tracked starts. */
+export function iteratePlatoonSetupMetaBattles(
+  from: number, stageStartsAt: number, now: number, database: DatabaseSync, includeMission = false, includeCombat = false,
+): Iterable<PlatoonSetupMetaBattle> {
+  const combatColumns = includeCombat
+    ? ', p.kills + p.ground_kills + p.naval_kills, p.deaths, p.assists, p.kills, p.score' : ''
+  return database.prepare(`
+    SELECT b.session_id AS sessionId, b.start_time AS startTime,
+           MAX(b.ingested_at, b.start_time + MAX(1, b.duration_sec)) AS availableAt,
+           b.team_won AS winner, b.game_version AS gameVersion,
+           ${includeMission ? 'b.mission_settings AS mission, b.level, b.ingested_at AS ingestedAt,' : ''}
+           (SELECT json_group_array(json_array(p.team, p.clan_tag,
+                     CASE WHEN b.start_time >= ? AND json_valid(p.played_vehicles)
+                          THEN json_extract(p.played_vehicles, '$[0]') END, p.user_id${combatColumns}))
+            FROM battle_players p
+            WHERE p.session_id = b.session_id
+              AND ((p.team = 1 AND p.squad_id = 4096) OR (p.team = 2 AND p.squad_id = 4097))
+              AND p.user_id GLOB '[1-9]*' AND p.user_id NOT GLOB '*[^0-9]*' AND length(p.user_id) <= 20
+              AND p.bot_user_id IS NULL AND p.slot_nick IS NULL AND p.nick NOT GLOB 'coop/*') AS roster
+    FROM battles b INDEXED BY idx_battles_start
+    WHERE b.start_time >= ? AND b.start_time < ? AND b.team_won IN (1, 2) AND b.duration_sec > 0
+      AND MAX(b.ingested_at, b.start_time + MAX(1, b.duration_sec)) <= ?
+    ORDER BY b.start_time, b.session_id
+  `).iterate(stageStartsAt, from, now, now) as Iterable<PlatoonSetupMetaBattle>
+}
+
+type PlatoonNeuralBattle = Omit<PlatoonSetupMetaBattle, 'winner'> & {
+  winner: number; duration: number; gameVersion: string | null; ingestedAt: number
+}
+
+/** Read the opening evidence from a single replay, with the same human roster used for training. */
+export function platoonOpeningReplayReader(database: DatabaseSync = getDb(), includeRoster = false):
+  (sessionId: string, ingestedAt: number) => { blob: Uint8Array; roster?: string } | undefined {
+  const statement = database.prepare(`
+    SELECT e.events_blob AS blob ${includeRoster ? `, ${platoonNeuralRoster('main', 'b')} AS roster` : ''}
+    FROM battles b CROSS JOIN battle_events e ON e.session_id = b.session_id
+    WHERE b.session_id = ? AND b.ingested_at = ? AND length(e.events_blob) <= 1024 * 1024
+  `)
+  // The training scan and blob workers use separate connections. Check the ingest time from the scan.
+  return (sessionId, ingestedAt) => statement.get(sessionId, ingestedAt) as { blob: Uint8Array; roster?: string } | undefined
+}
+
+/** This exact ordered record defines which player facts an earlier snapshot can attest to. */
+function platoonNeuralRoster(schema: 'main' | `setup_archive_${number}`, battle: 'b' | 'old'): string {
+  return `(SELECT json_group_array(json_array(p.user_id, p.team, p.clan_tag, p.nick_base,
+              CASE WHEN json_valid(p.played_vehicles) THEN json_extract(p.played_vehicles, '$[0]') END,
+              p.kills + p.ground_kills + p.naval_kills, p.deaths, p.assists, p.capture_zone, p.team_kills,
+              p.disconnected, p.kills, p.score) ORDER BY p.user_id)
+           FROM ${schema}.battle_players p WHERE p.session_id = ${battle}.session_id
+             AND ((p.team = 1 AND p.squad_id = 4096) OR (p.team = 2 AND p.squad_id = 4097))
+             AND p.user_id GLOB '[1-9]*' AND p.user_id NOT GLOB '*[^0-9]*' AND length(p.user_id) <= 20
+             AND p.bot_user_id IS NULL AND p.slot_nick IS NULL AND p.nick NOT GLOB 'coop/*')`
+}
+
+/** Verify the original replay roster by session key before using a candidate's co-player history. */
+export function platoonEquipmentRosterReader(database: DatabaseSync = getDb()): (sessionId: string) => string | undefined {
+  const statement = database.prepare(`SELECT ${platoonNeuralRoster('main', 'b')} AS roster FROM main.battles b WHERE b.session_id = ?`)
+  return sessionId => (statement.get(sessionId) as { roster: string } | undefined)?.roster
+}
+
+/** On a dedicated training connection, use an older parse time only for identical model inputs. */
+export function recoverPlatoonNeuralAvailability(paths: string | readonly string[], from: number, before: number, database: DatabaseSync): number {
+  const archives = [...new Set((typeof paths === 'string' ? [paths] : paths).map(file => path.resolve(file)))]
+  database.exec('CREATE TEMP TABLE setup_available (session_id TEXT PRIMARY KEY, ingested_at INTEGER NOT NULL) WITHOUT ROWID')
+  for (const [index, file] of archives.entries()) {
+    const archive = pathToFileURL(file)
+    archive.searchParams.set('mode', 'ro')
+    const schema = `setup_archive_${index}` as const
+    database.prepare(`ATTACH DATABASE ? AS ${schema}`).run(archive.href)
+    // A later archive may still attest to an earlier parse than the first one checked.
+    database.prepare(`
+      INSERT INTO temp.setup_available
+      SELECT b.session_id, old.ingested_at FROM main.battles b INDEXED BY idx_battles_start
+      CROSS JOIN ${schema}.battles old ON old.session_id = b.session_id
+      LEFT JOIN temp.setup_available a ON a.session_id = b.session_id
+      WHERE b.start_time >= ? AND b.start_time < ? AND old.ingested_at < ? AND old.ingested_at < COALESCE(a.ingested_at, b.ingested_at)
+        AND b.start_time = old.start_time AND b.duration_sec = old.duration_sec AND b.duration_sec > 0
+        AND b.team_won = old.team_won AND b.game_version IS old.game_version
+        AND ${platoonNeuralRoster('main', 'b')} = ${platoonNeuralRoster(schema, 'old')}
+      ON CONFLICT(session_id) DO UPDATE SET ingested_at = excluded.ingested_at
+    `).run(from, before, before)
+  }
+  return (database.prepare('SELECT count(*) AS count FROM temp.setup_available').get() as { count: number }).count
+}
+
+function platoonNeuralTimeline(archived: boolean): { from: string; available: string } {
+  const recorded = archived ? 'coalesce(a.ingested_at, b.ingested_at)' : 'b.ingested_at'
+  const join = archived ? ' LEFT JOIN temp.setup_available a ON a.session_id = b.session_id' : ''
+  return { from: 'main.battles b INDEXED BY idx_battles_start' + join, available: `MAX(${recorded}, b.start_time + b.duration_sec)` }
+}
+
+/** Read outcome and human squadron players together, using start-time and session indexes. */
+export function iteratePlatoonNeuralBattles(from: number, before: number, database: DatabaseSync, archived = false): Iterable<PlatoonNeuralBattle> {
+  const timeline = platoonNeuralTimeline(archived)
+  return database.prepare(`
+    SELECT b.session_id AS sessionId, b.start_time AS startTime, ${timeline.available} AS availableAt, b.ingested_at AS ingestedAt,
+           b.team_won AS winner, b.duration_sec AS duration, b.game_version AS gameVersion, ${platoonNeuralRoster('main', 'b')} AS roster
+    FROM ${timeline.from}
+    WHERE b.start_time >= ? AND b.start_time < ? AND b.duration_sec > 0
+      AND ${timeline.available} < ?
+    ORDER BY b.start_time, b.session_id
+  `).iterate(from, before, before) as Iterable<PlatoonNeuralBattle>
+}
+
+/** Count only match headers to bound the dense in-memory training sample. */
+export function platoonNeuralExampleBounds(from: number, before: number, maximum: number, database: DatabaseSync, archived = false): {
+  count: number; earliest: number | null
+} {
+  const timeline = platoonNeuralTimeline(archived)
+  return database.prepare(`
+    SELECT count(*) AS count, min(start_time) AS earliest FROM (
+      SELECT b.start_time FROM ${timeline.from}
+      WHERE b.start_time >= ? AND b.start_time < ? AND b.team_won IN (1, 2) AND b.duration_sec > 0
+        AND ${timeline.available} < ?
+      ORDER BY b.start_time DESC LIMIT ?
+    )
+  `).get(from, before, before, maximum) as { count: number; earliest: number | null }
+}
+
+export interface PlatoonNeuralRating {
+  nick: string; clanTag: string; seenAt: number; rating: number
+}
+
+/** Season PSR comes from the latest same-squadron observation before a battle starts. */
+export function iteratePlatoonNeuralRatings(from: number, before: number, database: DatabaseSync): Iterable<PlatoonNeuralRating> {
+  return database.prepare(`
+    SELECT nick_base AS nick, clan_tag AS clanTag, seen_at AS seenAt, rating
+    FROM clan_rating_snapshots INDEXED BY idx_snapshots_clan_seen
+    WHERE seen_at >= ? AND seen_at < ? ORDER BY seen_at, id
+  `).iterate(from, before) as Iterable<PlatoonNeuralRating>
+}
+
+/** Each nick's latest PSR snapshot in [sinceTs, beforeTs), optionally for one squadron. */
 export function getPlatoonRatings(
   nicks: readonly string[],
   sinceTs: number,
   database: DatabaseSync = getDb(),
+  beforeTs = Number.MAX_SAFE_INTEGER,
+  clan?: string,
 ): { nick: string; clanTag: string; rating: number }[] {
   const statement = database.prepare(`
     SELECT clan_tag, rating FROM clan_rating_snapshots
-    WHERE nick_base = ? AND seen_at >= ? ORDER BY id DESC LIMIT 1
+    WHERE nick_base = ? AND seen_at >= ? AND seen_at < ?
+    ${clan === undefined ? 'ORDER BY id DESC LIMIT 1' : 'ORDER BY seen_at DESC, id DESC'}
   `)
   return [...new Set(nicks)].flatMap((nick) => {
-    const row = statement.get(normalizeWtNick(nick), sinceTs) as { clan_tag: string; rating: number } | undefined
-    return row ? [{ nick, clanTag: row.clan_tag, rating: row.rating }] : []
+    const rows = statement.iterate(normalizeWtNick(nick), sinceTs, beforeTs) as Iterable<{ clan_tag: string; rating: number }>
+    for (const row of rows) {
+      if (clan === undefined || clanCoreOf(row.clan_tag) === clan) return [{ nick, clanTag: row.clan_tag, rating: row.rating }]
+    }
+    return []
   })
+}
+
+/** Exact nick evidence from replays and cached identities. A reused nick stays unresolved. */
+export function getPlatoonSetupAccountIds(
+  keys: readonly string[],
+  beforeTs: number,
+  database: DatabaseSync = getDb(),
+): Map<string, string> {
+  const statement = database.prepare(`
+    WITH replay(user_id) AS (
+      SELECT DISTINCT bp.user_id FROM battle_players bp
+      CROSS JOIN battles b ON b.session_id = bp.session_id
+      WHERE bp.nick_search = $nick AND bp.user_id GLOB '[1-9]*' AND bp.user_id NOT GLOB '*[^0-9]*'
+        AND length(bp.user_id) <= 20 AND bp.nick NOT GLOB 'coop/*'
+        AND b.start_time + b.duration_sec <= $before AND b.ingested_at <= $before
+      LIMIT 2
+    ), identity(user_id) AS (
+      SELECT wt_user_id FROM player_identities
+      WHERE canonical_nick_search = $nick AND wt_user_id GLOB '[1-9]*' AND length(wt_user_id) <= 20 AND updated_at <= $before
+      LIMIT 2
+    ), alias(user_id) AS (
+      SELECT DISTINCT i.wt_user_id FROM player_identity_aliases a
+      CROSS JOIN player_identities i ON i.id = a.identity_id
+      WHERE a.nick_search = $nick AND a.match_confidence <> 'low' AND a.last_seen_at <= $before
+        AND i.wt_user_id GLOB '[1-9]*' AND length(i.wt_user_id) <= 20
+      LIMIT 2
+    )
+    SELECT user_id FROM replay UNION SELECT user_id FROM identity UNION SELECT user_id FROM alias
+    LIMIT 2
+  `)
+  const result = new Map<string, string>()
+  for (const key of new Set(keys)) {
+    const rows = statement.all({ $nick: key, $before: beforeTs }) as { user_id: string }[]
+    const account = rows[0]
+    if (rows.length === 1 && account) result.set(key, account.user_id)
+  }
+  return result
+}
+
+export interface PlatoonSetupAccountVehicle {
+  vehicleId: string
+  battles: number
+  flyouts?: number
+  deaths?: number
+  airKills?: number
+  groundKills?: number
+}
+
+export interface PlatoonSetupAccountEvidence {
+  vehicles: PlatoonSetupAccountVehicle[]
+  realisticVehicles: string[]
+  otherModeVehicles: string[]
+  respawns: { air: number; spaa: number; tank: number }
+}
+
+/** Use the latest per-source RB metrics and retain vehicle use from earlier successful snapshots. */
+export function getPlatoonSetupAccountEvidence(
+  userIds: readonly string[],
+  beforeTs: number,
+  database: DatabaseSync = getDb(),
+): Map<string, PlatoonSetupAccountEvidence> {
+  const snapshots = database.prepare(`
+    WITH sources(source) AS (VALUES ('companion-profile'), ('statshark'), ('official-profile'))
+    SELECT sources.source, (
+      SELECT s.id FROM player_external_snapshots s
+      WHERE s.identity_id = i.id AND s.source = sources.source AND s.status = 'ok' AND s.fetched_at < ?
+      ORDER BY s.fetched_at DESC, s.id DESC LIMIT 1
+    ) AS id
+    FROM player_identities i CROSS JOIN sources WHERE i.wt_user_id = ?
+  `)
+  const vehicles = database.prepare(`
+    SELECT vehicle_id, flyouts, deaths, air_kills, ground_kills,
+           max(coalesce(flyouts, 0), coalesce(victories, 0) + coalesce(defeats, 0)) AS battles
+    FROM player_external_vehicles
+    WHERE snapshot_id = ? AND mode = 'realistic'
+    ORDER BY battles DESC, vehicle_id LIMIT 1024
+  `)
+  const vehicleUse = database.prepare(`
+    SELECT v.vehicle_id, max(v.mode = 'realistic') AS realistic
+    FROM player_identities i JOIN player_external_snapshots s ON s.identity_id = i.id
+    JOIN player_external_vehicles v ON v.snapshot_id = s.id
+    WHERE i.wt_user_id = ? AND s.fetched_at < ? AND s.status = 'ok'
+      AND s.source IN ('companion-profile', 'statshark', 'official-profile')
+      AND v.mode IN ('realistic', 'arcade', 'simulator')
+      AND (v.flyouts > 0 OR v.victories > 0 OR v.defeats > 0 OR v.deaths > 0
+        OR v.air_kills > 0 OR v.ground_kills > 0 OR v.naval_kills > 0 OR v.time_played_sec > 0)
+    GROUP BY v.vehicle_id ORDER BY v.vehicle_id
+  `)
+  const official = database.prepare(`
+    SELECT max(CASE WHEN game_type = 'air' AND category = 'all' THEN respawns END) AS air,
+           max(CASE WHEN game_type = 'ground' AND category = 'all' THEN respawns END) AS ground,
+           max(CASE WHEN game_type = 'ground' AND category = 'spaa' THEN respawns END) AS spaa
+    FROM player_external_totals WHERE snapshot_id = ? AND mode = 'realistic'
+  `)
+  const result = new Map<string, PlatoonSetupAccountEvidence>()
+  for (const userId of new Set(userIds)) {
+    const rows = snapshots.all(beforeTs, userId) as { source: string; id: number | null }[]
+    if (rows.every(({ id }) => id === null)) continue
+    const accountVehicles: PlatoonSetupAccountVehicle[] = []
+    let respawns = { air: 0, spaa: 0, tank: 0 }
+    for (const { source, id } of rows) {
+      if (id === null) continue
+      if (source === 'official-profile') {
+        const profile = official.get(id) as { air: number | null; ground: number | null; spaa: number | null }
+        respawns = { air: profile.air ?? 0, spaa: profile.spaa ?? 0,
+          tank: Math.max(0, (profile.ground ?? 0) - (profile.spaa ?? 0)) }
+      }
+      const vehicleRows = vehicles.all(id) as { vehicle_id: string; battles: number; flyouts: number | null;
+        deaths: number | null; air_kills: number | null; ground_kills: number | null }[]
+      for (const row of vehicleRows) {
+        if (row.battles <= 0) continue
+        accountVehicles.push({
+          vehicleId: row.vehicle_id, battles: row.battles,
+          ...(row.flyouts === null ? {} : { flyouts: row.flyouts }),
+          ...(row.deaths === null ? {} : { deaths: row.deaths }),
+          ...(row.air_kills === null ? {} : { airKills: row.air_kills }),
+          ...(row.ground_kills === null ? {} : { groundKills: row.ground_kills }),
+        })
+      }
+    }
+    const realisticVehicles: string[] = []
+    const otherModeVehicles: string[] = []
+    for (const { vehicle_id, realistic } of vehicleUse.all(userId, beforeTs) as { vehicle_id: string; realistic: number }[]) {
+      const modes = realistic ? realisticVehicles : otherModeVehicles
+      modes.push(vehicle_id)
+    }
+    result.set(userId, { vehicles: accountVehicles, realisticVehicles, otherModeVehicles, respawns })
+  }
+  return result
 }
 
 /** Squadron tags for /scout lookups: every tag seen in replays and every leaderboard squadron. */
@@ -7737,10 +8617,17 @@ export function getSiteBattleSummary(sessionId: string, database?: DatabaseSync)
   return { battle, players }
 }
 
-/** events_blob строго по PRIMARY KEY: hex резолвится заранее (см. resolveSiteSessionId). */
-export function getSiteBattleEventsBlob(sessionId: string): Buffer | null {
-  const row = siteStatement('eventsBlobById').get(sessionId) as { events_blob: Uint8Array | null } | undefined
+/** Read a battle's event blob by primary key after resolving the session ID. */
+export function getSiteBattleEventsBlob(sessionId: string, database?: DatabaseSync): Buffer | null {
+  const row = siteStatementOn(database, 'eventsBlobById').get(sessionId) as { events_blob: Uint8Array | null } | undefined
   return row?.events_blob ? Buffer.from(row.events_blob) : null
+}
+
+export function getSiteBattleSceneRevision(sessionId: string): { session_hex: string; scene_revision: string } | null {
+  return (siteStatement('battleSceneRevisionById').get(sessionId) as {
+    session_hex: string
+    scene_revision: string
+  } | undefined) ?? null
 }
 
 /** Последний наблюдавшийся ник игрока в локальных реплеях (для replay-only профилей). */

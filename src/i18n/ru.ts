@@ -227,8 +227,6 @@ export const ru: BotText = {
     matchId: 'ID боя',
     team: (number) => `Команда ${number}`,
     maxBr: (br) => `Макс. БР ${br}`,
-    place: (place) => `#${place}`,
-    dayRecord: (wins, losses) => `${wins}В ${losses}П`,
     buttons: {
       replay: 'Реплей',
       chat: 'Чат',
@@ -258,7 +256,6 @@ export const ru: BotText = {
     hdOverLimitNoCache: 'Версия 2× превышает лимит вложения Discord, а версии 1× нет в кэше. Откройте карту заново.',
     hdOverLimit: (mebibytes) => `Версия 2× весит ${mebibytes} МиБ и превышает лимит Discord; показана версия 1×.`,
     chatTitle: 'Чат боя',
-    unparsed: 'Реплей не удалось разобрать.',
   },
 
   image: {

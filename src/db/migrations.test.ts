@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
@@ -8,10 +9,18 @@ import { normalizePlayerSearchKey } from '../nick-search.js'
 import {
   DB_SCHEMA_VERSION,
   closeDb,
+  getBattleIngestState,
+  getBotState,
+  getIngestStats,
+  getLatestPlayerExternalSnapshot,
+  getPendingBattleItems,
   initDb,
   markBattleIngest,
+  queueGroundTrackRepairs,
   runDbMigrations,
   saveAnalysis,
+  saveItems,
+  savePlayerExternalSnapshot,
   type DbMigration,
 } from './index.js'
 
@@ -1098,6 +1107,221 @@ test('migration v25 drops five unused indexes, keeps the season tables, and the 
     } finally {
       migrated.close()
     }
+  } finally {
+    closeDb()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('v27 preserves the exact JSON and deduplication of player snapshots', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'wtbot-snapshots-zstd-'))
+  const dbPath = path.join(root, 'snapshots.db')
+  const rawJson = ` {\n  "profile": ${JSON.stringify('Test profile ║'.repeat(500))}\n}\n`
+  const hash = createHash('sha256').update(rawJson).digest('hex')
+  try {
+    initDb(dbPath, { allowCreate: true })
+    closeDb()
+    const legacy = new DatabaseSync(dbPath)
+    try {
+      legacy.exec(`
+        ALTER TABLE player_external_snapshots DROP COLUMN raw_json_zstd;
+        INSERT INTO player_identities (id, canonical_nick, canonical_nick_search) VALUES (1, 'Pilot', 'pilot');
+        PRAGMA user_version = 26;
+      `)
+      legacy.prepare(`
+        INSERT INTO player_external_snapshots (
+          id, identity_id, source, nick, fetched_at, last_checked_at, status, raw_json, content_hash, parser_version
+        ) VALUES (1, 1, 'statshark', 'Pilot', 100, 100, 'ok', ?, ?, 'test')
+      `).run(rawJson, hash)
+    } finally {
+      legacy.close()
+    }
+
+    initDb(dbPath)
+    assert.equal(getLatestPlayerExternalSnapshot(1, 'statshark')?.rawJson, rawJson)
+    assert.equal(getLatestPlayerExternalSnapshot(1)?.contentHash, hash)
+
+    const input = {
+      identityId: 1, source: 'statshark', sourcePlayerId: null, nick: 'Pilot',
+      fetchedAt: 200, sourceUpdatedAt: null, status: 'ok', rawJson,
+      parserVersion: 'test', error: null,
+    } as const
+    const repeated = savePlayerExternalSnapshot(input)
+    assert.equal(repeated.created, false)
+    assert.equal(repeated.snapshot.id, 1)
+    assert.equal(repeated.snapshot.fetchedAt, 100)
+    assert.equal(repeated.snapshot.lastCheckedAt, 200)
+
+    const changedJson = rawJson.replace('Test', 'Next')
+    assert.equal(savePlayerExternalSnapshot({ ...input, rawJson: changedJson, fetchedAt: 300 }).created, true)
+    assert.equal(getLatestPlayerExternalSnapshot(1)?.rawJson, changedJson)
+    closeDb()
+
+    const migrated = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      assert.equal(migrated.prepare(`
+        SELECT COUNT(*) AS count FROM player_external_snapshots
+        WHERE raw_json IS NULL AND typeof(raw_json_zstd) = 'blob' AND length(raw_json_zstd) < ?
+      `).get(Buffer.byteLength(rawJson))?.['count'], 2)
+    } finally {
+      migrated.close()
+    }
+  } finally {
+    closeDb()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('v28 resumes legacy download failures and keeps retries eligible across restarts', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'wtbot-download-retry-'))
+  const dbPath = path.join(root, 'retry.db')
+  try {
+    initDb(dbPath, { allowCreate: true })
+    const ids = ['network', 'http', 'parse', 'expired', 'stored']
+    const startTime = Math.floor(Date.now() / 1_000)
+    saveItems('wt-replays', ids.map(externalId => ({ externalId, title: externalId, data: { startTime } })))
+    closeDb()
+
+    const legacy = new DatabaseSync(dbPath)
+    try {
+      legacy.exec(`
+        ALTER TABLE battle_ingest DROP COLUMN download_failures;
+        INSERT INTO battles (session_id, session_hex, mission_name, level, start_time, duration_sec)
+        VALUES ('stored', '05', 'test', 'test', 1, 1);
+        INSERT INTO battle_ingest (session_id, status, attempts, error, updated_at) VALUES
+          ('network', 'error', 7, 'fetch failed', 1000),
+          ('http', 'error', 1, 'HTTP 503 при проверке part.wrpl', 1200),
+          ('parse', 'error', 3, 'invalid replay contents', 1000),
+          ('expired', 'expired', 3, 'HTTP 404 при скачивании part.wrpl', 1000),
+          ('stored', 'error', 3, 'fetch failed', 1000);
+        PRAGMA user_version = 27;
+      `)
+    } finally {
+      legacy.close()
+    }
+
+    initDb(dbPath)
+    assert.deepEqual({ ...getBattleIngestState('network') }, { status: 'download_error', attempts: 0 })
+    assert.deepEqual({ ...getBattleIngestState('stored') }, { status: 'error', attempts: 3 })
+    assert.equal(getIngestStats(1259).pending, 0)
+    assert.deepEqual(getPendingBattleItems(3, 100, 'newest', 1259), [])
+    assert.equal(getIngestStats(1260).pending, 1)
+    assert.deepEqual(getPendingBattleItems(3, 1, 'newest', 1260).map(item => item.externalId), ['http'])
+    assert.equal(getIngestStats(2799).pending, 1)
+    assert.equal(getIngestStats(2800).pending, 2)
+    closeDb()
+
+    initDb(dbPath)
+    assert.deepEqual(getPendingBattleItems(3, 100, 'oldest', 2800).map(item => item.externalId), ['network', 'http'])
+    markBattleIngest('network', 'error', 'invalid replay contents')
+    markBattleIngest('network', 'download_error', 'fetch failed')
+    assert.deepEqual({ ...getBattleIngestState('network') }, { status: 'download_error', attempts: 1 })
+    markBattleIngest('network', 'error', 'invalid replay contents')
+    assert.deepEqual({ ...getBattleIngestState('network') }, { status: 'error', attempts: 2 })
+    markBattleIngest('http', 'expired', 'HTTP 410')
+    assert.deepEqual(getPendingBattleItems(3, 100, 'newest', 2800).map(item => item.externalId), ['network'])
+    assert.equal(getIngestStats(2800).pending, 1)
+  } finally {
+    closeDb()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('v29 stages ground track repairs in time order and resumes after restart', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'wtbot-ground-track-repair-'))
+  const dbPath = path.join(root, 'repair.db')
+  const now = Math.floor(Date.now() / 1_000)
+  try {
+    initDb(dbPath, { allowCreate: true })
+    const ids = ['101', '100', '200', 'old', 'different', 'already-fresh', 'downloading']
+    saveItems('wt-replays', ids.map(externalId => ({ externalId, title: externalId, data: {} })))
+    closeDb()
+
+    const legacy = new DatabaseSync(dbPath)
+    try {
+      legacy.exec("DELETE FROM bot_state WHERE key='wt-replays:ground-track-repair-v1'; PRAGMA user_version=28")
+      const insert = legacy.prepare(`
+        INSERT INTO battles (session_id, session_hex, mission_name, level, start_time, duration_sec, game_version, ingested_at)
+        VALUES (?, '00', 'test', 'test', ?, 1, ?, ?)
+      `)
+      const state = legacy.prepare('INSERT INTO battle_ingest (session_id,status,attempts) VALUES (?,?,?)')
+      for (const id of ids) {
+        const start = id === 'old' ? now - 15 * 86_400 : id === '200' ? now - 200 : now - 300
+        insert.run(id, start, id === 'different' ? '2.59.0.42' : '2.61.0.42', id === 'already-fresh' ? now + 60 : start + 1)
+        state.run(id, id === 'downloading' ? 'download_error' : 'ok', 1)
+      }
+    } finally {
+      legacy.close()
+    }
+
+    initDb(dbPath)
+    const cutoff = Number(getBotState('wt-replays:ground-track-repair-v1')?.split(':')[0])
+    assert.ok(Number.isSafeInteger(cutoff))
+    const lastLegacyWriter = new DatabaseSync(dbPath)
+    try {
+      lastLegacyWriter.prepare('UPDATE battles SET ingested_at = ? WHERE session_id = ?').run(cutoff, '200')
+    } finally {
+      lastLegacyWriter.close()
+    }
+    assert.equal(queueGroundTrackRepairs(0), 0)
+    assert.equal(queueGroundTrackRepairs(1), 1)
+    assert.equal(getBattleIngestState('100'), null)
+    assert.equal(getBattleIngestState('101')?.status, 'ok')
+    closeDb()
+
+    initDb(dbPath)
+    assert.equal(queueGroundTrackRepairs(1), 1)
+    assert.equal(getBattleIngestState('101'), null)
+    assert.equal(getBattleIngestState('200')?.status, 'ok')
+    assert.equal(queueGroundTrackRepairs(2), 1)
+    assert.equal(getBattleIngestState('200'), null)
+    assert.equal(queueGroundTrackRepairs(2), 0)
+    for (const id of ['old', 'different', 'already-fresh']) assert.equal(getBattleIngestState(id)?.status, 'ok')
+    assert.equal(getBattleIngestState('downloading')?.status, 'download_error')
+  } finally {
+    closeDb()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('v32 restarts a running archive pass once to collect replay telemetry', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'wtbot-replay-telemetry-'))
+  const dbPath = path.join(root, 'repair.db')
+  const key = 'wt-replays:ground-track-repair-v1'
+  const now = Math.floor(Date.now() / 1_000)
+  try {
+    initDb(dbPath, { allowCreate: true })
+    saveItems('wt-replays', [{ externalId: '100', title: 'Stored battle', data: {} }])
+    closeDb()
+
+    const legacy = new DatabaseSync(dbPath)
+    try {
+      legacy.exec('PRAGMA user_version=31')
+      legacy.prepare('UPDATE bot_state SET value = ? WHERE key = ?')
+        .run(`${now - 30}:${now - 100}:999:4500`, key)
+      legacy.prepare(`
+        INSERT INTO battles (session_id, session_hex, mission_name, level, start_time, duration_sec, game_version, ingested_at)
+        VALUES ('100', '64', 'test', 'test', ?, 1, '2.61.0.42', ?)
+      `).run(now - 300, now - 20)
+      legacy.exec(`INSERT INTO battle_ingest (session_id, status, attempts) VALUES ('100', 'ok', 1)`)
+    } finally {
+      legacy.close()
+    }
+
+    initDb(dbPath)
+    const [before, from, cursor, count] = getBotState(key)?.split(':') ?? []
+    assert.ok(Number(before) >= now)
+    assert.equal(Number(before) - Number(from), 14 * 86_400)
+    assert.equal(cursor, '')
+    assert.equal(count, '0')
+    assert.equal(queueGroundTrackRepairs(2), 1)
+    assert.equal(getBattleIngestState('100'), null)
+    assert.equal(getBotState(key), 'done:1')
+    closeDb()
+
+    initDb(dbPath)
+    assert.equal(getBotState(key), 'done:1')
+    assert.equal(queueGroundTrackRepairs(2), 0)
   } finally {
     closeDb()
     rmSync(root, { recursive: true, force: true })

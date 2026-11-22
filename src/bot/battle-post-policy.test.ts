@@ -11,6 +11,7 @@ import {
 test('battle announcement waits for durable winner data before rendering', () => {
   assert.equal(battleAnnouncementDecision(false, null, 3), 'wait')
   assert.equal(battleAnnouncementDecision(false, { status: 'error', attempts: 2 }, 3), 'wait')
+  assert.equal(battleAnnouncementDecision(false, { status: 'download_error', attempts: 9 }, 3), 'wait')
   assert.equal(battleAnnouncementDecision(true, null, 3), 'send')
 })
 

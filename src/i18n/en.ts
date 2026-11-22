@@ -226,8 +226,6 @@ export const en: BotText = {
     matchId: 'Match ID',
     team: (number) => `Team ${number}`,
     maxBr: (br) => `Max BR ${br}`,
-    place: (place) => `#${place}`,
-    dayRecord: (wins, losses) => `${wins}W ${losses}L`,
     buttons: {
       replay: 'View Replay',
       chat: 'View Chat',
@@ -257,7 +255,6 @@ export const en: BotText = {
     hdOverLimitNoCache: 'The 2× version is over Discord\'s attachment limit, and the 1× version is not cached. Open the map again.',
     hdOverLimit: (mebibytes) => `The 2× version is ${mebibytes} MiB, over Discord's limit; showing the 1× version.`,
     chatTitle: 'Match Chat',
-    unparsed: 'The replay could not be parsed.',
   },
 
   image: {

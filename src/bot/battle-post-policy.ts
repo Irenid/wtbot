@@ -1,3 +1,5 @@
+import type { BattleIngestStatus } from '../db/index.js'
+
 export const MAX_WINNER_UPDATES = 16
 export const MAX_WINNER_UPDATE_BYTES = 8 * 1024 * 1024
 
@@ -5,7 +7,7 @@ export type BattleAnnouncementDecision = 'send' | 'skip' | 'wait'
 
 export function battleAnnouncementDecision(
   winnerKnown: boolean,
-  ingest: { status: 'ok' | 'error' | 'no_parts' | 'expired'; attempts: number } | null,
+  ingest: { status: BattleIngestStatus; attempts: number } | null,
   maxAttempts: number,
 ): BattleAnnouncementDecision {
   if (winnerKnown) return 'send'

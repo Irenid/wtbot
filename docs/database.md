@@ -1,4 +1,4 @@
-# Database: analysis and optimization (October 2026)
+# Database analysis and optimization
 
 Two optimization passes — 2026-10-01 (table layout, indexes, settings;
 migration v17) and 2026-10-02 (events blob format, maintenance) — an audit
@@ -220,19 +220,37 @@ list) and `battle_kills` (~1.9 KiB).
 
 ### Columnar events format
 
-`events-codec.ts`: the blob is `'WTEV'`, a version byte and a zstd frame
-(level 19) of the events JSON document, where a suitable unit's `path` is an
-object `{t, x, y, z}` of four arrays: the first value as is, then the
-differences between neighbours. A trajectory is suitable if every point has
-exactly the keys `t, x, y, z` in this order and integers `|v| < 2^40` (the
-differences and their sums are then exact); the rest of the document is
-unchanged. Reading rebuilds the points into the same object `JSON.parse` used
-to give, without an intermediate trajectory JSON.
+The `events-codec.ts` header is `WTEV`, a version byte and a zstd frame.
+Versions 1 and 2 used zstd-19 over JSON columns of integer deltas. Version 1
+stored whole metres. Versions 2 and 3 store integer centimetres. All three
+decode to milliseconds and metres.
+
+Version 3 uses zstd-13 over a four-byte little-endian metadata length, UTF-8
+events JSON and binary columns. Packed `path` metadata gives the point count
+(`n`) and the four byte lengths (`b`). The time, X, Y and Z columns are in
+axis order, each in the order of units in the JSON. Their ZigZag varints store
+the initial values followed by time interval differences and coordinate
+residuals. The time column starts with the first absolute time and the first
+interval. The coordinate predictor uses recent displacements and their time
+intervals. Each residual reconstructs the exact position even when the
+prediction misses. A point must have exactly the keys `t, x, y, z` in
+order, with each value representable as an integer `|v| < 2^40` in its
+column's unit. Other paths stay as point arrays.
 
 The write checks itself: the restored JSON must match the original byte for
 byte, otherwise zstd-JSON of the same text is stored — the format loses no
-data on any input. The replay corpus checks both the events JSON hash and that
-the parsed blob is columnar.
+data on any input. The replay corpus checks the events JSON hash and columnar
+storage. Ingest writes v3. Canonical v1/v2 blobs stay readable and maintenance
+skips recompressing them. To roll back to a v2 build, convert v3 blobs to
+zstd-JSON with a v3-capable build using the reverse conversion in "Rollback"
+and filtering by the five-byte header `x'5754455603'`.
+
+On six replay fixtures with 77,726 stored points (Node 26, zstd 1.5.7), v3
+reduced the total from 202.8 to 136.8 KiB (−32.6%). Median CPU time per battle
+fell from 74.5 to 13.1 ms for encoding with round-trip verification and from
+1.67 to 1.12 ms for decoding. The corpus JSON hashes matched.
+
+Version 1 measurements (October 2026):
 
 | Sample | Blob, KiB per battle | Compression, ms | Reading, ms |
 |---|---:|---:|---:|
@@ -293,7 +311,7 @@ events blobs against the database rows and the Replay API items (26 threads —
 | Exact duplicate kills (one AA gun twice in one millisecond) | 8 | a repeated event in the replay | parser and repair: an exact duplicate is dropped |
 | `air_unit_count` and `chat_count` empty | 20,334 battles (July) | early parser versions | from the events blob |
 | Players' `slot` and `title` empty | ~110k rows | early parser versions | from the events blob (where the event knows the value) |
-| Fractional trajectory coordinates and times | 7 battles, 381,733 values | the first parser version (15–17 July) | rounding, as in the current parser; the blobs became columnar |
+| Fractional trajectory coordinates and times | 7 battles, 381,733 values | the first parser version (15–17 July) | rounded to whole metres and milliseconds in the October repair; the blobs became columnar |
 | Fractional `duration_sec` in an INTEGER column | 1 battle | the first parser version | migration: rounding |
 | A battle with rows but ingest status `error` | 1 | an old migration's re-parse could not download the parts | migration: `ok`; code: a final failure to re-parse a stored battle keeps `ok` with the reason |
 | Downloads of fresh battles failed on timeout/504 | 4 | network, 3 attempts | migration: requeued while the parts are on the CDN; all 4 are now in the database |
@@ -446,8 +464,7 @@ its schema without statistics.
 - Every index of the large tables serves a code query. In the bot
   `idx_bp_nick_base` (15 MiB) serves only `/api/voice` (`SITE_SQL`
   `voiceDashboard`, plan checked by `verify:site-db`, behavior by
-  `src/db/voice-dashboard.test.ts`); `getPlayerBattleStats` uses it only in
-  `voice-api-benchmark`.
+  `src/db/voice-dashboard.test.ts`).
 - Seven plain indexes serve no query even without statistics:
   `idx_player_identities_nick`, `idx_player_identities_nick_nocase`,
   `idx_player_aliases_source_external`, `idx_player_aliases_nick_nocase`,
@@ -475,6 +492,58 @@ its schema without statistics.
 | zstd `items.data` | `data` −53% (~−40 MiB, −1 KiB per battle) | `json_extract` in SQL, every reader, a migration, rollback | no |
 | 8 or 16 KiB pages | none: +22 / +54 MiB | a full VACUUM | no |
 | `mmap_size` 2 GiB | microseconds per page beyond 1 GiB | outgrown in ~11 days | no |
+
+## External player snapshots (24 November, v27)
+
+Original player-provider JSON is stored with Zstandard level 1 when it is
+between 4 KiB and 64 MiB and compresses smaller. Reads return the original
+JSON text. Snapshot IDs, hashes, metadata and normalized statistics are
+preserved. Player-stat refreshes compress and save each response on a worker
+connection.
+
+On the 2026-11-24 daily backup, 902 responses took 496 MiB before compression
+and 91 MiB after. The full SQLite file went from 4,936 to 4,531 MiB after
+incremental vacuum (−405 MiB, 8.2%). The migration took 2.1 s on the copy.
+The scheduled maintenance reclaims the free pages in batches.
+
+The production rollout on 24 November verified all 2,312 snapshot rows and
+compressed 930 payloads. Incremental vacuum reclaimed 419 MiB (8.2%) before
+the bot restarted. SQLite's quick check and foreign key check passed.
+
+## Replay ingest queue (24 November)
+
+Queue selection runs on the main thread each ingest tick. It checks a bounded
+window of item IDs first. When that window cannot fill the batch, ordered
+`EXCEPT` merges the session ID indexes and `CROSS JOIN` makes SQLite look up
+items by candidate session. The query reads item JSON after selecting the
+batch. [SQLite query plans](https://sqlite.org/eqp.html#compound_queries),
+[join order](https://sqlite.org/optoverview.html#manual_control_of_query_plans_using_cross_join).
+
+Medians for 32 items on a production copy with 136,082 replay records. Both
+orderings and several retry and batch limits returned identical results.
+
+| Queue | Newest first, ms | Oldest first, ms |
+|---|---:|---:|
+| Ordinary activity | 54.96 → 10.25 | 55.15 → 10.23 |
+| 5,000 pending near the newest end | 55.34 → 0.34 | 61.21 → 12.23 |
+
+## Dashboard and player search queries (25 November)
+
+The Discord announcement summary scans the item ID range after its saved
+watermark. The site counts battles with separate indexed ranges and looks up
+the latest start time via `MAX`. Its worker and the in-memory route share the
+same queries. Nickname search applies the bot-name filter once per grouped
+key. [SQLite MIN/MAX optimization](https://sqlite.org/optoverview.html#the_min_max_optimization).
+
+Medians on the production copy, with identical results before and after.
+
+| Query | Before, ms | After, ms |
+|---|---:|---:|
+| Announcement statistics, 3 items past the watermark | 22.76 | 0.04 |
+| Announcement statistics, from the first item | 32.75 | 20.95 |
+| Battle counts, seven days | 4.99 | 1.78 |
+| Battle counts, 30 days | 5.04 | 2.39 |
+| Nickname search index keys and counts | 108.61 | 87.65 |
 
 ## Rollback
 
@@ -545,6 +614,28 @@ the CDN while their parts are there (~2 weeks).
   every writer: the v24 image runs on a v25 database after
   `PRAGMA user_version = 24` with the bot stopped, recreates the indexes and
   writes without foreign keys; back on v25 the migration drops them again.
+- **v27** stores compressed JSON in `raw_json_zstd`. Restore the backup taken
+  before deploying v27 when rolling back to the previous image.
+- **v28** records replay download failures separately from parse attempts.
+  Restore the pre-v28 backup before starting the previous image.
+- **v29** starts a ground-track reparse for War Thunder 2.61 battles within
+  the CDN retention window at deployment. Ingest stages the oldest first
+  when it has spare capacity and checkpoints each batch in `bot_state`.
+- **v30** adds `battles.scene_revision`. Ingest and stored-event repairs
+  change it in the same transaction as the scene inputs. Restore the backup
+  taken before deploying v30 when rolling back to the previous image.
+- **v31** restarts the v29 archive pass within the current CDN retention
+  window. The new parse reads the original coordinates before writing the
+  centimetre-resolution v3 blob. The checkpoint resumes on later starts.
+  Restore the pre-v31 backup when rolling back to an older image.
+- **v32** rewinds the same 14-day archive pass to collect
+  [replay telemetry](replay-data-quality.md#spawn-damage-and-capture-telemetry)
+  even for battles already visited by v31. Later starts resume the new
+  checkpoint. Restore the pre-v32 backup when rolling back to an older image.
+- **v33** adds `setup_decisions` for confirmed setups, immutable
+  opening-spawn confirmations and replay outcomes. The pending
+  index orders due checks and a replay side can be linked to one decision.
+  Restore the pre-v33 backup when rolling back to an older image. [Setup workflow](platoons.md#confirmed-setups-and-replay-outcomes)
 
 ## Should we move to PostgreSQL
 
