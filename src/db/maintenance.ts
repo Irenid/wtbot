@@ -67,6 +67,7 @@ let stopped = true
 
 interface RepairTotals {
   scanned: number
+  invalidEvents: number
   rewritten: number
   changedMeanwhile: number
   filledRows: number
@@ -79,7 +80,7 @@ interface RepairTotals {
 
 function emptyTotals(): RepairTotals {
   return {
-    scanned: 0, rewritten: 0, changedMeanwhile: 0, filledRows: 0, playerRows: 0,
+    scanned: 0, invalidEvents: 0, rewritten: 0, changedMeanwhile: 0, filledRows: 0, playerRows: 0,
     bytesBefore: 0, bytesAfter: 0, freedBytes: 0, repairs: {},
   }
 }
@@ -106,6 +107,7 @@ function repairSummary(): string {
     `(${mib(totals.bytesBefore)} → ${mib(totals.bytesAfter)} MiB), rows filled ${totals.filledRows}, ` +
     `player rows updated ${totals.playerRows}` +
     (fixes.length > 0 ? `; fixed: ${fixes.join(', ')}` : '') +
+    (totals.invalidEvents > 0 ? `; invalid stored data ${totals.invalidEvents}` : '') +
     (totals.changedMeanwhile > 0 ? `; re-parsed during the pass ${totals.changedMeanwhile}` : '') +
     `; returned to the OS ${mib(totals.freedBytes)} MiB`
   )
@@ -138,6 +140,7 @@ async function repairBatch(): Promise<void> {
     for (const [key, count] of Object.entries(result.repairs)) repairs[key] = (repairs[key] ?? 0) + count
     totals = {
       scanned: totals.scanned + result.scanned,
+      invalidEvents: totals.invalidEvents + result.invalidEvents,
       rewritten: totals.rewritten + result.rewritten,
       changedMeanwhile: totals.changedMeanwhile + result.changedMeanwhile,
       filledRows: totals.filledRows + result.filledRows,

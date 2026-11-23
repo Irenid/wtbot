@@ -1,21 +1,11 @@
 import { isValidReplayChatChannel, type ReplayEvents } from './replay-events.js'
+import { roundTrajectoryCoordinate } from './trajectory.js'
 
 /**
- * Канонический вид событий боя перед записью — общий для ingest
- * (battle-transform.ts) и фоновой починки уже записанных боёв
- * (db/maintenance.ts, задача `repair-battle-events`). Аудит базы
- * 2026-10-02 (docs/database.md, "Data errors") нашёл в событиях:
- *
- * - отправителей чата под анонимными именами реплея (fakeName из записи
- *   Replay API), тогда как состав боя записан настоящими;
- * - точные дубли убийств (одна зенитка дважды в одну миллисекунду);
- *
- * и в боях, разобранных прежним кодом, ещё:
- *
- * - беззнаковые userId ботов (18446744073709551603 вместо −13);
- * - длинные сообщения чата, обрезанные однобайтовой длиной: первый символ —
- *   старший байт длины-varint, канал прочитан из середины текста;
- * - дробные координаты и время траекторий (до округления в разборе).
+ * Ingest and stored battle repair share chat alias resolution and kill
+ * deduplication. Repair also handles unsigned bot IDs, malformed legacy
+ * chat lengths and coordinates from before storage quantization.
+ * See docs/database.md, "Data errors", for the 2026-10-02 audit.
  */
 
 type StoredEvents = Omit<ReplayEvents, 'errors'>
@@ -69,7 +59,7 @@ export function canonicalizeReplayEvents(
   return { chatNames, duplicateKills }
 }
 
-/** Для уже записанных боёв: правила ingest и исправления прежнего разбора. */
+/** Apply ingest normalization and repair known defects in older parses. */
 export function repairStoredEvents(
   events: StoredEvents,
   fakeNames: ReadonlyMap<string, string>,
@@ -93,10 +83,8 @@ export function repairStoredEvents(
 
   let brokenChat = 0
   for (const message of events.chat) {
-    // Старший байт длины-varint (1–31 для сообщений до 4 КиБ) попал в
-    // начало текста; хвост сообщения потерян, канал неизвестен. В ранних
-    // блобах поля channelValid нет — признак считается по каналу, как при
-    // записи строк battle_chat.
+    // Legacy parses read the high length-varint byte as text. The tail is
+    // lost, and early blobs have only the channel number to detect the error.
     const valid = message.channelValid ?? isValidReplayChatChannel(message.channel)
     if (valid || message.message === '') continue
     const first = message.message.charCodeAt(0)
@@ -106,17 +94,17 @@ export function repairStoredEvents(
   }
 
   let roundedValues = 0
-  const round = (value: number): number => {
-    const next = Math.round(value)
+  const round = (value: number, normalize = Math.round): number => {
+    const next = normalize(value)
     if (next !== value) roundedValues += 1
     return next
   }
   for (const unit of events.units) {
     for (const point of unit.path) {
       point.t = round(point.t)
-      point.x = round(point.x)
-      point.y = round(point.y)
-      point.z = round(point.z)
+      point.x = round(point.x, roundTrajectoryCoordinate)
+      point.y = round(point.y, roundTrajectoryCoordinate)
+      point.z = round(point.z, roundTrajectoryCoordinate)
     }
   }
   for (const kill of events.kills) {

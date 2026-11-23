@@ -34,12 +34,12 @@ test('ingest: анонимные отправители чата → насто�
   assert.deepEqual(again, { chatNames: 0, duplicateKills: 0 }, 'повтор ничего не меняет')
 })
 
-test('починка записанного боя: знаковые id, обломок длины в чате, округление', () => {
+test('repair normalizes old events and preserves centimetre track coordinates', () => {
   const bot = '18446744073709551603'
   const value = {
     ...events(),
     players: [{ slot: 1, userId: bot, name: 'coop/Bot', clanTag: '', title: '', team: 2 }],
-    units: [{ userId: bot, model: 'm', source: 'ground' as const, path: [{ t: 0.4, x: 1.5, y: 2, z: -2.5 }] }],
+      units: [{ userId: bot, model: 'm', source: 'ground' as const, path: [{ t: 0.4, x: 1.504, y: 2.03, z: -2.518 }] }],
     damage: [{ time: 1, variant: 'severe' as const, offenderId: bot, offenderModel: 'm', victimId: '7', victimModel: 'n', fire: false }],
   }
   const result = repairStoredEvents(value, new Map())
@@ -47,11 +47,11 @@ test('починка записанного боя: знаковые id, обл�
   assert.equal(value.players[0]!.userId, '-13')
   assert.equal(value.units[0]!.userId, '-13')
   assert.equal(value.damage[0]!.offenderId, '-13')
-  assert.deepEqual(value.units[0]!.path[0], { t: 0, x: 2, y: 2, z: -2 })
-  assert.equal(value.chat[1]!.message, 'текст', 'старший байт длины снят только у сообщения с неверным каналом')
+  assert.deepEqual(value.units[0]!.path[0], { t: 0, x: 1.5, y: 2.03, z: -2.52 })
+  assert.equal(value.chat[1]!.message, 'текст', 'only the message with an invalid channel loses the high length byte')
   assert.equal(value.chat[2]!.message, '\u0002верный канал')
   assert.equal(result.brokenChat, 1)
-  assert.deepEqual(repairStoredEvents(value, new Map()).changed, false, 'починенное больше не меняется')
+  assert.equal(repairStoredEvents(value, new Map()).changed, false, 'a second repair changes nothing')
 })
 
 test('знаковый userId: только 64-битные числа за пределом int64', () => {

@@ -9,8 +9,6 @@ import { closeDb, initDb, replaceRepairedBattleEvents, updateBattlePlayerFacts, 
 import {
   compressEventsJson,
   decodeEventsPayload,
-  encodeEventsJson,
-  isColumnarEventsBlob,
   isZstdEventsBlob,
 } from '../wrpl/events-codec.js'
 import { closeWorkerPool, runWorkerTask } from './pool.js'
@@ -48,7 +46,7 @@ function legacyEvents() {
       { time: 200, sender: 'Pilot', message: '\u0001длинное сообщение', channel: 102, channelValid: false },
     ],
     units: [
-      { userId: '1', model: 'f_16', source: 'air', path: [{ t: 1.4, x: 10.6, y: 5, z: -3.2 }, { t: 1_000, x: 20, y: 5, z: -3 }] },
+      { userId: '1', model: 'f_16', source: 'air', path: [{ t: 1.4, x: 10.603, y: 5, z: -3.218 }, { t: 1_000, x: 20, y: 5, z: -3 }] },
       { userId: BOT, model: 'tankModels/t', source: 'ground', path: [{ t: 0, x: 0, y: 0, z: 0 }] },
     ],
     zones: [],
@@ -56,7 +54,7 @@ function legacyEvents() {
   }
 }
 
-const canonicalEvents = {
+const canonicalV2Events = {
   teamWon: 2,
   players: [
     { slot: 0, userId: '5', name: 'Done', clanTag: '', title: 't', team: 1 },
@@ -64,7 +62,7 @@ const canonicalEvents = {
     { slot: 1, userId: '6', name: 'Real Nick', clanTag: '', title: '', team: 1 },
   ],
   kills: [], damage: [], chat: [],
-  units: [{ userId: '5', model: 'm', source: 'ground', path: [{ t: 0, x: 1, y: 2, z: 3 }, { t: 9, x: 4, y: 5, z: 6 }] }],
+  units: [{ userId: '5', model: 'm', source: 'ground', path: { t: [0, 9], x: [123, 277], y: [254, 247], z: [308, 292] } }],
   zones: [], endTime: 1_000,
 }
 const noTrajectories = { teamWon: 1, players: [], kills: [], damage: [], chat: [], units: [], zones: [], endTime: 900 }
@@ -82,12 +80,18 @@ test('stored battle repair: canonical events, empty fields and player facts from
       INSERT INTO battles (session_id, session_hex, mission_name, level, start_time, duration_sec, player_count, kill_count, air_unit_count, chat_count)
       VALUES (?, ?, 'm', 'l', 1, 600, ?, ?, ?, ?)
     `)
+    battle.run('100', '64', 0, 0, 0, 0)
     battle.run('101', '65', 2, 3, null, null)
     battle.run('102', '66', 1, 0, 0, 0)
     battle.run('103', '67', 0, 0, null, null)
     const blob = database.prepare('INSERT INTO battle_events (session_id, events_blob) VALUES (?, ?)')
+    const invalidBlob = Buffer.from('invalid events blob')
+    blob.run('100', invalidBlob)
     blob.run('101', gzipSync(Buffer.from(JSON.stringify(legacy))))
-    const canonicalBlob = encodeEventsJson(JSON.stringify(canonicalEvents))
+    const canonicalBlob = Buffer.concat([
+      Buffer.from('WTEV\x02'),
+      compressEventsJson(Buffer.from(JSON.stringify(canonicalV2Events))),
+    ])
     blob.run('102', canonicalBlob)
     const zstdBlob = compressEventsJson(Buffer.from(JSON.stringify(noTrajectories)))
     blob.run('103', zstdBlob)
@@ -122,9 +126,9 @@ test('stored battle repair: canonical events, empty fields and player facts from
     const input = (afterSessionId: string) => ({ dbPath, afterSessionId, limit: 10, vacuumPages: 4_096 })
     const result = await runWorkerTask({ kind: 'repair-battle-events', input: input('') })
     assert.deepEqual(
-      [result.scanned, result.rewritten, result.changedMeanwhile, result.filledRows, result.playerRows, result.lastSessionId],
-      [3, 1, 0, 3, 6, '103'],
-      'only the old-parse battle is rewritten; slot and title of two players, counters of the battle without events, facts of every player',
+      [result.scanned, result.invalidEvents, result.rewritten, result.changedMeanwhile, result.filledRows, result.playerRows, result.lastSessionId],
+      [4, 1, 1, 0, 3, 6, '103'],
+      'the corrupt battle remains intact and the worker repairs the later battles',
     )
     assert.equal(result.repairs.chatNames, 1)
     assert.equal(result.repairs.duplicateKills, 1)
@@ -139,15 +143,16 @@ test('stored battle repair: canonical events, empty fields and player facts from
     const check = new DatabaseSync(dbPath, { readOnly: true })
     try {
       const blobOf = (id: string) => (check.prepare('SELECT events_blob FROM battle_events WHERE session_id = ?').get(id) as { events_blob: Uint8Array }).events_blob
+      assert.deepEqual(Buffer.from(blobOf('100')), invalidBlob)
       const repaired = blobOf('101')
-      assert.ok(isColumnarEventsBlob(repaired), 'old-parse gzip → columnar')
+      assert.deepEqual(Buffer.from(repaired.subarray(0, 5)), Buffer.from('WTEV\x03'), 'repair writes v3')
       const events = decodeEventsPayload(repaired) as ReturnType<typeof legacyEvents>
       assert.deepEqual(events.players.map((p) => p.userId), ['1', '-13'])
       assert.deepEqual(events.units.map((u) => u.userId), ['1', '-13'])
       assert.deepEqual(events.kills.map((k) => [k.killerId, k.victimId]), [['1', '-13'], ['-13', '1']], 'duplicate removed, signed ids')
       assert.equal(events.damage[0]!.offenderId, '-13')
       assert.deepEqual(events.chat.map((m) => [m.sender, m.message]), [['Pilot', 'gg'], ['Pilot', 'длинное сообщение']])
-      assert.deepEqual(events.units[0]!.path[0], { t: 1, x: 11, y: 5, z: -3 })
+      assert.deepEqual(events.units[0]!.path[0], { t: 1, x: 10.6, y: 5, z: -3.22 })
       assert.deepEqual(events.kills[0]!.killerPos, { t: 5_000, x: 1, y: 2, z: 3 })
       assert.deepEqual(
         check.prepare('SELECT killer_id, victim_id, killer_x FROM battle_kills WHERE session_id = ? ORDER BY time_ms').all('101').map((r) => ({ ...r })),
@@ -160,6 +165,7 @@ test('stored battle repair: canonical events, empty fields and player facts from
       assert.deepEqual(
         check.prepare('SELECT session_id, kill_count, chat_count, air_unit_count FROM battles ORDER BY session_id').all().map((r) => ({ ...r })),
         [
+          { session_id: '100', kill_count: 0, chat_count: 0, air_unit_count: 0 },
           { session_id: '101', kill_count: 2, chat_count: 2, air_unit_count: 1 },
           { session_id: '102', kill_count: 0, chat_count: 0, air_unit_count: 0 },
           { session_id: '103', kill_count: 0, chat_count: 0, air_unit_count: 0 },
@@ -190,7 +196,7 @@ test('stored battle repair: canonical events, empty fields and player facts from
           { user_id: '6', team: 1, vehicle: null, played_vehicles: '[]', bot_user_id: null, team_kills: 0, slot_nick: 'Real Nick' },
         ],
       )
-      assert.deepEqual(Buffer.from(blobOf('102')), canonicalBlob, 'a canonical battle is not rewritten')
+      assert.deepEqual(Buffer.from(blobOf('102')), canonicalBlob, 'a canonical v2 battle is not recompressed')
       assert.ok(isZstdEventsBlob(blobOf('103')), 'zstd-JSON without tracks stays')
       assert.deepEqual(Buffer.from(blobOf('103')), zstdBlob)
     } finally {

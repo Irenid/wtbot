@@ -303,6 +303,7 @@ export interface WorkerTaskMap {
       /** null — the end of the table. */
       lastSessionId: string | null
       scanned: number
+      invalidEvents: number
       /** Battles whose blob was rewritten: an events repair or a format change. */
       rewritten: number
       /** The blob changed since it was read (ingest re-parsed the battle) — skipped. */

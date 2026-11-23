@@ -798,40 +798,56 @@ async function repairBattleEvents(
       'SELECT user_id, nick, team, squad_id, vehicle, played_vehicles, bot_user_id, team_kills, slot_nick FROM battle_players WHERE session_id = ?',
     )
     const repairs: EventsRepairCounts = { chatNames: 0, duplicateKills: 0, signedIds: 0, brokenChat: 0, roundedValues: 0 }
-    const plans = rows.map((row) => {
-      const events = decodeEventsPayload(row.events_blob) as Omit<ReplayEvents, 'errors'>
-      const fakeNames = new Map(row.item ? fakeNamesFromItem(JSON.parse(row.item) as { players?: unknown }) : [])
-      const repair = repairStoredEvents(events, fakeNames)
-      for (const key of Object.keys(repairs) as (keyof EventsRepairCounts)[]) repairs[key] += repair[key]
-      let eventsBlob: Buffer | null = null
-      if (repair.changed || !isColumnarEventsBlob(row.events_blob)) {
-        const next = encodeEventsJson(JSON.stringify(events))
-        // Unchanged events that do not fit the columnar format keep their
-        // zstd-JSON; gzip still moves to zstd-JSON.
-        if (repair.changed || isColumnarEventsBlob(next) || !isZstdEventsBlob(row.events_blob)) eventsBlob = next
+    let invalidEvents = 0
+    const plans = rows.flatMap((row) => {
+      const players = storedPlayers.all(row.session_id) as unknown as StoredPlayerFacts[]
+      let parsed
+      try {
+        const events = decodeEventsPayload(row.events_blob) as Omit<ReplayEvents, 'errors'>
+        const fakeNames = new Map(row.item ? fakeNamesFromItem(JSON.parse(row.item) as { players?: unknown }) : [])
+        const repair = repairStoredEvents(events, fakeNames)
+        let eventsBlob: Buffer | null = null
+        if (repair.changed || !isColumnarEventsBlob(row.events_blob)) {
+          const next = encodeEventsJson(JSON.stringify(events))
+          // Unchanged events that do not fit the columnar format keep their zstd-JSON.
+          if (repair.changed || isColumnarEventsBlob(next) || !isZstdEventsBlob(row.events_blob)) eventsBlob = next
+        }
+        parsed = {
+          repair,
+          eventsBlob,
+          eventRows: eventsBlob ? battleEventRows(events) : null,
+          airUnitCount: summarizeEvents({ ...events, errors: [] }).airUnits,
+          chatCount: events.chat.length,
+          players: playerFactUpdates(players, events),
+          slotByUserId: new Map(events.players.map((player) => [player.userId, player])),
+        }
+      } catch {
+        invalidEvents++
+        console.warn(`[db] Invalid stored replay data for ${row.session_id}`)
+        return []
       }
-      const slotByUserId = new Map(events.players.map((player) => [player.userId, player]))
+      for (const key of Object.keys(repairs) as (keyof EventsRepairCounts)[]) repairs[key] += parsed.repair[key]
       // Only rows whose empty field the event really knows: a player without
       // a title keeps NULL and is not rewritten by every pass.
       const slots = (missingSlots.all(row.session_id) as { user_id: string; slot: number | null; title: string | null }[])
         .flatMap((player) => {
-          const slot = slotByUserId.get(player.user_id)
+          const slot = parsed.slotByUserId.get(player.user_id)
           if (!slot) return []
           const fillsSlot = player.slot === null && Number.isInteger(slot.slot)
           const fillsTitle = player.title === null && slot.title !== ''
           return fillsSlot || fillsTitle ? [{ userId: player.user_id, slot: slot.slot, title: slot.title || null }] : []
         })
-      return {
+      return [{
         sessionId: row.session_id,
         previousBlob: row.events_blob,
-        eventsBlob,
-        eventRows: eventsBlob ? battleEventRows(events) : null,
-        airUnitCount: summarizeEvents({ ...events, errors: [] }).airUnits,
-        chatCount: events.chat.length,
+        eventsBlob: parsed.eventsBlob,
+        eventRows: parsed.eventRows,
+        airUnitCount: parsed.airUnitCount,
+        chatCount: parsed.chatCount,
         slots,
         fillCounts: missingCounts.get(row.session_id) !== undefined,
-        players: playerFactUpdates(storedPlayers.all(row.session_id) as unknown as StoredPlayerFacts[], events),
-      }
+        players: parsed.players,
+      }]
     })
     let rewritten = 0
     let changedMeanwhile = 0
@@ -894,6 +910,7 @@ async function repairBattleEvents(
       value: {
         lastSessionId: rows.at(-1)?.session_id ?? null,
         scanned: rows.length,
+        invalidEvents,
         rewritten,
         changedMeanwhile,
         filledRows,
