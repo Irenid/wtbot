@@ -27,7 +27,6 @@ import { readResponseBuffer, readResponseJson, readResponseText } from '../http-
 
 const ICONS_DIR = './data/unit-icons'
 const MAPS_DIR = './data/maps'
-const MAP_ICON_FONT = './data/fonts/map-icons.ttf'
 const ICONS_BASE =
   'https://raw.githubusercontent.com/gszabi99/War-Thunder-Datamine/master/atlases.vromfs.bin_u/units'
 const WTTOOLS_MANIFEST_URL = 'https://wt-tools.app/manifest.json'
@@ -244,17 +243,6 @@ export async function loadLocalTacticalMap(headerLevel: string): Promise<Buffer 
   try {
     const data = await readFile(path.join(MAPS_DIR, `${levelId(headerLevel)}.png`))
     return isPng(data) && data.length <= 32 * 1024 * 1024 ? data : null
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
-    throw error
-  }
-}
-
-/** Шрифт значков карты, сохранённый командой capture:map с локального сервера игры. */
-export async function loadMapIconFontPath(): Promise<string | null> {
-  try {
-    const info = await stat(MAP_ICON_FONT)
-    return info.size >= 12 && info.size <= 2 * 1024 * 1024 ? path.resolve(MAP_ICON_FONT) : null
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error

@@ -105,7 +105,6 @@ export interface MediaRenderInput {
   assets: {
     fontFiles: string[]
     gameFont: boolean
-    mapIconFont: boolean
     tacticalMap: ArrayBuffer | null
     /** Takes the place of tacticalMap; mission.area is then the maps' view. */
     gameMaps?: WireGameMaps | null

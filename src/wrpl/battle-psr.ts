@@ -94,6 +94,12 @@ export interface BattlePsr {
   formulaMiss: number | null
 }
 
+export interface BattlePsrDetails extends BattlePsr {
+  before: number
+  /** Average enemy PSR at the start, if a reading is available. */
+  enemyPsr: number | null
+}
+
 export interface BattlePsrInput {
   sessionId: string
   /** Start (WRPL header) and length (results-BLK timePlayed), s. */
@@ -255,7 +261,7 @@ const average = (values: readonly number[]): number | null =>
  * battles the paths reach (0.03 ms each, cached): 3.7 ms a battle on average,
  * 14 ms at most (600 battles of 2026-10-06, production database).
  */
-export function battlePsr(input: BattlePsrInput, database?: DatabaseSync): Map<string, BattlePsr> {
+export function battlePsr(input: BattlePsrInput, database?: DatabaseSync): Map<string, BattlePsrDetails> {
   const season = getClanSeasonContext(input.startTime, database).season
   const since = season?.startsAt ?? 0
   // Every PSR starts a season at 0; between seasons nothing anchors it.
@@ -309,10 +315,14 @@ export function battlePsr(input: BattlePsrInput, database?: DatabaseSync): Map<s
   for (const { team, estimate } of estimates) {
     if (team > 0) teamPsr.set(team, [...(teamPsr.get(team) ?? []), estimate.before])
   }
-  const result = new Map<string, BattlePsr>()
+  const result = new Map<string, BattlePsrDetails>()
   for (const { userId, team, won, estimate } of estimates) {
-    const enemyPsr = average(teamPsr.get(enemyTeam(team)) ?? []) ?? readTeams.get(enemyTeam(team)) ?? PSR_REFERENCE
-    result.set(userId, psrColumn(estimate, won, enemyPsr))
+    const enemyPsr = average(teamPsr.get(enemyTeam(team)) ?? []) ?? readTeams.get(enemyTeam(team)) ?? null
+    result.set(userId, {
+      ...psrColumn(estimate, won, enemyPsr ?? PSR_REFERENCE),
+      before: estimate.before,
+      enemyPsr,
+    })
   }
   return result
 }

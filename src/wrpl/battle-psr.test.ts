@@ -174,13 +174,15 @@ test('battlePsr reads the stored readings and battles; the page may list a conso
     ]
     const input = { sessionId: '2', startTime: now - 6 * 60, duration: 330, players }
 
-    assert.deepEqual(battlePsr({ ...input, winnerTeam: 1 }), new Map([['7', { psr: 1516, change: 16, formulaMiss: null }]]))
-    assert.deepEqual(battlePsr({ ...input, winnerTeam: null }), new Map([['7', { psr: 1500, change: null, formulaMiss: null }]]))
+    const context = { before: 1500, enemyPsr: null }
+    assert.deepEqual(battlePsr({ ...input, winnerTeam: 1 }), new Map([['7', { ...context, psr: 1516, change: 16, formulaMiss: null }]]))
+    assert.deepEqual(battlePsr({ ...input, winnerTeam: null }), new Map([['7', { ...context, psr: 1500, change: null, formulaMiss: null }]]))
 
     // The enemy team averages 1800 by its players' PSR before the battle: a win at 1500 gives +27.
     saveClanRatingSnapshots('=TST=', [{ nick: 'Pilot', rating: 1500 }, { nick: 'Stranger', rating: 1800 }])
     const strong = battlePsr({ ...input, winnerTeam: 1 })
     const pilot = strong.get('7')!
+    assert.equal(pilot.enemyPsr, 1800)
     assert.equal(pilot.change, psrAfterBattle(1500, true, 1800) - 1500)
     assert.equal(Math.round(pilot.change!), 27)
     // Stranger has no stored battles: their reading is their PSR before it.

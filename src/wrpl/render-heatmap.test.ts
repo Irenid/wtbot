@@ -57,9 +57,7 @@ function renderAt(
   tacticalMap: string | null = null,
   fallbackMap: string | null = null,
   fallbackMapViewport?: MapImageViewport,
-  mapIconFont = false,
   withMission = true,
-  capturedMapRendering = true,
   pathEndTime = 180_000,
   mode: 'ground' | 'air' = 'ground',
   heatmapOptions?: Partial<HeatmapRenderOptions>,
@@ -108,7 +106,7 @@ function renderAt(
     mode,
     renderScale,
     ...(heatmapOptions ? { heatmapOptions } : {}),
-  }, false, tacticalMap, fallbackMap, fallbackMapViewport, mapIconFont, capturedMapRendering)
+  }, false, tacticalMap, fallbackMap, fallbackMapViewport)
 }
 
 /** The fixtures draw one player per team in a mode: the 1 v 1 colours, cool for the image's own team. */
@@ -161,8 +159,6 @@ test('авиационная карта приближает маршруты и
     height: 0.2,
     worldBounds: { x0: -1000, z0: -1000, x1: 1000, z1: 1000 },
     imageWorldBounds: { x0: -5000, z0: -5000, x1: 5000, z1: 5000 },
-    airfields: [{ sx: 0.46, sy: 0.47, ex: 0.54, ey: 0.53, color: '#17FFFF' }],
-    airSpawns: [{ x: 0.5, y: 0.5, color: '#fa0000' }],
   }
   const svg = renderAt(
     -800,
@@ -171,8 +167,6 @@ test('авиационная карта приближает маршруты и
     'data:image/png;base64,TACTICAL',
     'data:image/jpeg;base64,BACKGROUND',
     viewport,
-    false,
-    true,
     true,
     180_000,
     'air',
@@ -182,14 +176,11 @@ test('авиационная карта приближает маршруты и
   assert.ok(svg.includes('href="data:image/jpeg;base64,BACKGROUND"'))
   assert.ok(svg.includes('data-map-role="tactical-overlay" x="79.2" y="79.2" width="1241.5" height="1241.5"'))
   assert.ok(svg.includes('href="data:image/png;base64,TACTICAL"'))
-  assert.ok(svg.includes('<g data-map-layer="05-air-objects">'))
-  assert.ok(svg.includes('data-airfield="0"'))
-  assert.ok(svg.includes('data-air-spawn="0" transform="translate(700 700)"'))
   assert.ok(svg.includes('<g data-map-layer="06-battle-area">'))
   assert.ok(!svg.includes('data-map-viewport='))
 })
 
-test('настройки авиационной карты отключают приближение и дополнительные объекты', () => {
+test('настройки авиационной карты отключают приближение и наземную подложку', () => {
   const viewport: MapImageViewport = {
     x: 0.4,
     y: 0.4,
@@ -197,8 +188,6 @@ test('настройки авиационной карты отключают п
     height: 0.2,
     worldBounds: { x0: -1000, z0: -1000, x1: 1000, z1: 1000 },
     imageWorldBounds: { x0: -5000, z0: -5000, x1: 5000, z1: 5000 },
-    airfields: [{ sx: 0.46, sy: 0.47, ex: 0.54, ey: 0.53, color: '#17FFFF' }],
-    airSpawns: [{ x: 0.5, y: 0.5, color: '#fa0000' }],
   }
   const svg = renderAt(
     -800,
@@ -207,8 +196,6 @@ test('настройки авиационной карты отключают п
     'data:image/png;base64,TACTICAL',
     'data:image/jpeg;base64,BACKGROUND',
     viewport,
-    false,
-    true,
     true,
     180_000,
     'air',
@@ -223,8 +210,6 @@ test('настройки авиационной карты отключают п
 
   assert.ok(svg.includes('data-map-role="air-background" x="0" y="0" width="1400" height="1400"'))
   assert.ok(!svg.includes('data-map-role="tactical-overlay"'))
-  assert.ok(!svg.includes('data-airfield='))
-  assert.ok(!svg.includes('data-air-spawn='))
   assert.ok(!svg.includes('06-battle-area'))
 })
 
@@ -239,8 +224,6 @@ test('the heatmap keeps the old layout and the new text labels', () => {
   assert.ok(svg.includes('died 2:00'))
   assert.ok(svg.includes('fill="#f2c811">AAA</text>'))
   assert.ok(svg.includes('>victory</text>'))
-  assert.ok(svg.includes('data-capture-zone="A"'))
-  assert.ok(svg.includes('data-team-spawn="0"'))
 })
 
 test('the raster map keeps the game\'s colours at both scales and is sharpened only at 2×', () => {
@@ -282,54 +265,7 @@ test('наземная heatmap предпочитает тактическую �
   assert.ok(!svg.includes('data-map-viewport='))
 })
 
-test('полный map.img обрезается и получает игровую координатную сетку', () => {
-  const viewport = {
-    x: 0.25,
-    y: 0.2,
-    width: 0.5,
-    height: 0.4,
-    gridStepX: 0.25,
-    gridStepY: 0.25,
-    gridStepMeters: 225,
-    captureZones: [{ letter: 'Z', x: 0.75, y: 0.25 }],
-    groundSpawns: [{ x: 0.1, y: 0.9 }],
-  }
-  const svg = renderAt(-800, 0, 1, null, 'data:image/jpeg;base64,AA==', viewport)
-
-  assert.ok(svg.includes('<clipPath id="fallback-map-viewport"><rect x="0" y="0" width="1400" height="1400"/></clipPath>'))
-  assert.ok(svg.includes('data-map-viewport="0.3 0.2 0.5 0.4"'))
-  assert.ok(svg.includes('x="-700" y="-700" width="2800" height="3500"'))
-  assert.ok(svg.includes('clip-path="url(#fallback-map-viewport)"'))
-  assert.ok(svg.includes('<g data-map-layer="05-coordinate-grid">'))
-  assert.ok(svg.includes('data-grid-column="1"'))
-  assert.ok(svg.includes('data-grid-row="a"'))
-  assert.ok(svg.includes('data-grid-scale="225"'))
-  assert.ok(svg.includes('<g data-capture-zone="Z" transform="translate(1050 350)">'))
-  assert.ok(svg.includes('<g data-team-spawn="0" transform="translate(140 1260)">'))
-})
-
-test('viewport работает без mission area и использует игровой шрифт значков', () => {
-  const viewport = {
-    x: 0.25,
-    y: 0.2,
-    width: 0.5,
-    height: 0.4,
-    gridStepX: 0.25,
-    gridStepY: 0.25,
-    gridStepMeters: 225,
-    captureZones: [{ letter: 'A', x: 0.5, y: 0.5 }],
-    groundSpawns: [{ x: 0.2, y: 0.2 }],
-  }
-  const svg = renderAt(-800, 0, 1, null, 'data:image/jpeg;base64,AA==', viewport, true, false)
-
-  assert.ok(svg.includes('x="-700" y="-700" width="2800" height="3500"'))
-  assert.ok(svg.includes('<g data-map-layer="05-coordinate-grid">'))
-  assert.ok(svg.includes('font-family="indicators"'))
-  assert.ok(svg.includes('>7</text>'))
-  assert.ok(svg.includes('>0</text>'))
-})
-
-test('готовый игровой скриншот сохраняет мировую привязку при отключённой новой прорисовке', () => {
+test('готовый игровой скриншот сохраняет мировую привязку', () => {
   const viewport: MapImageViewport = {
     x: 0.28163814544677734,
     y: 0.2985180616378784,
@@ -349,8 +285,6 @@ test('готовый игровой скриншот сохраняет миро
     null,
     'data:image/png;base64,AA==',
     viewport,
-    false,
-    false,
     false,
     60_000,
   )

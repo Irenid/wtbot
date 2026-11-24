@@ -5,7 +5,7 @@ import { writeFileAtomic } from '../atomic-file.js'
 import { config } from '../config.js'
 import { isLocale, type Locale } from '../i18n/index.js'
 import { mapConcurrent } from '../concurrency.js'
-import { getBattleWeaponIds, getScoutStages } from '../db/index.js'
+import { getBattleWeaponIds, getScoutStages, getSiteBattleSceneRevision } from '../db/index.js'
 import { stageAt } from '../clan-season.js'
 import { balanceLevelOfBr, ensureGameAirMap, ensureGameTacticalMaps, type GameAirMap, type GameTacticalMaps } from '../tactical-map/index.js'
 import {
@@ -22,11 +22,10 @@ import {
   ensureWeaponSeekers,
   loadLocalTacticalMap,
   loadMapBackground,
-  loadMapIconFontPath,
   type MissileSeeker,
 } from './battle-assets.js'
 import { fetchMissionInfo, type MissionInfo } from './mission-info.js'
-import { withUnlistedReplayParts, type ReplayResults, type WrplHeader } from './replay.js'
+import { planReplayPartDownloads, type ReplayResults, type WrplHeader } from './replay.js'
 import { ensureVehicleDict, promoteVehicleDictLoad } from './vehicles.js'
 import { ensureGameFonts, promoteGameFontLoad } from './wt-fonts.js'
 import {
@@ -80,20 +79,36 @@ export interface BuiltBattleMedia extends BattleMedia {
   summary: BattleEventSummary
 }
 
-/** One file per language: the media draws the catalog's text (src/i18n). */
-const cacheFile = (sessionIdHex: string, kind: BattleMediaKind, locale: Locale): string =>
-  path.join(CACHE_DIR, `${sessionIdHex}-${kind}.${locale}${kind === 'chat' ? '.txt' : '.png'}`)
+function mediaRevision(sessionId: string): string {
+  return getSiteBattleSceneRevision(sessionId)?.scene_revision ?? 'pending'
+}
 
-const highResCacheFile = (sessionIdHex: string, kind: BattleHeatmapKind, locale: Locale): string =>
-  path.join(CACHE_DIR, `${sessionIdHex}-${kind}@2x-${BATTLE_MEDIA_RENDER_VARIANT}.${locale}.png`)
+function mediaKey(sessionIdHex: string, revision: string): string {
+  return `${sessionIdHex}-media-r${revision}`
+}
+
+function cachedMediaKey(sessionIdHex: string): { sessionId: string; revision: string; key: string } | null {
+  if (!config.battleCacheEnabled || !/^[0-9a-f]{12,20}$/i.test(sessionIdHex)) return null
+  const sessionId = BigInt(`0x${sessionIdHex}`).toString(10)
+  const revision = mediaRevision(sessionId)
+  return { sessionId, revision, key: mediaKey(toSessionHex(sessionId), revision) }
+}
+
+/** One file per revision and language. */
+const cacheFile = (key: string, kind: BattleMediaKind, locale: Locale): string =>
+  path.join(CACHE_DIR, `${key}-${kind}.${locale}${kind === 'chat' ? '.txt' : '.png'}`)
+
+const highResCacheFile = (key: string, kind: BattleHeatmapKind, locale: Locale): string =>
+  path.join(CACHE_DIR, `${key}-${kind}@2x-${BATTLE_MEDIA_RENDER_VARIANT}.${locale}.png`)
 
 /** A cache hit without a synchronous read of a large PNG on the Discord event loop. */
 export async function cachedBattleMedia(sessionIdHex: string, kind: BattleMediaKind, locale: Locale): Promise<Buffer | null> {
-  if (!config.battleCacheEnabled) return null
-  if (!/^[0-9a-f]{12,20}$/i.test(sessionIdHex)) return null
-  const metadata = await cachedBattleMeta(sessionIdHex)
+  const source = cachedMediaKey(sessionIdHex)
+  if (!source) return null
+  const { sessionId, revision, key } = source
+  const metadata = await readCachedMeta(key)
   if (!metadata?.artifacts[locale]?.includes(kind)) return null
-  const file = cacheFile(sessionIdHex, kind, locale)
+  const file = cacheFile(key, kind, locale)
   try {
     const maxBytes = kind === 'chat' ? MAX_CHAT_BYTES : MAX_IMAGE_BYTES
     if ((await stat(file)).size > maxBytes) {
@@ -105,7 +120,7 @@ export async function cachedBattleMedia(sessionIdHex: string, kind: BattleMediaK
       await rm(file, { force: true }).catch(() => undefined)
       return null
     }
-    return data
+    return mediaRevision(sessionId) === revision ? data : null
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error
@@ -131,10 +146,11 @@ export async function cachedBattleHeatmap2x(
   kind: BattleHeatmapKind,
   locale: Locale,
 ): Promise<Buffer | null> {
-  if (!config.battleCacheEnabled) return null
-  if (!/^[0-9a-f]{12,20}$/i.test(sessionIdHex)) return null
-  if (!(await cachedBattleMeta(sessionIdHex))) return null
-  const file = highResCacheFile(sessionIdHex, kind, locale)
+  const source = cachedMediaKey(sessionIdHex)
+  if (!source) return null
+  const { sessionId, revision, key } = source
+  if (!(await readCachedMeta(key))) return null
+  const file = highResCacheFile(key, kind, locale)
   try {
     if ((await stat(file)).size > MAX_IMAGE_BYTES) {
       await rm(file, { force: true }).catch(() => undefined)
@@ -145,7 +161,7 @@ export async function cachedBattleHeatmap2x(
       await rm(file, { force: true }).catch(() => undefined)
       return null
     }
-    return data
+    return mediaRevision(sessionId) === revision ? data : null
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return null
     throw error
@@ -180,7 +196,8 @@ export async function cachedBattleHeatmap2x(
 // their lightness set against the ground under them (TACTICAL_MAP_VERSION 8).
 // 63: refreshed game 2.61.0.11 maps, vehicle silhouettes, names and clan-tag font.
 // 64: air heatmaps blend the detailed ground texture (TACTICAL_MAP_VERSION 9).
-const BATTLE_MEDIA_VERSION = 64
+// 65: artifacts are published under the revision that supplied their battle data.
+const BATTLE_MEDIA_VERSION = 66
 /** What the artifacts depend on beyond the version and their language: a changed heatmap option redraws them. */
 const BATTLE_MEDIA_RENDER_OPTIONS = JSON.stringify({ heatmap: config.heatmapOptions })
 const BATTLE_MEDIA_RENDER_VARIANT = createHash('sha256')
@@ -189,16 +206,22 @@ const BATTLE_MEDIA_RENDER_VARIANT = createHash('sha256')
   .slice(0, 12)
 
 export async function cachedBattleMeta(sessionIdHex: string): Promise<BattleMeta | null> {
-  if (!config.battleCacheEnabled) return null
-  if (!/^[0-9a-f]{12,20}$/i.test(sessionIdHex)) return null
-  const metadata = await readBattleMetaFile(sessionIdHex)
-  if (metadata) await touchBattleBundle(sessionIdHex)
+  const source = cachedMediaKey(sessionIdHex)
+  if (!source) return null
+  const { sessionId, revision, key } = source
+  const metadata = await readCachedMeta(key)
+  return mediaRevision(sessionId) === revision ? metadata : null
+}
+
+async function readCachedMeta(key: string): Promise<BattleMeta | null> {
+  const metadata = await readBattleMetaFile(key)
+  if (metadata) await touchBattleBundle(key)
   return metadata
 }
 
-async function readBattleMetaFile(sessionIdHex: string): Promise<BattleMeta | null> {
+async function readBattleMetaFile(key: string): Promise<BattleMeta | null> {
   try {
-    const parsed: unknown = JSON.parse(await readFile(path.join(CACHE_DIR, `${sessionIdHex}-meta.json`), 'utf8'))
+    const parsed: unknown = JSON.parse(await readFile(path.join(CACHE_DIR, `${key}-meta.json`), 'utf8'))
     if (
       parsed !== null &&
       typeof parsed === 'object' &&
@@ -243,6 +266,7 @@ export function publishedArtifacts(
 }
 
 interface MediaBuildState {
+  revision: string
   priority: WorkerPriority
   workerControls: Set<WorkerTaskControl>
 }
@@ -262,6 +286,23 @@ function releaseCacheSession(sessionIdHex: string): void {
   else activeCacheSessions.delete(sessionIdHex)
 }
 
+async function buildCurrentMedia<T>(sessionId: string, start: (revision: string) => Promise<T>): Promise<T> {
+  let revision = mediaRevision(sessionId)
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const result = await start(revision).then(
+      (value) => ({ ok: true as const, value }),
+      (error: unknown) => ({ ok: false as const, error }),
+    )
+    const current = mediaRevision(sessionId)
+    if (current === revision) {
+      if (!result.ok) throw result.error
+      return result.value
+    }
+    revision = current
+  }
+  throw new Error('The battle changed while its media was rendering')
+}
+
 /** Renders only the requested heatmap at 2×, without the battle's other media. */
 export function buildBattleHeatmap2x(
   sessionId: string,
@@ -273,20 +314,22 @@ export function buildBattleHeatmap2x(
   priority: WorkerPriority = 'interactive',
 ): Promise<Buffer> {
   const sessionHex = toSessionHex(sessionId)
-  const key = `${sessionHex}:${kind}:2:${locale}`
-  const running = inflightHeatmapBuilds.get(key)
-  if (running) {
-    promoteBuild(running.state, priority)
-    return running.promise
-  }
-  const state: MediaBuildState = { priority, workerControls: new Set() }
-  acquireCacheSession(sessionHex)
-  const build = doBuildBattleHeatmap2x(sessionId, partUrls, kind, meta, locale, realNames, state).finally(() => {
-    inflightHeatmapBuilds.delete(key)
-    releaseCacheSession(sessionHex)
+  return buildCurrentMedia(sessionId, (revision) => {
+    const key = `${mediaKey(sessionHex, revision)}:${kind}:2:${locale}`
+    const running = inflightHeatmapBuilds.get(key)
+    if (running) {
+      promoteBuild(running.state, priority)
+      return running.promise
+    }
+    const state: MediaBuildState = { revision, priority, workerControls: new Set() }
+    acquireCacheSession(sessionHex)
+    const build = doBuildBattleHeatmap2x(sessionId, partUrls, kind, meta, locale, realNames, state).finally(() => {
+      inflightHeatmapBuilds.delete(key)
+      releaseCacheSession(sessionHex)
+    })
+    inflightHeatmapBuilds.set(key, { promise: build, state })
+    return build
   })
-  inflightHeatmapBuilds.set(key, { promise: build, state })
-  return build
 }
 
 async function doBuildBattleHeatmap2x(
@@ -306,7 +349,7 @@ async function doBuildBattleHeatmap2x(
     battleGameMaps(source.missionSettings, source.header, 2, state),
     selection.mode === 'air' ? battleAirMap(source.missionSettings, source.header, state) : null,
   ])
-  const [dict, mission, gameFontFiles, seekers, mapIconFont] = await Promise.all([
+  const [dict, mission, gameFontFiles, seekers] = await Promise.all([
     ensureVehicleDict(state.priority),
     gameMaps
       ? Promise.resolve(gameMapMission(gameMaps))
@@ -315,9 +358,8 @@ async function doBuildBattleHeatmap2x(
         : Promise.resolve(null),
     ensureGameFonts(state.priority),
     ensureWeaponSeekers(source.weaponIds),
-    loadMapIconFontPath(),
   ])
-  const fontFiles = mapIconFont ? [...gameFontFiles, mapIconFont] : gameFontFiles
+  const fontFiles = gameFontFiles
   const tacticalMap = !gameMaps && mission?.area
     ? (await ensureTacticalMap(missionName) ?? await loadLocalTacticalMap(source.header.level))
     : null
@@ -355,7 +397,6 @@ async function doBuildBattleHeatmap2x(
         assets: {
           fontFiles,
           gameFont: gameFontFiles.length > 0,
-          mapIconFont: mapIconFont !== null,
           tacticalMap: wireTacticalMap,
           gameMaps: wireMaps,
           airMap,
@@ -375,10 +416,12 @@ async function doBuildBattleHeatmap2x(
   if (png.byteLength > MAX_IMAGE_BYTES) {
     throw new Error(`the HD map is too large: ${(png.byteLength / 1024 / 1024).toFixed(1)} MiB`)
   }
-  // The cache flag controls reuse; every render is saved regardless.
-  await mkdir(CACHE_DIR, { recursive: true })
-  await writeFileAtomic(highResCacheFile(source.header.sessionIdHex, kind, locale), png)
-  await enforceCacheCap(png.byteLength)
+  if (mediaRevision(sessionId) === state.revision) {
+    const key = mediaKey(source.header.sessionIdHex, state.revision)
+    await mkdir(CACHE_DIR, { recursive: true })
+    await writeFileAtomic(highResCacheFile(key, kind, locale), png)
+    await enforceCacheCap(png.byteLength)
+  }
   return png
 }
 
@@ -419,14 +462,17 @@ async function loadBattleRenderSource(
 
   const trackLoad = workerControlTracker(state)
   const replayPriority = (): 'live' | 'background' => state.priority === 'background' ? 'background' : 'live'
+  const plan = await planReplayPartDownloads(partUrls, { priority: replayPriority })
   const loaded = await loadBattleData(
-    await withUnlistedReplayParts(partUrls, { priority: replayPriority }),
+    plan.urls,
     realNames,
     meta,
     () => state.priority,
     undefined,
     (control) => trackLoad(control),
   ).finally(() => trackLoad(null))
+  if (loaded.header.sessionId !== sessionId) throw new Error('The downloaded replay belongs to a different session')
+  if (plan.tailProbeError && loaded.summary.finalPacket !== true) throw plan.tailProbeError
   const parseErrors = loaded.summary.errors
   if (parseErrors.length > 0) {
     console.warn(
@@ -524,20 +570,18 @@ async function loadBattleRenderAssets(
   const seekersPromise = needsHeatmap
     ? ensureWeaponSeekers(source.weaponIds)
     : Promise.resolve(new Map<string, MissileSeeker>())
-  const mapIconFontPromise = needsHeatmap ? loadMapIconFontPath() : Promise.resolve(null)
-  const [dict, mission, gameFontFiles, seekers, mapIconFont] = await Promise.all([
+  const [dict, mission, gameFontFiles, seekers] = await Promise.all([
     ensureVehicleDict(state.priority),
     missionPromise,
     gameFontsPromise,
     seekersPromise,
-    mapIconFontPromise,
   ])
-  const fontFiles = mapIconFont ? [...gameFontFiles, mapIconFont] : gameFontFiles
+  const fontFiles = gameFontFiles
   const tacticalMap = needsHeatmap && !gameMaps && mission?.area
     ? (await ensureTacticalMap(missionName) ?? await loadLocalTacticalMap(source.header.level))
     : null
   const fallbackMap = needsHeatmap ? await loadMapBackground(source.header.level) : null
-  return { dict, mission, gameFontFiles, fontFiles, seekers, mapIconFont, tacticalMap, gameMaps, airMap, fallbackMap }
+  return { dict, mission, gameFontFiles, fontFiles, seekers, tacticalMap, gameMaps, airMap, fallbackMap }
 }
 
 function mediaWorkerPayload(
@@ -573,7 +617,6 @@ function mediaWorkerPayload(
       assets: {
         fontFiles: assets.fontFiles,
         gameFont: assets.gameFontFiles.length > 0,
-        mapIconFont: assets.mapIconFont !== null,
         tacticalMap: wireTacticalMap,
         gameMaps: wireMaps,
         airMap: assets.airMap,
@@ -607,29 +650,32 @@ export function buildBattleMediaKind(
   priority: WorkerPriority = 'interactive',
 ): Promise<Buffer> {
   const sessionHex = toSessionHex(sessionId)
-  const runningBundle = inflightBuilds.get(`${sessionHex}:${locale}`)
-  if (runningBundle) {
-    promoteBuild(runningBundle.state, priority)
-    return runningBundle.promise.then((media) => {
-      const selected = selectBuiltMedia(media, kind)
-      return selected ?? buildBattleMediaKind(sessionId, partUrls, meta, kind, locale, realNames, priority)
-    })
-  }
+  return buildCurrentMedia(sessionId, (revision) => {
+    const artifactKey = mediaKey(sessionHex, revision)
+    const runningBundle = inflightBuilds.get(`${artifactKey}:${locale}`)
+    if (runningBundle) {
+      promoteBuild(runningBundle.state, priority)
+      return runningBundle.promise.then((media) => {
+        const selected = selectBuiltMedia(media, kind)
+        return selected ?? buildBattleMediaKind(sessionId, partUrls, meta, kind, locale, realNames, priority)
+      })
+    }
 
-  const key = `${sessionHex}:${kind}:1:${locale}`
-  const running = inflightMediaKindBuilds.get(key)
-  if (running) {
-    promoteBuild(running.state, priority)
-    return running.promise
-  }
-  const state: MediaBuildState = { priority, workerControls: new Set() }
-  acquireCacheSession(sessionHex)
-  const build = doBuildBattleMediaKind(sessionId, partUrls, meta, kind, locale, realNames, state).finally(() => {
-    inflightMediaKindBuilds.delete(key)
-    releaseCacheSession(sessionHex)
+    const key = `${artifactKey}:${kind}:1:${locale}`
+    const running = inflightMediaKindBuilds.get(key)
+    if (running) {
+      promoteBuild(running.state, priority)
+      return running.promise
+    }
+    const state: MediaBuildState = { revision, priority, workerControls: new Set() }
+    acquireCacheSession(sessionHex)
+    const build = doBuildBattleMediaKind(sessionId, partUrls, meta, kind, locale, realNames, state).finally(() => {
+      inflightMediaKindBuilds.delete(key)
+      releaseCacheSession(sessionHex)
+    })
+    inflightMediaKindBuilds.set(key, { promise: build, state })
+    return build
   })
-  inflightMediaKindBuilds.set(key, { promise: build, state })
-  return build
 }
 
 async function doBuildBattleMediaKind(
@@ -677,7 +723,8 @@ async function doBuildBattleMediaKind(
   }
   const summary = { ...rendered.summary, errors: source.parseErrors }
   await publishBattleArtifacts(
-    source.header.sessionIdHex,
+    source.header,
+    state.revision,
     [{ kind, data: media }],
     buildBattleMeta(summary, assets.dict),
     locale,
@@ -695,20 +742,22 @@ export function buildBattleMedia(
   priority: WorkerPriority = 'interactive',
 ): Promise<BuiltBattleMedia> {
   const sessionHex = toSessionHex(sessionId)
-  const key = `${sessionHex}:${locale}`
-  const running = inflightBuilds.get(key)
-  if (running) {
-    promoteBuild(running.state, priority)
-    return running.promise
-  }
-  const state: MediaBuildState = { priority, workerControls: new Set() }
-  acquireCacheSession(sessionHex)
-  const build = doBuildBattleMedia(sessionId, partUrls, meta, locale, realNames, state).finally(() => {
-    inflightBuilds.delete(key)
-    releaseCacheSession(sessionHex)
+  return buildCurrentMedia(sessionId, (revision) => {
+    const key = `${mediaKey(sessionHex, revision)}:${locale}`
+    const running = inflightBuilds.get(key)
+    if (running) {
+      promoteBuild(running.state, priority)
+      return running.promise
+    }
+    const state: MediaBuildState = { revision, priority, workerControls: new Set() }
+    acquireCacheSession(sessionHex)
+    const build = doBuildBattleMedia(sessionId, partUrls, meta, locale, realNames, state).finally(() => {
+      inflightBuilds.delete(key)
+      releaseCacheSession(sessionHex)
+    })
+    inflightBuilds.set(key, { promise: build, state })
+    return build
   })
-  inflightBuilds.set(key, { promise: build, state })
-  return build
 }
 
 async function doBuildBattleMedia(
@@ -766,7 +815,8 @@ async function doBuildBattleMedia(
     )
   }
   await publishBattleArtifacts(
-    header.sessionIdHex,
+    header,
+    state.revision,
     artifacts,
     buildBattleMeta(summary, assets.dict),
     locale,
@@ -802,17 +852,20 @@ interface BattleArtifact {
 const artifactPublishLocks = new Map<string, Promise<number>>()
 
 async function publishBattleArtifacts(
-  sessionIdHex: string,
+  battle: Pick<WrplHeader, 'sessionId' | 'sessionIdHex'>,
+  revision: string,
   artifacts: BattleArtifact[],
   metadata: BattleMeta,
   locale: Locale,
   replaceArtifacts = false,
 ): Promise<void> {
-  const previous = artifactPublishLocks.get(sessionIdHex) ?? Promise.resolve()
+  const key = mediaKey(battle.sessionIdHex, revision)
+  const previous = artifactPublishLocks.get(key) ?? Promise.resolve()
   const publish = previous.catch(() => undefined).then(async () => {
+    if (mediaRevision(battle.sessionId) !== revision) return 0
     await mkdir(CACHE_DIR, { recursive: true })
-    const metaFile = path.join(CACHE_DIR, `${sessionIdHex}-meta.json`)
-    const existing = await readBattleMetaFile(sessionIdHex)
+    const metaFile = path.join(CACHE_DIR, `${key}-meta.json`)
+    const existing = await readBattleMetaFile(key)
     const publishedMeta: BattleMeta = {
       ...metadata,
       artifacts: publishedArtifacts(existing?.artifacts, locale, artifacts.map((artifact) => artifact.kind), replaceArtifacts),
@@ -822,7 +875,7 @@ async function publishBattleArtifacts(
     // file is published atomically on its own, then the marker lists it.
     if (replaceArtifacts) await rm(metaFile, { force: true })
     await Promise.all(
-      artifacts.map((artifact) => writeFileAtomic(cacheFile(sessionIdHex, artifact.kind, locale), artifact.data)),
+      artifacts.map((artifact) => writeFileAtomic(cacheFile(key, artifact.kind, locale), artifact.data)),
     )
     const serializedMeta = JSON.stringify(publishedMeta)
     await writeFileAtomic(metaFile, serializedMeta)
@@ -833,12 +886,12 @@ async function publishBattleArtifacts(
       Buffer.byteLength(serializedMeta, 'utf8'),
     )
   })
-  artifactPublishLocks.set(sessionIdHex, publish)
+  artifactPublishLocks.set(key, publish)
   let writtenUpperBound = 0
   try {
     writtenUpperBound = await publish
   } finally {
-    if (artifactPublishLocks.get(sessionIdHex) === publish) artifactPublishLocks.delete(sessionIdHex)
+    if (artifactPublishLocks.get(key) === publish) artifactPublishLocks.delete(key)
   }
   await enforceCacheCap(writtenUpperBound)
 }
@@ -857,7 +910,7 @@ let cacheCapTail = Promise.resolve()
  * кэш иначе отдавал бы картинки, построенные по прежним событиям, — версия
  * кэша у них та же.
  */
-export async function dropBattleArtifacts(sessionIdHex: string): Promise<void> {
+export async function dropBattleArtifacts(sessionIdHex: string, preserveCurrentRevision = false): Promise<void> {
   const hex = sessionIdHex.toLowerCase()
   if (!/^[0-9a-f]{12,20}$/.test(hex)) return
   let names: string[]
@@ -867,8 +920,13 @@ export async function dropBattleArtifacts(sessionIdHex: string): Promise<void> {
     if ((error as NodeJS.ErrnoException).code === 'ENOENT') return
     throw error
   }
+  const keepRevision = preserveCurrentRevision ? mediaRevision(BigInt(`0x${hex}`).toString(10)) : undefined
   const owned = names.filter((name) => {
     const lower = name.toLowerCase()
+    if (keepRevision !== undefined) {
+      if (lower.startsWith(`${mediaKey(hex, keepRevision)}-`)) return false
+      if (lower.startsWith(`${hex}-scene-v`) && (lower.includes(`-r${keepRevision}.`) || lower.includes(`-r${keepRevision}-`))) return false
+    }
     return lower.startsWith(`${hex}-`) || lower === `${hex}.png`
   })
   await Promise.all(owned.map((name) => rm(path.join(CACHE_DIR, name), { force: true })))
@@ -958,15 +1016,15 @@ async function doEnforceCacheCap(): Promise<number | null> {
         if (!unchanged || (bundle.session && activeCacheSessions.has(bundle.session))) continue
         // Commit marker удаляется первым: читатель увидит cache miss, а не
         // частично вытесненное поколение PNG/TXT.
-        const marker = bundle.files.find((file) => file.path.endsWith('-meta.json'))
-        if (marker) await rm(marker.path, { force: true })
-        await Promise.all(
-          bundle.files.filter((file) => file !== marker).map((file) => rm(file.path, { force: true })),
-        )
+        const markers = bundle.files.filter((file) => file.path.endsWith('-meta.json'))
+        await Promise.all(markers.map(async (marker) => {
+          await rm(marker.path, { force: true })
+          cacheLastTouchedAt.delete(path.basename(marker.path, '-meta.json'))
+        }))
+        await Promise.all(bundle.files.filter((file) => !markers.includes(file)).map((file) => rm(file.path, { force: true })))
         total -= bundle.size
         removedFiles += bundle.files.length
         removedBundles++
-        if (bundle.session) cacheLastTouchedAt.delete(bundle.session)
       } catch {
         // Гонка очистки/чтения не должна ломать готовый ответ Discord.
       }
@@ -985,26 +1043,26 @@ async function doEnforceCacheCap(): Promise<number | null> {
   }
 }
 
-async function touchBattleBundle(sessionIdHex: string): Promise<void> {
+async function touchBattleBundle(key: string): Promise<void> {
   const now = Date.now()
-  const previous = cacheLastTouchedAt.get(sessionIdHex)
+  const previous = cacheLastTouchedAt.get(key)
   if (previous !== undefined && now - previous < CACHE_TOUCH_INTERVAL_MS) return
 
   // meta.json — commit marker и единый LRU timestamp всего bundle. Запись в Map
   // выполняется до await, чтобы одновременные cache hits коалесцировались.
-  cacheLastTouchedAt.delete(sessionIdHex)
-  cacheLastTouchedAt.set(sessionIdHex, now)
+  cacheLastTouchedAt.delete(key)
+  cacheLastTouchedAt.set(key, now)
   if (cacheLastTouchedAt.size > MAX_TRACKED_CACHE_TOUCHES) {
     const oldest = cacheLastTouchedAt.keys().next().value
     if (oldest !== undefined) cacheLastTouchedAt.delete(oldest)
   }
 
-  const marker = path.join(CACHE_DIR, `${sessionIdHex}-meta.json`)
+  const marker = path.join(CACHE_DIR, `${key}-meta.json`)
   const time = new Date(now)
   try {
     await utimes(marker, time, time)
   } catch {
-    if (cacheLastTouchedAt.get(sessionIdHex) === now) cacheLastTouchedAt.delete(sessionIdHex)
+    if (cacheLastTouchedAt.get(key) === now) cacheLastTouchedAt.delete(key)
   }
 }
 

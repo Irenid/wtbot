@@ -143,9 +143,8 @@ async function airMapImage(airMap: WireAirMap, scene: PreparedHeatmapScene, team
 
 interface HeatmapBackground {
   scene: PreparedHeatmapScene
-  /** The level map captured from port 8111 and its overlays: none under the game's air map. */
+  /** The level map captured from port 8111: none under the game's air map. */
   fallbackMap: string | null
-  svgViewport: MapImageViewport | undefined
   /** The game's air map in a roster's perspective, drawn once per perspective; null on the ground and without one. */
   airMap(rosterIndex: number): Promise<AirMapImage | null>
 }
@@ -173,13 +172,12 @@ async function prepareHeatmapBackground(
       if (!image) drawn.set(team, (image = airMapImage(spec, scene, team, scale, inset)))
       return image
     }
-    if (await draw(heatmapInput.teamIndex ?? 0)) return { scene, fallbackMap: null, svgViewport: undefined, airMap: draw }
+    if (await draw(heatmapInput.teamIndex ?? 0)) return { scene, fallbackMap: null, airMap: draw }
   }
   const viewport = assets.fallbackMap?.viewport
   return {
     scene: prepareHeatmapScene(heatmapInput, maps.any, viewport),
     fallbackMap: assets.fallbackMap ? dataUri(assets.fallbackMap.mime, assets.fallbackMap.data) : null,
-    svgViewport: viewport,
     airMap: async () => null,
   }
 }
@@ -337,8 +335,6 @@ async function renderHeatmap(input: HeatmapRenderInput): Promise<{ value: ArrayB
     gameFont,
     maps.forRoster(background.scene, input.teamIndex ?? 0),
     background.fallbackMap,
-    background.svgViewport,
-    input.assets.mapIconFont,
     undefined,
     background.scene,
   )
@@ -1090,8 +1086,6 @@ async function renderMedia(input: MediaRenderInput): Promise<{
         gameFont,
         maps.forRoster(scene, teamIndex ?? 0),
         background.fallbackMap,
-        background.svgViewport,
-        input.assets.mapIconFont,
         undefined,
         scene,
       )
@@ -1197,8 +1191,6 @@ async function renderMediaKind(input: MediaKindRenderInput): Promise<{
       gameFont,
       maps?.forRoster(background.scene, selection.teamIndex ?? 0) ?? null,
       background.fallbackMap,
-      background.svgViewport,
-      input.assets.mapIconFont,
       undefined,
       background.scene,
     )

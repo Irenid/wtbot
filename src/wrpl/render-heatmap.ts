@@ -50,10 +50,6 @@ const MAP_W = HEATMAP_MAP_SIZE
 /** The information panel's width, right of the map. */
 const PANEL_W = 480
 
-const TEAM_SPAWN_COLORS = ['#17e6ec', '#fa2028'] as const
-/** Временный переключатель точного crop/grid из capture:map. */
-const CAPTURED_MAP_RENDERING_ENABLED = false
-
 const FONTS = `Segoe UI, Segoe UI Symbol, Microsoft YaHei, Malgun Gothic, Yu Gothic UI, Arial, sans-serif`
 
 export interface HeatmapInput {
@@ -427,6 +423,13 @@ export function prepareHeatmapScene(
   const teamSpawns = playersByTeam.map((players) => teamSpawn(players, cx, cz, half))
   const clanUavsByTeam: [ClanUav[], ClanUav[]] = [[], []]
   if (mode === 'ground') {
+    const confirmedOwners = new Map<number, string>()
+    for (const event of events.telemetry?.tactics.unitLifecycle ?? []) {
+      const { entityId, userId, owner } = event.unit
+      if (event.kind === 'created' && owner === 'support' && entityId !== undefined && userId) {
+        confirmedOwners.set(entityId, userId)
+      }
+    }
     const anonymousUavs = events.units.filter((unit) =>
       unit.source === 'air' &&
       unit.userId === '' &&
@@ -435,6 +438,12 @@ export function prepareHeatmapScene(
     )
     for (const team of [0, 1] as const) {
       for (const unit of anonymousUavs) {
+        const confirmedId = unit.entityId === undefined ? undefined : confirmedOwners.get(unit.entityId)
+        if (confirmedId) {
+          const player = playersByTeam[team].find(player => player.userId === confirmedId)
+          if (player) clanUavsByTeam[team].push({ unit, owner: player })
+          continue
+        }
         const start = unit.path[0]!
         let owner: { player: PlayerPaths; distance: number } | null = null
         for (const player of playersByTeam[team]) {
@@ -494,8 +503,6 @@ export function buildHeatmapSvg(
   tacticalMap: string | null = null,
   fallbackMap: string | null = null,
   fallbackMapViewport?: MapImageViewport,
-  mapIconFont = false,
-  capturedMapRendering = CAPTURED_MAP_RENDERING_ENABLED,
   preparedScene?: PreparedHeatmapScene,
 ): string {
   const { events, dict, mission, mode, seekers, teamIndex } = input
@@ -539,12 +546,6 @@ export function buildHeatmapSvg(
     ? (clanUavsByTeam[teamIndex] ?? [])
     : []
   const renderScale = input.renderScale ?? 1
-  // Координатная привязка нужна и для готового игрового скриншота. Отключатель ниже
-  // убирает только повторную обрезку, сетку и значки новой прорисовки.
-  if (!capturedMapRendering) {
-    fallbackMapViewport = undefined
-    mapIconFont = false
-  }
 
   const W = MAP_W + PANEL_W
   const H = MAP_W
@@ -576,7 +577,6 @@ export function buildHeatmapSvg(
   const mapImageAttrs = renderScale === 2 ? ` image-rendering="optimizeQuality" filter="url(#map-sharpen)"` : ''
   pushMapLayer(1, 'base', [`<rect width="${MAP_W}" height="${MAP_W}" fill="#3c4034"/>`])
   const mapImages: string[] = []
-  const airMapObjects: string[] = []
   const gameAirMap = mode === 'air' ? input.airMap ?? null : null
   const airRect = gameAirMap?.rect ?? (fallbackMap ? fallbackImageWorldBounds : undefined)
   const airBackground = mode === 'air' && airRect
@@ -596,70 +596,17 @@ export function buildHeatmapSvg(
         `<image data-map-role="tactical-overlay" x="${r1(tacticalX)}" y="${r1(tacticalY)}" width="${r1(px(a.x1) - tacticalX)}" height="${r1(pz(a.z0) - tacticalY)}" preserveAspectRatio="none"${mapImageAttrs} href="${tacticalMap}"/>`,
       )
     }
-    // The game's air map draws its own airfields and air spawns.
-    if (capturedMapRendering && !gameAirMap) {
-      for (const [index, airfield] of (
-        heatmapOptions.airShowAirfields ? (fallbackMapViewport?.airfields ?? []) : []
-      ).entries()) {
-        const x1 = imageX + airfield.sx * imageWidth
-        const y1 = imageY + airfield.sy * imageHeight
-        const x2 = imageX + airfield.ex * imageWidth
-        const y2 = imageY + airfield.ey * imageHeight
-        airMapObjects.push(
-          `<g data-airfield="${index}">` +
-            `<line x1="${r1(x1)}" y1="${r1(y1)}" x2="${r1(x2)}" y2="${r1(y2)}" stroke="#10130d" stroke-opacity="0.8" stroke-width="8" stroke-linecap="round"/>` +
-            `<line x1="${r1(x1)}" y1="${r1(y1)}" x2="${r1(x2)}" y2="${r1(y2)}" stroke="${airfield.color}" stroke-opacity="0.82" stroke-width="4" stroke-linecap="round"/>` +
-          `</g>`,
-        )
-      }
-      for (const [index, spawn] of (
-        heatmapOptions.airShowSpawns ? (fallbackMapViewport?.airSpawns ?? []) : []
-      ).entries()) {
-        const x = imageX + spawn.x * imageWidth
-        const y = imageY + spawn.y * imageHeight
-        airMapObjects.push(
-          `<g data-air-spawn="${index}" transform="translate(${r1(x)} ${r1(y)})">` +
-            `<circle r="11" fill="#10130d" fill-opacity="0.84" stroke="${spawn.color}" stroke-width="2"/>` +
-            `<path d="M0 -7L2 -2L8 1L2 2L1 7L-1 7L-2 2L-8 1L-2 -2Z" fill="${spawn.color}"/>` +
-          `</g>`,
-        )
-      }
-    }
   } else {
     const mapImage = tacticalMap ?? fallbackMap
-    const mapViewport = tacticalMap ? undefined : fallbackMapViewport
-    if (mapImage && (mission?.area || mapViewport)) {
-      const a = mission?.area
-      const ix = mapViewport ? 0 : px(a!.x0)
-      const iy = mapViewport ? 0 : pz(a!.z1)
-      const iw = mapViewport ? MAP_W : px(a!.x1) - ix
-      const ih = mapViewport ? MAP_W : pz(a!.z0) - iy
-      if (mapViewport) {
-        const crop = mapViewport
-        const imageX = ix - (crop.x / crop.width) * iw
-        const imageY = iy - (crop.y / crop.height) * ih
-        const imageWidth = iw / crop.width
-        const imageHeight = ih / crop.height
-        mapImages.push(
-          `<defs><clipPath id="fallback-map-viewport"><rect x="${r1(ix)}" y="${r1(iy)}" width="${r1(iw)}" height="${r1(ih)}"/></clipPath></defs>`,
-          `<image data-map-viewport="${r1(crop.x)} ${r1(crop.y)} ${r1(crop.width)} ${r1(crop.height)}" x="${r1(imageX)}" y="${r1(imageY)}" width="${r1(imageWidth)}" height="${r1(imageHeight)}" preserveAspectRatio="none" clip-path="url(#fallback-map-viewport)"${mapImageAttrs} href="${mapImage}"/>`,
-        )
-      } else {
-        mapImages.push(
-          `<image x="${r1(ix)}" y="${r1(iy)}" width="${r1(iw)}" height="${r1(ih)}" preserveAspectRatio="none"${mapImageAttrs} href="${mapImage}"/>`,
-        )
-      }
-      if (mapViewport?.gridStepX && mapViewport.gridStepY) {
-        pushMapLayer(5, 'coordinate-grid', coordinateGrid(
-          ix,
-          iy,
-          iw,
-          ih,
-          mapViewport.gridStepX,
-          mapViewport.gridStepY,
-          mapViewport.gridStepMeters,
-        ))
-      }
+    if (mapImage && mission?.area) {
+      const a = mission.area
+      const ix = px(a.x0)
+      const iy = pz(a.z1)
+      const iw = px(a.x1) - ix
+      const ih = pz(a.z0) - iy
+      mapImages.push(
+        `<image x="${r1(ix)}" y="${r1(iy)}" width="${r1(iw)}" height="${r1(ih)}" preserveAspectRatio="none"${mapImageAttrs} href="${mapImage}"/>`,
+      )
     } else if (mapImage) {
       mapImages.push(
         `<image x="0" y="0" width="${MAP_W}" height="${MAP_W}" preserveAspectRatio="xMidYMid slice"${mapImageAttrs} href="${mapImage}"/>`,
@@ -667,7 +614,6 @@ export function buildHeatmapSvg(
     }
   }
   pushMapLayer(2, 'map-image', mapImages)
-  pushMapLayer(5, 'air-objects', airMapObjects)
   if (mapImages.length === 0) {
     // подложка с сеткой
     const fallbackGrid = [`<rect width="${MAP_W}" height="${MAP_W}" fill="#41453a"/>`]
@@ -693,45 +639,11 @@ export function buildHeatmapSvg(
     ])
   }
 
-  const hasReplayZoneFallback =
-    events.zones.length > 0 && !fallbackMapViewport?.captureZones?.length && !mission?.zones?.length
-  if (mode === 'ground' && capturedMapRendering && (!tacticalMap || hasReplayZoneFallback)) {
-    const captureZones = fallbackMapViewport?.captureZones?.length
-      ? fallbackMapViewport.captureZones.map((zone) =>
-          captureZoneMarker(zone.x * MAP_W, zone.y * MAP_W, zone.letter, mapIconFont))
-      : mission?.zones?.length
-        ? mission.zones.map((zone) => captureZoneMarker(px(zone.x), pz(zone.z), zone.letter, mapIconFont))
-        : events.zones.map((zone, index) =>
-            captureZoneMarker(px(zone.x), pz(zone.z), String.fromCharCode(65 + index), mapIconFont),
-          )
-    pushMapLayer(7, 'capture-zones', captureZones)
-  }
-
   // По началам всех жизней находим один или два спавна команды. Подпись остаётся
   // нижним слоем, но выбирает свободную сторону спавна без видимых маршрутов.
   const visibleRouteSegments: PixelSegment[] = players.flatMap(
     (player) => visibleSegmentsByPlayer.get(player) ?? [],
   )
-  if (mode === 'ground' && capturedMapRendering) {
-    const spawnMarkers = !tacticalMap && fallbackMapViewport?.groundSpawns?.length
-      ? fallbackMapViewport.groundSpawns.map((spawn) => {
-          const x = spawn.x * MAP_W
-          const y = spawn.y * MAP_W
-          const nearestTeam = teamSpawnClustersByTeam
-            .map((clusters, ti) => ({
-              ti,
-              distance: clusters.length === 0 ? Infinity : Math.min(...clusters.map((cluster) =>
-                Math.hypot(px(cluster.x) - x, pz(cluster.z) - y),
-              )),
-            }))
-            .sort((a, b) => a.distance - b.distance)[0]?.ti ?? 0
-          return teamSpawnMarker(x, y, nearestTeam, mapIconFont)
-        })
-      : teamSpawnClustersByTeam.flatMap((spawns, ti) =>
-          spawns.map((spawn) => teamSpawnMarker(px(spawn.x), pz(spawn.z), ti, mapIconFont)),
-        )
-    pushMapLayer(8, 'team-spawns', spawnMarkers)
-  }
   const occupiedSpawnLabels: PixelBox[] = []
   const spawnLabels: string[] = []
   for (const ti of [0, 1]) {
@@ -1262,81 +1174,6 @@ const r1 = (v: number): string => (Math.round(v * 10) / 10).toString()
 
 function esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;')
-}
-
-/** Координатная сетка игровой тактической карты с цифрами сверху и буквами слева. */
-function coordinateGrid(
-  x: number,
-  y: number,
-  width: number,
-  height: number,
-  stepX: number,
-  stepY: number,
-  stepMeters?: number,
-): string[] {
-  const parts: string[] = []
-  const cellWidth = width * stepX
-  const cellHeight = height * stepY
-  const lineAttrs = 'stroke="#10130d" stroke-opacity="0.58" stroke-width="1.6"'
-  const labelAttrs = `font-family="${FONTS}" font-size="22" fill="#0b0d0a" stroke="#ded7aa" stroke-opacity="0.32" stroke-width="2.2" paint-order="stroke" text-anchor="middle"`
-  for (let offset = 0; offset <= width + 0.1; offset += cellWidth) {
-    const gx = Math.min(x + offset, x + width)
-    parts.push(`<line data-grid-line="vertical" x1="${r1(gx)}" y1="${r1(y)}" x2="${r1(gx)}" y2="${r1(y + height)}" ${lineAttrs}/>`)
-  }
-  for (let offset = 0; offset <= height + 0.1; offset += cellHeight) {
-    const gy = Math.min(y + offset, y + height)
-    parts.push(`<line data-grid-line="horizontal" x1="${r1(x)}" y1="${r1(gy)}" x2="${r1(x + width)}" y2="${r1(gy)}" ${lineAttrs}/>`)
-  }
-  for (let offset = 0, column = 1; offset < width; offset += cellWidth, column++) {
-    const center = x + offset + cellWidth / 2
-    if (center > x + width) break
-    parts.push(`<text data-grid-column="${column}" x="${r1(center)}" y="${r1(y + 28)}" ${labelAttrs}>${column}</text>`)
-  }
-  for (let offset = 0, row = 0; offset < height && row < 26; offset += cellHeight, row++) {
-    const center = y + offset + cellHeight / 2
-    if (center > y + height - 12) break
-    const label = String.fromCharCode(97 + row)
-    parts.push(`<text data-grid-row="${label}" x="${r1(x + 16)}" y="${r1(center + 7)}" ${labelAttrs}>${label}</text>`)
-  }
-  if (stepMeters) {
-    const barRight = x + width - 8
-    const barLeft = barRight - cellWidth
-    const barY = y + height - 7
-    parts.push(
-      `<line data-grid-scale="${r1(stepMeters)}" x1="${r1(barLeft)}" y1="${r1(barY)}" x2="${r1(barRight)}" y2="${r1(barY)}" stroke="#0b0d0a" stroke-width="4"/>`,
-      `<text x="${r1((barLeft + barRight) / 2)}" y="${r1(barY - 10)}" ${labelAttrs}>${r1(stepMeters)} m</text>`,
-    )
-  }
-  return parts
-}
-
-/** Белый ромб точки захвата, как на игровой тактической карте. */
-function captureZoneMarker(x: number, y: number, letter: string, mapIconFont: boolean): string {
-  const diamond = mapIconFont
-    ? `<text y="17" font-family="indicators" font-size="55" fill="#f4f6f8" stroke="#252b31" stroke-width="2.2" paint-order="stroke" text-anchor="middle">7</text>`
-    : `<rect x="-14" y="-14" width="28" height="28" rx="2" transform="rotate(45)" fill="#f4f6f8" stroke="#252b31" stroke-width="2.2"/>`
-  return `<g data-capture-zone="${esc(letter)}" transform="translate(${r1(x)} ${r1(y)})">` +
-    diamond +
-    `<text y="7" font-family="${FONTS}" font-size="21" font-weight="800" fill="#171b20" text-anchor="middle">${esc(letter)}</text>` +
-    `</g>`
-}
-
-/** Танковый спавн команды; первая команда получает игровые жёлтые уголки. */
-function teamSpawnMarker(x: number, y: number, teamIndex: number, mapIconFont: boolean): string {
-  const color = TEAM_SPAWN_COLORS[Math.min(teamIndex, 1)]!
-  const brackets = teamIndex === 0
-    ? `<path d="M-31-18V-29H-18M18-29H31V-18M31 18V29H18M-18 29H-31V18" fill="none" stroke="#f4ef16" stroke-width="6" stroke-linecap="square"/>`
-    : ''
-  const icon = mapIconFont
-    ? `<text y="18" font-family="indicators" font-size="88" fill="${color}" stroke="#10130d" stroke-width="5" paint-order="stroke" text-anchor="middle">0</text>` +
-      `<text y="18" font-family="indicators" font-size="88" fill="${color}" stroke="#f4f6f8" stroke-width="1.3" paint-order="stroke" text-anchor="middle">0</text>`
-    : `<path d="M-27 3L-22-9H-10L-7-15H8L12-9H23L28-2L23 10H-22Z" fill="#10130d" fill-opacity="0.72" stroke="#10130d" stroke-width="5" stroke-linejoin="round"/>` +
-      `<path d="M-27 3L-22-9H-10L-7-15H8L12-9H23L28-2L23 10H-22Z" fill="${color}" stroke="#f4f6f8" stroke-width="1.4" stroke-linejoin="round"/>` +
-      `<path d="M-11-9H12M-3-15L17-19" stroke="${color}" stroke-width="4" stroke-linecap="round"/>`
-  return `<g data-team-spawn="${teamIndex}" transform="translate(${r1(x)} ${r1(y)})">` +
-    brackets +
-    icon +
-    `</g>`
 }
 
 function trimTo(s: string, n: number): string {

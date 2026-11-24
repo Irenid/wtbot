@@ -9,6 +9,7 @@ import {
   CLAN_FULL_CRAWL_KEY,
   closeDb,
   getClanSeasonContext,
+  getSiteBattleSceneRevision,
   initDb,
   recordParseResult,
   saveBattle,
@@ -131,16 +132,17 @@ function aggregateTotals(battles: number, victories: number) {
 async function main(): Promise<void> {
   initDb(':memory:')
   const nowSec = Math.floor(Date.now() / 1_000)
-  // A stage's cap plays from 14:00 UTC of its first day (STAGE_SWITCH_DELAY_SEC); the season keeps UTC days.
+  // Recommendations switch at the last preceding window close. The season keeps UTC days.
   const seasonAt = (iso: string) => getClanSeasonContext(Date.parse(iso) / 1_000)
   const seasonFirstNight = seasonAt('2026-07-01T03:00:00Z')
   assert.equal(seasonFirstNight.season?.active, true)
-  assert.equal(seasonFirstNight.currentStage, null)
+  assert.equal(seasonFirstNight.currentStage?.maxBr, 14.7)
   assert.equal(seasonAt('2026-07-01T14:00:00Z').currentStage?.maxBr, 14.7)
   assert.equal(seasonAt('2026-07-22T03:00:00Z').currentStage?.week, 3)
-  const seasonAtFourthWeek = seasonAt('2026-07-22T15:00:00Z')
+  const seasonAtFourthWeek = seasonAt('2026-07-22T07:00:00Z')
   assert.equal(seasonAtFourthWeek.currentStage?.week, 4)
   assert.equal(seasonAtFourthWeek.currentStage?.maxBr, 9.7)
+  assert.equal(seasonAtFourthWeek.currentStage?.recommendedFrom, Date.parse('2026-07-22T07:00:00Z') / 1_000)
   const seasonAtEnd = seasonAt('2026-09-01T00:00:00Z')
   assert.equal(seasonAtEnd.currentStage, null)
   assert.equal(seasonAtEnd.season?.active, false)
@@ -394,7 +396,7 @@ async function main(): Promise<void> {
       'ссылка только на клан, который есть на сайте')
     assert.equal(account?.ranks[0]?.place, 3_778)
 
-    // Source order (AGENTS.md §8): Gaijin's companion first, fresh before stale.
+    // Source order (src/web/AGENTS.md): Gaijin's companion first, fresh before stale.
     const ordered = savePlayerIdentity({
       wtUserId: '511',
       canonicalNick: 'PilotOrder',
@@ -815,7 +817,7 @@ async function main(): Promise<void> {
       (vehicles.json() as { vehicles: Record<string, { name: string }> }).vehicles['test_tank']?.name,
       'Test Tank',
     )
-    assert.match(vehicles.headers['cache-control'] ?? '', /max-age=86400/)
+    assert.match(vehicles.headers['cache-control'] ?? '', /no-cache/)
 
     // --- Сцена боя для плеера ---
     const scene = await app.inject({ method: 'GET', url: '/api/battles/100200304/scene' })
@@ -860,9 +862,6 @@ async function main(): Promise<void> {
     const dashboard = await app.inject({ method: 'GET', url: DASHBOARD_PATH })
     assert.equal(dashboard.statusCode, 200)
     assert.match(dashboard.body, /\/api\/dashboard/)
-    const legacy = await app.inject({ method: 'GET', url: '/app/players/12345?days=30' })
-    assert.equal(legacy.statusCode, 301)
-    assert.equal(legacy.headers['location'], '/players/12345?days=30')
     const unknownApi = await app.inject({ method: 'GET', url: '/api/nope' })
     assert.equal(unknownApi.statusCode, 404)
     assert.equal((unknownApi.json() as { code: string }).code, 'NOT_FOUND')
@@ -1194,9 +1193,11 @@ async function main(): Promise<void> {
 
     console.log('[site-api-smoke] OK: поиск, профили, история, кланы, бои, сцена, словарь, SPA и rate limit')
   } finally {
-    // The scene cache goes to the real data/battles: remove the fixture's file.
-    const sceneHex = BigInt('100200304').toString(16).padStart(16, '0')
-    await rm(`./data/battles/${sceneHex}-scene-v${BATTLE_SCENE_VERSION}.json.gz`, { force: true }).catch(() => undefined)
+    const fixture = getSiteBattleSceneRevision('100200304')
+    if (fixture) {
+      const base = `./data/battles/${fixture.session_hex}-scene-v${BATTLE_SCENE_VERSION}-r${fixture.scene_revision}`
+      await Promise.all(['.json.gz', '-air.json'].map((suffix) => rm(base + suffix, { force: true }).catch(() => undefined)))
+    }
     await app.close()
     await closeWorkerPool()
     closeDb()

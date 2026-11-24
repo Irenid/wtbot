@@ -225,7 +225,6 @@ try {
           assets: {
             fontFiles: [],
             gameFont: false,
-            mapIconFont: false,
             tacticalMap: null,
             fallbackMap: null,
             seekers: [],
@@ -248,7 +247,6 @@ try {
           assets: {
             fontFiles: [],
             gameFont: false,
-            mapIconFont: false,
             tacticalMap: null,
             fallbackMap: null,
             seekers: [],
@@ -271,7 +269,6 @@ try {
           assets: {
             fontFiles: [],
             gameFont: false,
-            mapIconFont: false,
             tacticalMap: null,
             fallbackMap: null,
             seekers: [],

@@ -45,6 +45,7 @@ import {
 } from '../../db/index.js'
 import type { PlayerReplayInsights, SiteClanRosterDetails } from '../../db/index.js'
 import type { PlayerAccount, PlayerAccountSquadron } from '../../player-stats/account.js'
+import { OFFICIAL_PROFILE_SOURCE } from '../../player-stats/normalizer.js'
 import { PLAYER_STATS_TTL_SECONDS, type PlayerIdentity } from '../../player-stats/types.js'
 import { runWorkerTask, type WorkerPriority } from '../../workers/pool.js'
 import { buildBattleSceneGzip, loadBattleSceneMap } from '../../wrpl/battle-scene.js'
@@ -78,11 +79,11 @@ import {
 // внешних снимков остаётся за POST /api/player-stats и фоновыми задачами.
 
 /**
- * Account sources in precedence order (AGENTS.md §8): Gaijin's companion API,
+ * Account sources in precedence order (src/web/AGENTS.md): Gaijin's companion API,
  * the warthunder.com profile, then StatShark. The SPA takes each block from the
  * first source that has it, so the order decides whose numbers are shown.
  */
-const SITE_ACCOUNT_SOURCES = ['companion-profile', 'official-profile', 'statshark'] as const
+const SITE_ACCOUNT_SOURCES = ['companion-profile', OFFICIAL_PROFILE_SOURCE, 'statshark'] as const
 
 const RATE_WINDOW_MS = 60_000
 const PER_IP_LIMIT = 60
@@ -166,7 +167,7 @@ function searchClanGroups(ranked: readonly SiteClanGroup[], query: string): Site
   const text = normalizePlayerSearchKey(query.trim())
   const matches: { group: SiteClanGroup; score: number }[] = []
   for (const group of ranked) {
-    const name = group.name === null ? '' : normalizePlayerSearchKey(group.name)
+    const name = group.nameSearch
     const tagHit = core !== '' && (group.coreTag.includes(core) || group.formerCoreTags.some((former) => former.includes(core)))
     if (!tagHit && (text === '' || !name.includes(text))) continue
     const score = core !== '' && (group.coreTag === core || group.formerCoreTags.includes(core))
@@ -209,7 +210,9 @@ function buildAccountViews(
   const views: { view: SiteAccountView; fresh: boolean }[] = []
   const nowSec = Math.floor(Date.now() / 1_000)
   for (const source of SITE_ACCOUNT_SOURCES) {
-    const lastCheck = getLatestPlayerExternalCheck(identity.id, source)
+    const check = getLatestPlayerExternalCheck(identity.id, source)
+    // A check under a superseded nickname cannot report the current profile's status.
+    const lastCheck = source === OFFICIAL_PROFILE_SOURCE && check?.nick !== identity.canonicalNick ? null : check
     const stats = getLatestPlayerExternalStats(identity.id, source)
     if (!lastCheck && !stats) continue
     const vehicles = stats
@@ -810,31 +813,35 @@ export const siteRoutes: FastifyPluginAsync<{ site?: SiteRoutesOptions }> = asyn
     void reply.header('Cache-Control', 'public, max-age=60')
     const now = Date.now()
     if (!statsSnapshot || now - statsSnapshot.builtAt >= CLAN_CACHE_TTL_MS) {
-      statsSnapshotInFlight ??= (async () => {
-        const season = getClanSeasonContext(Math.floor(now / 1_000))
-        const seasonStart = season.season?.startsAt ?? 0
-        const weekAgo = Math.max(Math.floor(now / 1_000) - 7 * DAY_SEC, seasonStart)
-        const stats = await loadDashboardStats(weekAgo)
-        const payload = {
-          ok: true,
-          season,
-          officialSeason: getOfficialClanSeason(),
-          players: stats.players,
-          // The squadrons the list shows: renamed ones once, none without a season rating.
-          clans: (await cachedClanSnapshot()).rows.length,
-          battlesTotal: stats.battlesTotal,
-          battlesWeek: stats.battlesRecent,
-          lastBattleAt: stats.lastBattleAt,
-          byDay: stats.byDay,
-        }
-        statsSnapshot = { builtAt: Date.now(), payload }
-        return payload
-      })()
-      try {
-        return await statsSnapshotInFlight
-      } finally {
-        statsSnapshotInFlight = null
+      if (!statsSnapshotInFlight) {
+        const inflight = (async () => {
+          const season = getClanSeasonContext(Math.floor(now / 1_000))
+          const seasonStart = season.season?.startsAt ?? 0
+          const weekAgo = Math.max(Math.floor(now / 1_000) - 7 * DAY_SEC, seasonStart)
+          const [stats, clanSnapshot] = await Promise.all([
+            loadDashboardStats(weekAgo),
+            cachedClanSnapshot(),
+          ])
+          const payload = {
+            ok: true,
+            season,
+            officialSeason: getOfficialClanSeason(),
+            players: stats.players,
+            // The squadrons the list shows: renamed ones once, none without a season rating.
+            clans: clanSnapshot.rows.length,
+            battlesTotal: stats.battlesTotal,
+            battlesWeek: stats.battlesRecent,
+            lastBattleAt: stats.lastBattleAt,
+            byDay: stats.byDay,
+          }
+          statsSnapshot = { builtAt: Date.now(), payload }
+          return payload
+        })().finally(() => {
+          if (statsSnapshotInFlight === inflight) statsSnapshotInFlight = null
+        })
+        statsSnapshotInFlight = inflight
       }
+      return await statsSnapshotInFlight
     }
     return statsSnapshot.payload
   })
@@ -1002,12 +1009,18 @@ export const siteRoutes: FastifyPluginAsync<{ site?: SiteRoutesOptions }> = asyn
     let total = totalSquadronRating([...last.values()])
     const points: { t: number; total: number }[] = last.size > 0 ? [{ t: fromTs, total }] : []
     const { events, truncated } = getSiteClanRatingEvents(tags, group.coreTag, fromTs)
-    for (const event of events) {
-      last.set(event.nick, event.rating)
+    // Events are ordered by seenAt: apply all member updates sharing a timestamp before sorting once.
+    for (let i = 0; i < events.length; ) {
+      const seenAt = events[i]!.seenAt
+      do {
+        const event = events[i]!
+        last.set(event.nick, event.rating)
+        i += 1
+      } while (i < events.length && events[i]!.seenAt === seenAt)
       total = totalSquadronRating([...last.values()])
       const previous = points[points.length - 1]
-      if (previous !== undefined && previous.t === event.seenAt) previous.total = total
-      else points.push({ t: event.seenAt, total })
+      if (previous !== undefined && previous.t === seenAt) previous.total = total
+      else points.push({ t: seenAt, total })
     }
     return { ok: true, days, points, truncated, season }
   })
@@ -1337,8 +1350,7 @@ export const siteRoutes: FastifyPluginAsync<{ site?: SiteRoutesOptions }> = asyn
     properties: { key: { type: 'string', pattern: '^[0-9a-fA-F]{1,20}$' } },
   }
 
-  // Сцена боя для плеера: самый дорогой эндпоинт (worker, распаковка событий),
-  // поэтому rate limit, дедупликация одинаковых session и бюджет сборок обязательны.
+    // Building a scene decodes events in a worker and shares the resulting disk cache.
   app.get<{ Params: { key: string } }>('/api/battles/:key/scene', {
     schema: { params: battleKeyParams },
   }, async (request, reply) => {
@@ -1352,24 +1364,23 @@ export const siteRoutes: FastifyPluginAsync<{ site?: SiteRoutesOptions }> = asyn
       case 'not_found':
         return reply.code(404).send({ ok: false, code: 'BATTLE_NOT_FOUND', error: 'Battle not found among parsed replays' })
       case 'no_events':
-        return reply.code(404).send({ ok: false, code: 'SCENE_UNAVAILABLE', error: 'У боя нет сохранённых событий — сцена недоступна' })
+        return reply.code(404).send({ ok: false, code: 'SCENE_UNAVAILABLE', error: 'This battle has no stored events.' })
       case 'busy':
         return reply
           .header('Retry-After', '5')
           .code(503)
-          .send({ ok: false, code: 'SCENE_BUSY', error: 'Сборщик сцен занят, повторите через несколько секунд' })
+          .send({ ok: false, code: 'SCENE_BUSY', error: 'The scene is being prepared. Try again in a few seconds.' })
       case 'ok':
         return reply
           .header('Content-Type', 'application/json; charset=utf-8')
           .header('Content-Encoding', 'gzip')
-          .header('Cache-Control', 'public, max-age=86400')
+          .header('Cache-Control', 'public, no-cache')
           .send(result.sceneGzip)
     }
   })
 
-  // ?team= is the scene's map.team: the game-file map in which team 1's bases are blue; ?kind=air
-  // the scene's air view (map.air); ?v= the scene version, so a new drawing gets a new URL.
-  app.get<{ Params: { key: string }; Querystring: { team?: 'A' | 'B'; kind?: 'ground' | 'air'; v?: number } }>('/api/battles/:key/map.png', {
+    // Team selects the ground perspective. Air uses the view prepared for the requested scene revision.
+    app.get<{ Params: { key: string }; Querystring: { team?: 'A' | 'B'; kind?: 'ground' | 'air'; v?: number; r?: string } }>('/api/battles/:key/map.png', {
     schema: {
       params: battleKeyParams,
       querystring: {
@@ -1379,6 +1390,7 @@ export const siteRoutes: FastifyPluginAsync<{ site?: SiteRoutesOptions }> = asyn
           team: { type: 'string', enum: ['A', 'B'] },
           kind: { type: 'string', enum: ['ground', 'air'] },
           v: { type: 'integer', minimum: 0, maximum: 1000 },
+          r: { type: 'string', pattern: '^(0|[0-9a-f]{24})$' },
         },
       },
     },
@@ -1388,35 +1400,39 @@ export const siteRoutes: FastifyPluginAsync<{ site?: SiteRoutesOptions }> = asyn
     if (!sessionId) {
       return reply.code(400).send({ ok: false, code: 'INVALID_BATTLE', error: 'Battle key: a decimal session id or a 16-character hex' })
     }
-    const map = await loadBattleSceneMap(sessionId, request.query.team ?? null, request.query.kind ?? 'ground')
+      const map = await loadBattleSceneMap(sessionId, request.query.team ?? null, request.query.kind ?? 'ground', request.query.r)
     if (!map) {
       return reply.code(404).send({ ok: false, code: 'MAP_UNAVAILABLE', error: 'No tactical map for this battle' })
     }
     return reply
       .header('Content-Type', map.mime)
-      .header('Cache-Control', 'public, max-age=604800')
+      .header('Cache-Control', request.query.r === undefined && request.query.kind === 'air' ? 'public, no-cache' : 'public, max-age=604800')
       .send(map.data)
   })
 
   app.get('/api/vehicles', async (request, reply) => {
     if (!passRateLimit(request, reply)) return reply
+    let timeout: NodeJS.Timeout | undefined
     try {
       const dict = await Promise.race([
         loadVehicleDict(),
         new Promise<never>((_resolve, reject) => {
-          setTimeout(() => reject(new Error('Словарь техники не успел загрузиться')), VEHICLE_DICT_TIMEOUT_MS).unref()
+          timeout = setTimeout(() => reject(new Error('Vehicle dictionary timed out')), VEHICLE_DICT_TIMEOUT_MS)
+          timeout.unref()
         }),
       ])
-      void reply.header('Cache-Control', 'public, max-age=86400')
+      void reply.header('Cache-Control', 'public, no-cache')
       return { ok: true, vehicles: dict }
     } catch (error) {
-      // Текст ошибки загрузки (сеть, пути data/) остаётся в серверном логе.
-      console.warn(`[site] Словарь техники недоступен: ${error instanceof Error ? error.message : String(error)}`)
+      // Underlying loader error details (network, data/ paths) stay in the server log.
+      console.warn(`[site] Vehicle dictionary unavailable: ${error instanceof Error ? error.message : String(error)}`)
       return reply.code(503).send({
         ok: false,
         code: 'VEHICLES_UNAVAILABLE',
-        error: 'Словарь техники временно недоступен',
+        error: 'Vehicle dictionary temporarily unavailable',
       })
+    } finally {
+      if (timeout !== undefined) clearTimeout(timeout)
     }
   })
 }

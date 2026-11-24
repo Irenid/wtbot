@@ -1,7 +1,7 @@
 import { gzipSync } from 'node:zlib'
 import { decodeEventsPayload } from './events-codec.js'
 import { pickPerspective } from '../tactical-map/perspective.js'
-import type { ReplayEvents, SpaceTime } from './replay-events.js'
+import type { ReplayEvents, ReplayKill, ReplayUnitPath, ReplayZone, SpaceTime } from './replay-events.js'
 
 // The pure core of the battle scene for the interactive player: no database
 // and no Fastify, so a worker imports it safely (src/workers/entry.ts). The
@@ -18,11 +18,14 @@ import type { ReplayEvents, SpaceTime } from './replay-events.js'
 // 10: ground maps outline the spawn detection zones (map.png?v= renews the cached image).
 // 11: rebuild map views and vehicle metadata from the refreshed game 2.61.0.11 assets.
 // 12: the air view blends the detailed ground texture (TACTICAL_MAP_VERSION 9).
-export const BATTLE_SCENE_VERSION = 12
+// 13: time-accurate tracks, mission capture zones, and kill markers at recorded victim positions.
+// 14: retain ground positions from replays with newer vehicle state fields.
+// 15: scene revision and destroyed vehicle timestamps.
+export const BATTLE_SCENE_VERSION = 15
 
-/** Прореживание по времени: точка не чаще, чем раз в секунду. */
-const TIME_STEP_MS = 1_000
-/** Максимум точек одного юнита после прореживания — защита от гигантских путей. */
+/** Bound the quadratic worst case of simplifying a track. Segments share endpoints. */
+const SIMPLIFY_SEGMENT_POINTS = 512
+/** Upper bound on the number of points per vehicle sent to the browser. */
 const MAX_UNIT_POINTS = 1_200
 
 export interface ScenePlayerRef {
@@ -34,6 +37,7 @@ export interface ScenePlayerRef {
 
 export interface ScenePrepareInput {
   sessionId: string
+  revision?: string
   missionName: string
   gameMode: string | null
   startTime: number
@@ -41,8 +45,11 @@ export interface ScenePrepareInput {
   teamWon: number
   /** The mission's battleArea; null — bounds come from the track points. */
   missionArea: { x0: number; z0: number; x1: number; z1: number } | null
+  missionZones?: ReplayZone[]
   /** Whether a tactical map matching missionArea is available. */
   mapAvailable: boolean
+  /** A wt-tools snapshot already has the mission's capture markers. */
+  mapSnapshot?: boolean
   /** The game-file map's tank bases (src/tactical-map): pick the side where team 1 starts. */
   mapSpawns?: { team: 'A' | 'B'; kind: string; x: number; z: number }[] | null
   /** Level key for the map.png route (levels/… from the header). */
@@ -57,7 +64,9 @@ export interface BattleSceneUnit {
   userId: string | null
   model: string
   source: 'ground' | 'air'
-  /** [t(мс), x, z] — мировые координаты, прорежены до ~1 точки/сек. */
+  /** A kill ends the vehicle's active life, even if its wreck keeps sending positions. */
+  destroyedAt?: number
+  /** [time in ms, x, z] in world coordinates, with timing preserved by the simplifier. */
   path: [number, number, number][]
 }
 
@@ -73,6 +82,7 @@ export interface BattleSceneKill {
 export interface BattleScene {
   v: number
   sessionId: string
+  revision: string
   missionName: string
   gameMode: string | null
   startTime: number
@@ -85,8 +95,8 @@ export interface BattleScene {
    * team: the game-file map's perspective whose blue bases are team 1's (map.png?team=); air: the
    * air view's world rect (sceneAir; map.png?kind=air draws it on the first request).
    */
-  map: { available: boolean; level: string; team?: 'A' | 'B'; air?: { view: [number, number, number, number] } }
-  zones: { name: string; x: number; z: number }[]
+  map: { available: boolean; level: string; team?: 'A' | 'B'; snapshot?: true; air?: { view: [number, number, number, number] } }
+  zones: ReplayZone[]
   players: ScenePlayerRef[]
   units: BattleSceneUnit[]
   kills: BattleSceneKill[]
@@ -94,41 +104,40 @@ export interface BattleScene {
 
 const round = (value: number): number => Math.round(value)
 
-/** Дуглас–Пекер по (x, z); время сохраняется у выживших точек. */
-function simplifyPath(points: SpaceTime[], epsilon: number): SpaceTime[] {
+/** Measure error at each point's timestamp, so a straight track keeps its stops and speed changes. */
+function simplifyTimedPath(points: SpaceTime[], epsilon: number): SpaceTime[] {
   if (points.length <= 2) return points
   const keep = new Uint8Array(points.length)
-  keep[0] = 1
   keep[points.length - 1] = 1
-  const stack: [number, number][] = [[0, points.length - 1]]
+  const stack: [number, number][] = []
+  for (let to = points.length - 1; to > 0;) {
+    const from = Math.max(0, to - SIMPLIFY_SEGMENT_POINTS + 1)
+    keep[from] = 1
+    stack.push([from, to])
+    to = from
+  }
+  const toleranceSq = epsilon * epsilon
   while (stack.length > 0) {
     const [from, to] = stack.pop()!
     const a = points[from]!
     const b = points[to]!
     const dx = b.x - a.x
     const dz = b.z - a.z
-    const lengthSq = dx * dx + dz * dz
-    let maxDistSq = 0
+    const duration = b.t - a.t
+    let maxDistSq = toleranceSq
     let maxIndex = -1
     for (let i = from + 1; i < to; i += 1) {
       const p = points[i]!
-      let distSq: number
-      if (lengthSq === 0) {
-        const ex = p.x - a.x
-        const ez = p.z - a.z
-        distSq = ex * ex + ez * ez
-      } else {
-        const t = Math.max(0, Math.min(1, ((p.x - a.x) * dx + (p.z - a.z) * dz) / lengthSq))
-        const ex = p.x - (a.x + t * dx)
-        const ez = p.z - (a.z + t * dz)
-        distSq = ex * ex + ez * ez
-      }
+      const fraction = duration > 0 ? Math.max(0, Math.min(1, (p.t - a.t) / duration)) : 0
+      const ex = p.x - (a.x + fraction * dx)
+      const ez = p.z - (a.z + fraction * dz)
+      const distSq = ex * ex + ez * ez
       if (distSq > maxDistSq) {
         maxDistSq = distSq
         maxIndex = i
       }
     }
-    if (maxIndex >= 0 && maxDistSq > epsilon * epsilon) {
+    if (maxIndex >= 0) {
       keep[maxIndex] = 1
       stack.push([from, maxIndex], [maxIndex, to])
     }
@@ -138,18 +147,31 @@ function simplifyPath(points: SpaceTime[], epsilon: number): SpaceTime[] {
   return result
 }
 
-function thinByTime(points: SpaceTime[]): SpaceTime[] {
-  if (points.length <= 2) return points
-  const result: SpaceTime[] = [points[0]!]
-  for (let i = 1; i < points.length - 1; i += 1) {
-    const point = points[i]!
-    if (point.t - result[result.length - 1]!.t >= TIME_STEP_MS) result.push(point)
+function destroyedUnits(units: readonly ReplayUnitPath[], kills: readonly ReplayKill[]): Map<number, number> {
+  const slotModelKey = (userId: string, model: string): string => JSON.stringify([userId, model])
+  const lives = new Map<string, { index: number; start: number }[]>()
+  for (const [index, unit] of units.entries()) {
+    if (!unit.userId || !unit.model || unit.path.length < 2) continue
+    const key = slotModelKey(unit.userId, unit.model)
+    const life = { index, start: unit.path[0]!.t }
+    const group = lives.get(key)
+    if (group) group.push(life)
+    else lives.set(key, [life])
   }
-  result.push(points[points.length - 1]!)
-  return result
+  for (const group of lives.values()) group.sort((a, b) => a.start - b.start)
+
+  // Match the recorded slot before bot-slot attribution. A new spawn of the
+  // same vehicle can overlap the positions of the previous life's wreck.
+  const destroyed = new Map<number, number>()
+  for (const kill of kills) {
+    if (!kill.victimId || !kill.victimModel) continue
+    const victim = lives.get(slotModelKey(kill.victimId, kill.victimModel))?.findLast((life) => life.start <= kill.time)
+    if (victim) destroyed.set(victim.index, Math.min(destroyed.get(victim.index) ?? Infinity, round(kill.time)))
+  }
+  return destroyed
 }
 
-/** Builds the scene from decoded ReplayEvents. A pure function. */
+/** Builds the scene from decoded replay events. */
 export function buildBattleScene(events: ReplayEvents, input: ScenePrepareInput): BattleScene {
   const botOwners = new Map(input.botSlots)
   const player = (userId: string): string | null => (userId === '' ? null : botOwners.get(userId) ?? userId)
@@ -166,7 +188,8 @@ export function buildBattleScene(events: ReplayEvents, input: ScenePrepareInput)
   }
 
   const units: BattleSceneUnit[] = []
-  let endTimeMs = Math.max(1, events.endTime)
+  const destroyed = destroyedUnits(events.units, events.kills)
+  let endTimeMs = Math.max(1, round(events.endTime))
   for (const [index, unit] of events.units.entries()) {
     if (unit.path.length < 2) continue
     // The path span sets the simplification epsilon: ~1/1500 of it, at least 2 m.
@@ -179,28 +202,32 @@ export function buildBattleScene(events: ReplayEvents, input: ScenePrepareInput)
     }
     const span = Math.max(spanX1 - spanX0, spanZ1 - spanZ0)
     const epsilon = Math.max(2, span / 1_500)
-    let path = simplifyPath(thinByTime(unit.path), epsilon)
+    let path = simplifyTimedPath(unit.path, epsilon)
     if (path.length > MAX_UNIT_POINTS) {
-      const step = Math.ceil(path.length / MAX_UNIT_POINTS)
-      path = path.filter((_point, pointIndex) => pointIndex % step === 0 || pointIndex === path.length - 1)
+      const step = (path.length - 1) / (MAX_UNIT_POINTS - 1)
+      path = Array.from({ length: MAX_UNIT_POINTS }, (_, index) => path[round(index * step)]!)
     }
     for (const point of path) observe(point.x, point.z)
     const last = path[path.length - 1]!
-    if (last.t > endTimeMs) endTimeMs = last.t
+    endTimeMs = Math.max(endTimeMs, round(last.t))
+    const destroyedAt = destroyed.get(index)
     units.push({
       id: index,
       userId: player(unit.userId),
       model: unit.model.replace(/^.*\//, ''),
       source: unit.source,
+      ...(destroyedAt === undefined ? {} : { destroyedAt }),
       path: path.map((point) => [Math.round(point.t), round(point.x), round(point.z)]),
     })
   }
 
   const kills: BattleSceneKill[] = events.kills.map((kill) => {
-    const pos = kill.victimPos ?? kill.killerPos
+    const pos = kill.victimPos
     if (pos) observe(pos.x, pos.z)
+    const t = round(kill.time)
+    endTimeMs = Math.max(endTimeMs, t)
     return {
-      t: Math.round(kill.time),
+      t,
       killerId: player(kill.killerId),
       victimId: player(kill.victimId),
       weapon: kill.weapon,
@@ -209,13 +236,14 @@ export function buildBattleScene(events: ReplayEvents, input: ScenePrepareInput)
     }
   })
 
-  for (const zone of events.zones) observe(zone.x, zone.z)
+  const zones = input.missionZones?.length ? input.missionZones : events.zones
+  for (const zone of zones) observe(zone.x, zone.z)
 
   // Bounds: the mission's battleArea, otherwise the points' extent with a 6% margin.
   let worldBounds: [number, number, number, number]
   if (input.missionArea) {
     worldBounds = [input.missionArea.x0, input.missionArea.z0, input.missionArea.x1, input.missionArea.z1]
-  } else if (minX < maxX && minZ < maxZ) {
+  } else if (minX <= maxX && minZ <= maxZ) {
     const margin = Math.max(200, Math.max(maxX - minX, maxZ - minZ) * 0.06)
     worldBounds = [round(minX - margin), round(minZ - margin), round(maxX + margin), round(maxZ + margin)]
   } else {
@@ -228,6 +256,7 @@ export function buildBattleScene(events: ReplayEvents, input: ScenePrepareInput)
   return {
     v: BATTLE_SCENE_VERSION,
     sessionId: input.sessionId,
+    revision: input.revision ?? '0',
     missionName: input.missionName,
     gameMode: input.gameMode,
     startTime: input.startTime,
@@ -239,8 +268,9 @@ export function buildBattleScene(events: ReplayEvents, input: ScenePrepareInput)
       available: input.mapAvailable && input.missionArea !== null,
       level: input.level,
       ...(input.mapSpawns ? { team: mapTeam ?? 'A' } : {}),
+      ...(input.mapSnapshot ? { snapshot: true } : {}),
     },
-    zones: events.zones.map((zone) => ({ name: zone.name, x: round(zone.x), z: round(zone.z) })),
+    zones: zones.map((zone) => ({ name: zone.name, x: round(zone.x), z: round(zone.z) })),
     players: input.players,
     units,
     kills,
