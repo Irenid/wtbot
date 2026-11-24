@@ -23,7 +23,7 @@ const SAMPLES: Readonly<Record<string, readonly (readonly unknown[])[]>> = {
   'settings.voiceRemoved': [['<#1>', true], ['<#1>', false]],
   'settings.statsPlaceName': [[12], [null]],
   'settings.statsMembersName': [[12], [null]],
-  'settings.statsBrName': [['11.7'], [null]],
+  'settings.statsBrName': [['11.7', { days: 3, hours: 4, minutes: 0 }], [null, null]],
   'settings.statsSet': [['WLILY', '<#1>'], ['WLILY', null]],
   'settings.statsNeedsPermissions': [['View Channel, Manage Channels, Connect']],
   'settings.show.languageValue': [['English', true], ['English', false]],

@@ -14,9 +14,9 @@ function formatUptime(totalSec: number, t: BotText): string {
   )
 }
 
-/** The cap that plays now and the next change, as the site's season panel counts them (Discord shows <t:…:R> on the reader's clock). */
+/** The next playable cap and the time to the next change. */
 export function seasonText(
-  { season, stages, currentStage, stageSwitchDelaySec }: ClanSeasonContext,
+  { season, stages, currentStage }: ClanSeasonContext,
   nowSec: number,
   t: BotText,
 ): string {
@@ -27,9 +27,9 @@ export function seasonText(
   const current = currentStage === null
     ? text.betweenStages
     : `${last ? text.untilEnd : text.week(currentStage.week)} · ${text.maxBr(currentStage.maxBr.toFixed(1))}`
-  const next = last ? undefined : stages.find((stage) => stage.startsAt + stageSwitchDelaySec > nowSec)
+  const next = stages.find(stage => stage.recommendedFrom > nowSec)
   return next
-    ? `${current} · ${text.nextMaxBr(next.maxBr.toFixed(1), `<t:${next.startsAt + stageSwitchDelaySec}:R>`)}`
+    ? `${current} · ${text.nextMaxBr(next.maxBr.toFixed(1), `<t:${next.recommendedFrom}:R>`)}`
     : `${current} · ${text.ends(`<t:${season.endsAt}:R>`)}`
 }
 

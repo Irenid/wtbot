@@ -115,6 +115,18 @@ export function setClanTagLookup(lookup: ClanTagLookup | null): void {
   clanTagLookup = lookup
 }
 
+export interface ClanRatingsOptions {
+  force?: boolean
+  cachedOnly?: boolean
+  freshAfter?: number
+}
+
+let remoteClanRatings: typeof fetchRatingsForTags | null = null
+
+export function setClanRatingsService(fetchRatings: typeof fetchRatingsForTags): void {
+  remoteClanRatings = fetchRatings
+}
+
 /** Tags without a name in the clans dictionary: claninfo cannot be opened for them. */
 export function unknownClanTags(tags: readonly string[]): string[] {
   return [...new Set(tags)].filter((tag) => tag !== '' && getClanNameByTag(tag) === null)
@@ -305,9 +317,17 @@ function getStoredRatingsForTags(tags: string[]): Map<string, ClanRating> {
  */
 export async function fetchRatingsForTags(
   tags: string[],
-  opts: { force?: boolean; cachedOnly?: boolean; freshAfter?: number } = {},
+  opts: ClanRatingsOptions = {},
 ): Promise<Map<string, ClanRating>> {
   if (opts.cachedOnly) return getStoredRatingsForTags(tags)
+  if (remoteClanRatings) {
+    try {
+      return await remoteClanRatings(tags, opts)
+    } catch (error) {
+      console.warn('[clan-info] Parser service unavailable; using stored ratings:', error)
+      return getStoredRatingsForTags(tags)
+    }
+  }
 
   const result = getStoredRatingsForTags(tags)
   const seasonId = getClanSeasonContext().season?.id ?? null

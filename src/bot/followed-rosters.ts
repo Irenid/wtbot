@@ -84,9 +84,12 @@ export function startFollowedRosters(deps: FollowedRosterDeps = defaultDeps, fir
   stopping = false
   firstTimer = setTimeout(() => {
     firstTimer = null
+    if (stopping) return
     run(deps)
     timer = setInterval(() => run(deps), FOLLOWED_ROSTER_MS)
+    timer.unref()
   }, firstRunMs)
+  firstTimer.unref()
 }
 
 export async function stopFollowedRosters(): Promise<void> {

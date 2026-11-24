@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { closeDb, getClanNameByTag, initDb, setBotState } from '../../db/index.js'
+import { closeDb, getClanNameByTag, getSiteClanOfficialRatingEvents, initDb, saveClanLeaderboard, setBotState } from '../../db/index.js'
 import { resetClanInfoState } from '../../wrpl/clan-info.js'
 import { resetWtTransportState } from './wt-request.js'
 import {
@@ -8,8 +8,11 @@ import {
   leaderboardText,
   parseClanRequirements,
   parseLeaderboardPage,
+  findSquadronLeaderboardEntry,
   pickRostersToRefresh,
   requestFullClanCrawl,
+  requestSquadronLeaderboardRefresh,
+  stopSquadronLeaderboardRefresh,
   wtClans,
 } from './wt-clans.js'
 
@@ -158,6 +161,19 @@ test('parseLeaderboardPage: страница из нулевых рейтинг�
   assert.equal(parsed.clans.length, 1)
 })
 
+test('a targeted leaderboard read follows a squadron across a page boundary', async () => {
+  const pages: number[] = []
+  const entry = await findSquadronLeaderboardEntry('wlily', 70, new AbortController().signal, async number => {
+    pages.push(number)
+    return parseLeaderboardPage(page(number === 3 ? [
+      { pos: 58, tag: '=WLILY=', name: 'WLILY', astat: { dr_era5_hist: 28_400, battles_hist: 105, wins_hist: 53 } },
+    ] : []), number)
+  })
+  assert.deepEqual(pages, [4, 3])
+  assert.equal(entry?.position, 59)
+  assert.equal(entry?.rating, 28_400)
+})
+
 test('parseLeaderboardPage rejects non-numeric statistics and a foreign schema', () => {
   assert.throws(
     () => parseLeaderboardPage(page([{ tag: '[A]', name: 'A', astat: { dr_era5_hist: '48307' } }]), 1),
@@ -295,6 +311,41 @@ test('requestFullClanCrawl makes the next run read past the top pages while a ta
     console.log = originalLog
     resetWtTransportState()
     resetClanInfoState()
+    closeDb()
+  }
+})
+
+test('gathering polls share one targeted read, and a failed read keeps the last official figures', async t => {
+  const now = Math.floor(Date.now() / 1000)
+  t.mock.method(Date, 'now', () => now * 1000)
+  const requestStarted = Promise.withResolvers<string>()
+  const response = Promise.withResolvers<Response>()
+  const failed = Promise.withResolvers<void>()
+  const fetchMock = t.mock.method(globalThis, 'fetch', (url: string | URL) => {
+    requestStarted.resolve(String(url))
+    return response.promise
+  })
+  t.mock.method(console, 'warn', () => failed.resolve())
+  resetWtTransportState({ waitSlot: async () => undefined, browserEnabled: () => false })
+  initDb(':memory:')
+  try {
+    saveClanLeaderboard([{ tag: '=WLILY=', name: 'WLILY', rating: 28_201, position: 70, members: 20, battles: 10, wins: 5 }], now - 60)
+    requestSquadronLeaderboardRefresh('wlily')
+    requestSquadronLeaderboardRefresh('wlily')
+    assert.match(await requestStarted.promise, /\/page\/4\/sort\/dr_era5$/)
+    assert.equal(fetchMock.mock.callCount(), 1)
+    response.resolve(new Response(null, { status: 500 }))
+    await failed.promise
+    await new Promise<void>(resolve => setImmediate(resolve))
+    requestSquadronLeaderboardRefresh('wlily')
+    assert.equal(fetchMock.mock.callCount(), 1)
+    assert.deepEqual(getSiteClanOfficialRatingEvents('wlily', now - 120, now).events, [
+      { capturedAt: now - 60, rating: 28_201, battles: 10, wins: 5 },
+    ])
+  } finally {
+    response.resolve(new Response(null, { status: 500 }))
+    await stopSquadronLeaderboardRefresh()
+    resetWtTransportState()
     closeDb()
   }
 })

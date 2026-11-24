@@ -139,7 +139,12 @@ export const ru: BotText = {
     platoonsNotSet: 'Подсказки по взводам на этом сервере не настроены.',
     statsPlaceName: (place) => `🏆・Место полка: ${place ?? '–'}`,
     statsMembersName: (members) => `🍰・Игроков в полку: ${members ?? '–'}`,
-    statsBrName: (br) => `🦅・Макс. БР: ${br ?? '–'}`,
+    statsBrName: (br, remaining) => {
+      if (br === null || remaining === null) return '🦅・БР –'
+      const { days, hours, minutes } = remaining
+      const time = [days && `${days}д`, hours && `${hours}ч`, minutes && `${minutes}м`].filter(Boolean).join(' ')
+      return `🦅・БР ${br} · ${time}`
+    },
     show: {
       title: 'Бот на этом сервере',
       language: 'Язык',

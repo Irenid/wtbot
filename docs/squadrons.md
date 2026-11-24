@@ -1,23 +1,30 @@
 # Squadrons
 
 What the bot stores about squadrons and how the site ranks them. Contracts:
-AGENTS.md section 6 (`wt-clans`, claninfo) and section 8 (the site); this
-file keeps the stored fields, the reasons and the measurements.
+`src/parsers/AGENTS.md` (`wt-clans`, claninfo) and `src/web/AGENTS.md` (the
+site); this file keeps the stored fields, the reasons and the measurements.
 
 ## Leaderboard crawl (`wt-clans`)
 
 - A tag missing from the dictionary belongs to a squadron that began playing
   after the last full crawl (1.9% of teams on 2026-10-03); the battle post's
-  last update then asks for the full crawl at once (AGENTS.md section 6).
+  last update then asks for the full crawl at once (`docs/wt-access.md`).
 - A crawl writes `clans` with one shared `rating_at`; the change points of
   rating, battles, wins, kills and deaths to `clan_rating_history`; the core
   tags it read, in place order, and whether it was full to `clan_crawls`,
-  kept `CLAN_CRAWL_KEEP_SEC` (3 days): change points cannot tell an unchanged
-  squadron from one the crawl missed. The leaderboard's season goes to
+  kept for `CLAN_CRAWL_KEEP_SEC` to cover delayed gathering reports and their
+  comparison window. Change points cannot tell an unchanged squadron from one
+  the crawl missed. The leaderboard's season goes to
   `bot_state` `wt-clans:season`; a mismatch with the forum's season
   (`wt-clan-season`) shows in the source status. Both run on UTC days
   (season 62: [2026-09-01, 11-01) 00:00 UTC); only a stage's max BR switches
-  later, at 14:00 UTC (`STAGE_SWITCH_DELAY_SEC`, AGENTS.md section 8).
+  later, at 14:00 UTC (`STAGE_SWITCH_DELAY_SEC`, `src/web/AGENTS.md`).
+- In the first 15 minutes after a gathering's requested end, its private
+  `/api/squadron-day?settleRating=true` reads bypass the minute cache and can
+  trigger a leaderboard check. The check starts on the squadron's last known
+  page and tries neighbouring pages if it moved. The checks share the WT
+  request queue and start at least 20 seconds apart across all reports. A
+  targeted change point stores the official place with the rating.
 - A forum post in a new format fails `wt-clan-season` with a parse error (the
   dashboard and the source status show it): fix `src/clan-season-forum.ts`;
   the seasons already stored stay.

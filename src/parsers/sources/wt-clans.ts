@@ -5,6 +5,7 @@ import {
   getClanNameByTag,
   getClanRosterRefreshedAt,
   getClanSeasonContext,
+  getSquadronFigures,
   saveClanLeaderboard,
   saveOfficialClanSeason,
   setBotState,
@@ -16,6 +17,7 @@ import {
 import { decodeHtmlEntities } from '../../html-text.js'
 import { readResponseText } from '../../http-response.js'
 import { fetchRatingsForTags } from '../../wrpl/clan-info.js'
+import { plainClanTag } from '../../wrpl/render-battle.js'
 import { fetchWtResponse } from './wt-request.js'
 import type { ParserSource } from '../types.js'
 
@@ -62,6 +64,7 @@ const GAME_MARKUP = /<\/?(?:color|b|i|u|size)(?:=[^<>]*)?>/gi
  */
 const ROSTERS_PER_RUN = 5
 const ROSTER_MAX_AGE_SEC = 24 * 60 * 60
+const TARGETED_REFRESH_GAP_MS = 20_000
 
 /** Лидеры, чей ростер claninfo пора обновить: по месту в лидерборде, не больше limit. */
 export function pickRostersToRefresh(
@@ -289,6 +292,65 @@ export function parseLeaderboardPage(raw: string, page: number): LeaderboardPage
   return { status: value['status'], size: value['data'].length, clans, hasActive, season }
 }
 
+async function readLeaderboardPage(page: number): Promise<LeaderboardPage> {
+  const label = `leaderboard, page ${page}`
+  const res = await fetchWtResponse(
+    `${LB_URL}/${page}/sort/dr_era5`, { headers: { accept: 'application/json' } }, label, MAX_RESPONSE_BYTES,
+  )
+  if (!res.ok) {
+    await res.body?.cancel().catch(() => undefined)
+    throw new Error(`HTTP ${res.status} on leaderboard page ${page}`)
+  }
+  const contentType = res.headers.get('content-type')?.toLowerCase() ?? ''
+  if (contentType !== '' && !contentType.includes('json')) {
+    await res.body?.cancel().catch(() => undefined)
+    throw new Error(`${label}: the server returned non-JSON`)
+  }
+  return parseLeaderboardPage(await readResponseText(res, MAX_RESPONSE_BYTES, label), page)
+}
+
+let regularCrawlActive = false
+let targetedRefresh: Promise<void> | undefined
+let targetedRefreshAfter = 0
+const targetedRefreshStop = new AbortController()
+
+/** Read the last known page first, then its neighbours if the squadron moved. */
+export async function findSquadronLeaderboardEntry(core: string, place: number, signal: AbortSignal,
+  readPage = readLeaderboardPage): Promise<ClanLeaderboardEntry | undefined> {
+  const knownPage = Math.ceil(place / PAGE_SIZE)
+  // The search stops at the first match and shares the regular WT request queue.
+  for (const page of [knownPage, knownPage - 1, knownPage + 1]) {
+    if (page < 1 || page > MAX_PAGES) continue
+    signal.throwIfAborted()
+    const result = await readPage(page)
+    signal.throwIfAborted()
+    if (result.status !== 'ok') throw new Error(`leaderboard, page ${page}: ${result.status}`)
+    const entry = result.clans.find(clan => plainClanTag(clan.tag) === core && clan.rating !== null)
+    if (entry) return entry
+  }
+  return undefined
+}
+
+export function requestSquadronLeaderboardRefresh(core: string): void {
+  const signal = targetedRefreshStop.signal
+  if (signal.aborted || regularCrawlActive || targetedRefresh || Date.now() < targetedRefreshAfter) return
+  const place = getSquadronFigures(core)?.place
+  if (!place) return
+  targetedRefreshAfter = Date.now() + TARGETED_REFRESH_GAP_MS
+  targetedRefresh = findSquadronLeaderboardEntry(core, place, signal).then(entry => {
+    if (entry && !signal.aborted) {
+      saveClanLeaderboard([entry], Math.floor(Date.now() / 1_000), { targeted: true })
+    }
+  }).catch((error: unknown) => {
+    if (!signal.aborted) console.warn('[parser:wt-clans] Targeted leaderboard refresh failed:', error)
+  }).finally(() => { targetedRefresh = undefined })
+}
+
+export async function stopSquadronLeaderboardRefresh(): Promise<void> {
+  targetedRefreshStop.abort()
+  await targetedRefresh
+}
+
 /** Tags from requestFullClanCrawl() the next run looks for. */
 const requestedTags = new Set<string>()
 
@@ -307,89 +369,84 @@ export const wtClans: ParserSource = {
   name: 'wt-clans',
   intervalMs: INTERVAL_MS,
   async run(signal) {
-    // One moment for the whole crawl: the site tells clans of the latest
-    // crawl from earlier ones by the shared rating_at.
-    const capturedAt = Math.floor(Date.now() / 1_000)
-    const lastFullCrawl = Number(getBotState(CLAN_FULL_CRAWL_KEY) ?? 0)
-    // A request made during this run is served by the next one; a tag an
-    // earlier run already found needs no crawl.
-    const onDemand = [...requestedTags].some((tag) => getClanNameByTag(tag) === null)
-    requestedTags.clear()
-    const full = onDemand
-      || !Number.isFinite(lastFullCrawl)
-      || capturedAt - lastFullCrawl >= FULL_CRAWL_INTERVAL_SEC * 0.9
-    const maxPages = full ? MAX_PAGES : TOP_PAGES
-
-    const entries: ClanLeaderboardEntry[] = []
-    const seenTags = new Set<string>()
-    let season: OfficialClanSeason | null = null
-    let pages = 0
-    let lastPageActive = false
-    // Pages are dependent: the end of the list and a zero rating stop the
-    // crawl, and the shared warthunder.com queue runs requests one by one anyway.
-    for (let page = 1; page <= maxPages; page++) {
+    regularCrawlActive = true
+    try {
+      // Serialize the writes so a regular crawl cannot overwrite a newer targeted reading.
+      await targetedRefresh
       signal.throwIfAborted()
-      const res = await fetchWtResponse(
-        `${LB_URL}/${page}/sort/dr_era5`,
-        { headers: { accept: 'application/json' } },
-        `leaderboard, page ${page}`,
-        MAX_RESPONSE_BYTES,
-      )
-      if (!res.ok) {
-        await res.body?.cancel().catch(() => undefined)
-        throw new Error(`HTTP ${res.status} on leaderboard page ${page}`)
-      }
-      const contentType = res.headers.get('content-type')?.toLowerCase() ?? ''
-      if (contentType !== '' && !contentType.includes('json')) {
-        await res.body?.cancel().catch(() => undefined)
-        throw new Error(`leaderboard, page ${page}: the server returned non-JSON`)
-      }
-      const parsed = parseLeaderboardPage(
-        await readResponseText(res, MAX_RESPONSE_BYTES, `leaderboard, page ${page}`),
-        page,
-      )
-      if (parsed.status !== 'ok' || parsed.size === 0) break
-      pages = page
-      season ??= parsed.season
-      // A clan can move to the next page during the crawl: the duplicate with
-      // the lower place is dropped.
-      for (const clan of parsed.clans) {
-        if (seenTags.has(clan.tag)) continue
-        seenTags.add(clan.tag)
-        entries.push(clan)
-      }
-      // A page of zero-rated clans only: the rest are inactive.
-      lastPageActive = parsed.hasActive
-      if (!parsed.hasActive) break
-    }
-    if (entries.length === 0) {
-      throw new Error('the leaderboard returned no clans: the response or access changed')
-    }
-
-    saveClanLeaderboard(entries, capturedAt, { full })
-    if (full) setBotState(CLAN_FULL_CRAWL_KEY, String(capturedAt))
-    if (season) saveOfficialClanSeason(season)
-
-    // Leader rosters: a claninfo failure is logged and does not fail the crawl.
-    signal.throwIfAborted()
-    const leaders = entries.slice(0, TOP_PAGES * PAGE_SIZE)
-    const rosterTags = pickRostersToRefresh(leaders, getClanRosterRefreshedAt(leaders.map((clan) => clan.tag)), capturedAt)
-    if (rosterTags.length > 0) await fetchRatingsForTags(rosterTags)
-    const rosterText = rosterTags.length > 0 ? ` · claninfo rosters: ${rosterTags.length}` : ''
-
-    const leader = entries[0]!
-    const leaderText = leader.rating === null ? '' : ` · leader ${leader.tag}: ${leader.rating}`
-    const seasonText = season ? ` · season ${season.seasonId}${seasonMismatch(season)}` : ''
-    const capText = full && pages === MAX_PAGES && lastPageActive
-      ? ` · hit the ${MAX_PAGES}-page cap, the tail is not read`
-      : ''
-    const fullText = onDemand ? 'full crawl for an unknown tag' : 'full crawl'
-    return {
-      summary: full
-        ? `Clans on the leaderboard: ${entries.length} (pages: ${pages}, ${fullText})${capText}${leaderText}${seasonText}${rosterText}`
-        : `Leaders updated: ${entries.length} clans (pages: ${pages})${leaderText}${seasonText}${rosterText}`,
+      return await runClanCrawl(signal)
+    } finally {
+      regularCrawlActive = false
     }
   },
+}
+
+async function runClanCrawl(signal: AbortSignal) {
+  // One moment for the whole crawl: the site tells clans of the latest
+  // crawl from earlier ones by the shared rating_at.
+  const capturedAt = Math.floor(Date.now() / 1_000)
+  const lastFullCrawl = Number(getBotState(CLAN_FULL_CRAWL_KEY) ?? 0)
+  // A request made during this run is served by the next one; a tag an
+  // earlier run already found needs no crawl.
+  const onDemand = [...requestedTags].some((tag) => getClanNameByTag(tag) === null)
+  requestedTags.clear()
+  const full = onDemand
+    || !Number.isFinite(lastFullCrawl)
+    || capturedAt - lastFullCrawl >= FULL_CRAWL_INTERVAL_SEC * 0.9
+  const maxPages = full ? MAX_PAGES : TOP_PAGES
+
+  const entries: ClanLeaderboardEntry[] = []
+  const seenTags = new Set<string>()
+  let season: OfficialClanSeason | null = null
+  let pages = 0
+  let lastPageActive = false
+  // Pages are dependent: the end of the list and a zero rating stop the
+  // crawl, and the shared warthunder.com queue runs requests one by one anyway.
+  for (let page = 1; page <= maxPages; page++) {
+    signal.throwIfAborted()
+    const parsed = await readLeaderboardPage(page)
+    if (parsed.status !== 'ok' || parsed.size === 0) break
+    pages = page
+    season ??= parsed.season
+    // A clan can move to the next page during the crawl: the duplicate with
+    // the lower place is dropped.
+    for (const clan of parsed.clans) {
+      if (seenTags.has(clan.tag)) continue
+      seenTags.add(clan.tag)
+      entries.push(clan)
+    }
+    // A page of zero-rated clans only: the rest are inactive.
+    lastPageActive = parsed.hasActive
+    if (!parsed.hasActive) break
+  }
+  if (entries.length === 0) {
+    throw new Error('the leaderboard returned no clans: the response or access changed')
+  }
+
+  signal.throwIfAborted()
+  saveClanLeaderboard(entries, capturedAt, { full })
+  if (full) setBotState(CLAN_FULL_CRAWL_KEY, String(capturedAt))
+  if (season) saveOfficialClanSeason(season)
+
+  // Leader rosters: a claninfo failure is logged and does not fail the crawl.
+  signal.throwIfAborted()
+  const leaders = entries.slice(0, TOP_PAGES * PAGE_SIZE)
+  const rosterTags = pickRostersToRefresh(leaders, getClanRosterRefreshedAt(leaders.map((clan) => clan.tag)), capturedAt)
+  if (rosterTags.length > 0) await fetchRatingsForTags(rosterTags)
+  const rosterText = rosterTags.length > 0 ? ` · claninfo rosters: ${rosterTags.length}` : ''
+
+  const leader = entries[0]!
+  const leaderText = leader.rating === null ? '' : ` · leader ${leader.tag}: ${leader.rating}`
+  const seasonText = season ? ` · season ${season.seasonId}${seasonMismatch(season)}` : ''
+  const capText = full && pages === MAX_PAGES && lastPageActive
+    ? ` · hit the ${MAX_PAGES}-page cap, the tail is not read`
+    : ''
+  const fullText = onDemand ? 'full crawl for an unknown tag' : 'full crawl'
+  return {
+    summary: full
+      ? `Clans on the leaderboard: ${entries.length} (pages: ${pages}, ${fullText})${capText}${leaderText}${seasonText}${rosterText}`
+      : `Leaders updated: ${entries.length} clans (pages: ${pages})${leaderText}${seasonText}${rosterText}`,
+  }
 }
 
 /**

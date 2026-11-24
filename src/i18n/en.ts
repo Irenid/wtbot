@@ -138,7 +138,12 @@ export const en: BotText = {
     platoonsNotSet: 'Platoon suggestions are not set up on this server.',
     statsPlaceName: (place) => `🏆・Squadron place: ${place ?? '–'}`,
     statsMembersName: (members) => `🍰・Squadron players: ${members ?? '–'}`,
-    statsBrName: (br) => `🦅・Max BR: ${br ?? '–'}`,
+    statsBrName: (br, remaining) => {
+      if (br === null || remaining === null) return '🦅・BR –'
+      const { days, hours, minutes } = remaining
+      const time = [days && `${days}d`, hours && `${hours}h`, minutes && `${minutes}m`].filter(Boolean).join(' ')
+      return `🦅・BR ${br} · ${time}`
+    },
     show: {
       title: 'The bot on this server',
       language: 'Language',

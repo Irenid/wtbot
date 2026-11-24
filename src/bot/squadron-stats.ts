@@ -1,8 +1,9 @@
 import {
   ChannelType, DiscordAPIError, OverwriteType, PermissionFlagsBits, RESTJSONErrorCodes, type CategoryChannel, type Client, type Guild,
 } from 'discord.js'
-import { deleteBotState, getBotState, getClanSeasonContext, getSquadronFigures, setBotState } from '../db/index.js'
+import { deleteBotState, getBotState, getClanSeasonContext, getSquadronFigures, setBotState, type ClanSeasonContext } from '../db/index.js'
 import { botText } from '../i18n/index.js'
+import type { BotText } from '../i18n/types.js'
 import { guildLocale } from './locale.js'
 
 /**
@@ -26,6 +27,7 @@ const KEY = 'squadron-stats:'
 const TICK_MS = 60_000
 /** Half of Discord's 2 renames per channel per 10 min: a rename never waits on its rate limit. */
 const RENAME_GAP_SEC = 300
+const DAY_SEC = 86_400
 
 interface Pair {
   /** The squadron's tag core. */
@@ -59,15 +61,28 @@ export function squadronStatsSquadron(guildId: string): string | null {
   return readPair(guildId)?.clan ?? null
 }
 
+export function squadronBrChannelName(context: ClanSeasonContext, now: number, text: BotText['settings']): string {
+  const stage = context.currentStage
+  if (!stage) return text.statsBrName(null, null)
+
+  const seconds = stage.recommendedUntil - now
+
+  // Coarse updates leave room for the rename when the last window closes.
+  const step = seconds >= DAY_SEC ? 60 : 15
+  const minutes = Math.ceil(seconds / (step * 60)) * step
+  return text.statsBrName(stage.maxBr.toFixed(1),
+    { days: Math.floor(minutes / 1440), hours: Math.floor(minutes / 60) % 24, minutes: minutes % 60 })
+}
+
 /** The channels' names; `known` — false for a place or count the database has lost, which keeps the channel's name. */
 function names(guild: Guild, clan: string): { br: string; place: string; points: string; known: { place: boolean; points: boolean } } {
   const t = botText(guildLocale(guild.id, guild.preferredLocale)).settings
   const figures = getSquadronFigures(clan)
-  // The cap that plays now (stageAt: switches at 14:00 UTC of a stage's first day); null between stages and after the season.
-  const maxBr = getClanSeasonContext().currentStage?.maxBr
+  const now = Math.floor(Date.now() / 1000)
+  const br = squadronBrChannelName(getClanSeasonContext(now), now, t)
   const place = figures?.place ?? null
   const members = figures?.members ?? null
-  return { br: t.statsBrName(maxBr === undefined ? null : maxBr.toFixed(1)), place: t.statsPlaceName(place), points: t.statsMembersName(members),
+  return { br, place: t.statsPlaceName(place), points: t.statsMembersName(members),
     known: { place: place !== null, points: members !== null } }
 }
 

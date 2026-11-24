@@ -6,7 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { closeDb, initDb } from '../db/index.js'
 import { closeWorkerPool, runWorkerTask } from '../workers/pool.js'
-import { RANK_TIER_LATEST, RANK_TIER_PSR, buildClanSnapshot, findClanGroup, type ClanSnapshot } from './clan-snapshot.js'
+import { RANK_TIER_LATEST, RANK_TIER_PSR, buildClanSnapshot, findClanGroup, totalSquadronRating, type ClanSnapshot } from './clan-snapshot.js'
 
 /** The parts that depend on the clock, not on the data. */
 function comparable(snapshot: ClanSnapshot): ClanSnapshot {
@@ -57,6 +57,7 @@ test('the worker builds the same squadron snapshot as the main thread, reference
     const one = findClanGroup(inWorker, 'one')
     assert.deepEqual(one?.members.map((member) => member.nick), ['Bravo', 'Alpha'])
     assert.equal(one?.totalRating, 2_400)
+    assert.equal(one?.nameSearch, 'squadron one')
     // Structured clone keeps one object per squadron across the maps and lists.
     for (const row of inWorker.rows) {
       assert.equal(row.group, inWorker.groups.get(row.coreTag))
@@ -68,4 +69,16 @@ test('the worker builds the same squadron snapshot as the main thread, reference
     await closeWorkerPool()
     rmSync(directory, { recursive: true, force: true })
   }
+})
+
+test('totalSquadronRating counts top 20 at 100%, next 108 at 5%, and ignores beyond 128', () => {
+  assert.equal(totalSquadronRating([]), 0)
+  assert.equal(totalSquadronRating([1000, 2000]), 3000)
+  // 20 × 1000 + 108 × 100 × 0.05 = 20000 + 540 = 20540; 10 extra ratings of 50 are ignored.
+  const ratings = [
+    ...Array.from({ length: 10 }, () => 50),
+    ...Array.from({ length: 108 }, () => 100),
+    ...Array.from({ length: 20 }, () => 1000),
+  ]
+  assert.equal(totalSquadronRating(ratings), 20_540)
 })

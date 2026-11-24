@@ -10,6 +10,7 @@ import {
   getSiteClanLatestMembers,
   getSiteClanOfficialStatsAt,
   getSiteClanRosterAll,
+  normalizePlayerSearchKey,
   type ClanSeasonRewards,
   type SiteClanMemberLatest,
 } from '../db/index.js'
@@ -52,7 +53,7 @@ export const LIVE_WINDOW_SEC = 45 * 60
 /** Squadron battles last up to ~25 min: one started this long before the window cannot end in it. */
 export const LIVE_MAX_BATTLE_SEC = 2 * 3_600
 /**
- * wt-replays runs every 20 s and fails while its session is expired: without a successful run
+ * wt-replays runs every 10 s and fails while its session is expired: without a successful run
  * this long, the snapshot shows no live marks instead of a table where nobody plays.
  */
 export const LIVE_MAX_REPLAY_AGE_SEC = 10 * 60
@@ -69,6 +70,8 @@ export interface SiteClanGroup {
   /** The freshest raw tag: the display name is built from it. */
   displayTag: string
   name: string | null
+  /** Precomputed normalized name (NFKC + lowercase) for /api/clans search. */
+  nameSearch: string
   members: SiteClanMemberLatest[]
   totalRating: number
   lastSeenAt: number
@@ -218,17 +221,18 @@ export function countGrowth(now: number | null, before: number | null): number |
   return now !== null && before !== null && now >= before ? now - before : null
 }
 
-/** Игровой Total PSR: 20 лучших участников полностью, остальные — 5%. */
+/** Game Total PSR: top 20 members in full, the next 108 at 5%. */
 export function totalSquadronRating(ratings: readonly number[]): number {
-  const sorted = [...ratings]
-    .sort((left, right) => right - left)
-    .slice(0, MAX_SQUADRON_MEMBERS)
-  const top = sorted
-    .slice(0, TOP_SQUADRON_RATING_MEMBERS)
-    .reduce((sum, rating) => sum + rating, 0)
-  const rest = sorted
-    .slice(TOP_SQUADRON_RATING_MEMBERS)
-    .reduce((sum, rating) => sum + rating, 0)
+  const len = ratings.length
+  if (len === 0) return 0
+  const sorted = Float64Array.from(ratings)
+  sorted.sort()
+  const stop = Math.max(0, len - MAX_SQUADRON_MEMBERS)
+  const topStop = Math.max(stop, len - TOP_SQUADRON_RATING_MEMBERS)
+  let top = 0
+  let rest = 0
+  for (let i = len - 1; i >= topStop; i -= 1) top += sorted[i]!
+  for (let i = topStop - 1; i >= stop; i -= 1) rest += sorted[i]!
   return Math.round(top + rest * OTHER_SQUADRON_RATING_WEIGHT)
 }
 
@@ -329,6 +333,7 @@ export function buildClanSnapshot(database?: DatabaseSync): ClanSnapshot {
         rawTags: [],
         displayTag: member.clanTag,
         name: null,
+        nameSearch: '',
         members: [],
         totalRating: 0,
         lastSeenAt: 0,
@@ -379,6 +384,7 @@ export function buildClanSnapshot(database?: DatabaseSync): ClanSnapshot {
         rawTags: [],
         displayTag: stats.tag,
         name: null,
+        nameSearch: '',
         members: [],
         totalRating: 0,
         lastSeenAt: 0,
@@ -424,6 +430,7 @@ export function buildClanSnapshot(database?: DatabaseSync): ClanSnapshot {
     if (group.name === null) {
       group.name = tags.map((tag) => nameByTag.get(tag)).find((name) => name !== undefined) ?? null
     }
+    group.nameSearch = group.name === null ? '' : normalizePlayerSearchKey(group.name)
   }
 
   // Ranks cover every squadron: /api/clans returns one page, and a squadron page outside it
