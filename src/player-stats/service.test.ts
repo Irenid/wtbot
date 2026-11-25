@@ -1,6 +1,19 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
-import { closeDb, getLatestPlayerExternalCheck, getPlayerIdentityById, initDb, savePlayerIdentity } from '../db/index.js'
+import {
+  closeDb,
+  getLatestPlayerExternalCheck,
+  getLatestPlayerExternalSnapshot,
+  getPlayerIdentityById,
+  initDb,
+  savePlayerExternalSnapshot,
+  savePlayerIdentity,
+} from '../db/index.js'
+import { closeWorkerPool } from '../workers/pool.js'
 import { PlayerStatsService } from './service.js'
 import type { PlayerExternalSnapshotStatus, PlayerReference, PlayerStatsProvider, RawPlayerStats } from './types.js'
 
@@ -30,7 +43,6 @@ const failed = (status: Exclude<PlayerExternalSnapshotStatus, 'ok'>): Answer => 
 
 /** Answers in the order of `answers` (ok once they run out) and records how many fetches overlap. */
 class FakeProvider implements PlayerStatsProvider {
-  readonly source = 'fake'
   readonly fetched: string[] = []
   candidates: PlayerReference[] = []
   answers: Answer[] = []
@@ -38,7 +50,7 @@ class FakeProvider implements PlayerStatsProvider {
   maxActive = 0
   closed = 0
   gate: Promise<void> | null = null
-  constructor(readonly requiresWtUserId = false) {}
+  constructor(readonly requiresWtUserId = false, readonly usesNickname = false, readonly source = 'fake') {}
   async resolvePlayer(): Promise<PlayerReference[]> {
     return this.candidates
   }
@@ -58,10 +70,16 @@ class FakeProvider implements PlayerStatsProvider {
   }
 }
 
-function setup(options: { ttlSeconds?: number; retryBaseSeconds?: number; retryMaxSeconds?: number; requiresWtUserId?: boolean } = {}) {
+function setup(options: {
+  ttlSeconds?: number
+  retryBaseSeconds?: number
+  retryMaxSeconds?: number
+  requiresWtUserId?: boolean
+  usesNickname?: boolean
+} = {}) {
   initDb(':memory:')
   clock = 1_790_000_000
-  const provider = new FakeProvider(options.requiresWtUserId)
+  const provider = new FakeProvider(options.requiresWtUserId, options.usesNickname)
   const service = new PlayerStatsService({
     provider,
     parserVersion: 'test',
@@ -92,6 +110,51 @@ test('one refresh at a time, one per player however often it is asked', async ()
   }
 })
 
+test('setup profile warmup covers a full candidate pool and lets regular requests go first', async () => {
+  const { provider, service } = setup()
+  try {
+    const players = Array.from({ length: 130 }, (_, index) =>
+      savePlayerIdentity({ wtUserId: String(100 + index), canonicalNick: `Player ${index}` }))
+    provider.answers = [failed('error')]
+    service.request(players[0]!.id)
+    const pending = players.map(player => service.queueSetupRefresh(player))
+    assert.equal(service.getMetrics().queued, 129)
+    assert.equal(service.queueSetupRefresh(players[0]!), pending[0])
+    assert.equal(service.queueScoutRefresh(players[128]!), pending[128])
+    assert.deepEqual(await Promise.all(pending), [false, ...Array.from({ length: 128 }, () => true), null])
+    assert.equal(provider.maxActive, 1)
+    for (const player of players.slice(0, 129)) assert.equal(service.queueSetupRefresh(player), null)
+    assert.equal(await service.queueSetupRefresh(players[129]!), true)
+    await service.waitForIdle()
+    assert.deepEqual(provider.fetched, [players[0]!, players[128]!, ...players.slice(1, 128), players[129]!]
+      .map(player => player.canonicalNick))
+  } finally {
+    await service.stop()
+    closeDb()
+  }
+})
+
+test('scout refreshes share the provider queue and report only saved successful snapshots', async () => {
+  const { provider, service } = setup()
+  try {
+    const alpha = savePlayerIdentity({ wtUserId: '101', canonicalNick: 'Alpha' })
+    const bravo = savePlayerIdentity({ wtUserId: '102', canonicalNick: 'Bravo' })
+    const charlie = savePlayerIdentity({ wtUserId: '103', canonicalNick: 'Charlie' })
+    provider.answers = [ok, failed('rate_limited')]
+    const first = service.queueScoutRefresh(alpha)
+    assert.ok(first)
+    assert.equal(service.queueScoutRefresh(alpha), first)
+    assert.deepEqual(await Promise.all([first, service.queueScoutRefresh(bravo), service.queueScoutRefresh(charlie)]), [true, false, false])
+    assert.equal(service.queueScoutRefresh(alpha), null)
+    assert.equal(service.queueScoutRefresh(charlie), null)
+    assert.equal(provider.maxActive, 1)
+    assert.deepEqual(provider.fetched, ['Alpha', 'Bravo'])
+  } finally {
+    await service.stop()
+    closeDb()
+  }
+})
+
 test('a fresh snapshot is not fetched again; past the TTL it is, and the old one is served meanwhile', async () => {
   const { provider, service, identity } = setup({ ttlSeconds: 3_600 })
   try {
@@ -112,6 +175,104 @@ test('a fresh snapshot is not fetched again; past the TTL it is, and the old one
     assert.equal(provider.fetched.length, 2)
   } finally {
     await service.stop()
+    closeDb()
+  }
+})
+
+test('a confirmed rename bypasses the old nickname miss before and after a service restart', async () => {
+  const { provider, service, identity } = setup({ usesNickname: true })
+  const restartedProvider = new FakeProvider(false, true)
+  const restarted = new PlayerStatsService({ provider: restartedProvider, parserVersion: 'test', now: () => clock })
+  try {
+    const playerId = identity('пума_из_ККБ', '101')
+    const anotherId = identity('FormerName', '102')
+    provider.answers = [failed('not_found'), failed('not_found')]
+    service.request(playerId)
+    service.request(anotherId)
+    await service.waitForIdle()
+    assert.equal(service.request(playerId).refreshQueued, false)
+
+    savePlayerIdentity({ identityId: playerId, wtUserId: '101', canonicalNick: 'Хвойник' })
+    assert.equal(service.request(playerId).refreshQueued, true)
+    assert.equal(service.request(playerId).nextRetryAt, null)
+    await service.waitForIdle()
+    assert.equal(getLatestPlayerExternalCheck(playerId, 'fake')?.nick, 'Хвойник')
+    assert.equal(getLatestPlayerExternalCheck(playerId, 'fake')?.status, 'ok')
+
+    await service.stop()
+    savePlayerIdentity({ identityId: anotherId, wtUserId: '102', canonicalNick: 'CurrentName' })
+    assert.equal(restarted.request(anotherId).refreshQueued, true)
+    await restarted.waitForIdle()
+    assert.equal(getLatestPlayerExternalCheck(anotherId, 'fake')?.nick, 'CurrentName')
+    assert.deepEqual(provider.fetched, ['пума_из_ККБ', 'FormerName', 'Хвойник'])
+    assert.deepEqual(restartedProvider.fetched, ['CurrentName'])
+  } finally {
+    await Promise.all([service.stop(), restarted.stop()])
+    closeDb()
+  }
+})
+
+test('a prior official parser failure is retried once with the current parser', async () => {
+  const { provider, service, identity } = setup({ usesNickname: true })
+  try {
+    const playerId = identity('Pilot', '101')
+    savePlayerExternalSnapshot({
+      identityId: playerId,
+      source: provider.source,
+      sourcePlayerId: 'Pilot',
+      nick: 'Pilot',
+      fetchedAt: clock - 1,
+      sourceUpdatedAt: null,
+      status: 'not_found',
+      rawJson: null,
+      parserVersion: 'old-test',
+      error: 'Player not found',
+    })
+    provider.answers = [failed('not_found')]
+    assert.equal(service.request(playerId).refreshQueued, true)
+    await service.waitForIdle()
+    assert.equal(service.request(playerId).refreshQueued, false)
+    assert.deepEqual(provider.fetched, ['Pilot'])
+  } finally {
+    await service.stop()
+    closeDb()
+  }
+})
+
+test('an in-flight profile is reloaded when an ID-based provider confirms a rename', async () => {
+  const { provider, service, identity } = setup({ usesNickname: true })
+  const byId = new FakeProvider(true, false, 'id-provider')
+  const renamed: number[] = []
+  const accountService = new PlayerStatsService({
+    provider: byId,
+    parserVersion: 'test',
+    now: () => clock,
+    onNicknameChanged: (id) => renamed.push(id),
+  })
+  const { promise, resolve } = Promise.withResolvers<void>()
+  provider.gate = promise
+  try {
+    const playerId = identity('OldName', '101')
+    // Both names can exist by the time the profile response arrives.
+    const officialAnswer: Answer = (player) => ok({ ...player, wtUserId: null })
+    provider.answers = [officialAnswer, officialAnswer]
+    byId.answers = [(player) => ok({ ...player, nick: 'NewName' })]
+    service.request(playerId)
+    const pending = service.pending(playerId)
+    await new Promise<void>((ready) => setImmediate(ready))
+    assert.deepEqual(provider.fetched, ['OldName'])
+    await accountService.refreshNow(playerId)
+    assert.deepEqual(renamed, [playerId])
+    assert.equal(service.pending(playerId), pending)
+    resolve()
+    assert.equal(await pending, true)
+    assert.deepEqual(provider.fetched, ['OldName', 'NewName'])
+    assert.equal(provider.maxActive, 1)
+    assert.equal(getPlayerIdentityById(playerId)?.canonicalNick, 'NewName')
+    assert.equal(getLatestPlayerExternalSnapshot(playerId, provider.source)?.nick, 'NewName')
+  } finally {
+    resolve()
+    await Promise.all([service.stop(), accountService.stop()])
     closeDb()
   }
 })
@@ -164,8 +325,10 @@ test('a 429 pauses every player and drops queued refreshes; repeated 429s double
     const bravo = identity('Bravo', '102')
     provider.answers = [failed('rate_limited')]
     service.request(alpha)
-    service.request(bravo)
+    const setupRefresh = service.queueSetupRefresh(getPlayerIdentityById(bravo)!)
+    assert.ok(setupRefresh)
     await service.waitForIdle()
+    assert.equal(await setupRefresh, false)
     assert.deepEqual(provider.fetched, ['Alpha'], "Bravo's queued refresh was dropped")
     assert.equal(service.request(bravo).refreshQueued, false)
     clock += 60
@@ -255,11 +418,15 @@ test('stop drops queued refreshes, lets the running one finish and closes the pr
       open = resolve
     })
     const ids = ['Alpha', 'Bravo', 'Charlie'].map((nick, index) => identity(nick, String(300 + index)))
-    for (const id of ids) service.request(id)
+    service.request(ids[0]!)
+    service.request(ids[1]!)
+    const setupRefresh = service.queueSetupRefresh(getPlayerIdentityById(ids[2]!)!)
+    assert.ok(setupRefresh)
     await new Promise<void>((resolve) => setImmediate(resolve))
     assert.equal(provider.active, 1)
     const stopped = service.stop()
     assert.equal(service.request(ids[1]!).refreshQueued, false, 'nothing new is queued once stopping')
+    assert.equal(await setupRefresh, false)
     open()
     await stopped
     assert.deepEqual(provider.fetched, ['Alpha'])
@@ -267,5 +434,40 @@ test('stop drops queued refreshes, lets the running one finish and closes the pr
     assert.equal(getLatestPlayerExternalCheck(ids[0]!, 'fake')?.status, 'ok')
   } finally {
     closeDb()
+  }
+})
+
+test('file-backed refreshes persist compressed responses through the worker pool', async () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'wtbot-player-snapshot-worker-'))
+  const dbPath = path.join(root, 'snapshots.db')
+  const rawJson = JSON.stringify({ profile: 'Worker profile ║'.repeat(500) })
+  const provider = new FakeProvider()
+  provider.answers = [(player) => ({ ...ok(player), rawJson }), failed('error')]
+  const service = new PlayerStatsService({ provider, parserVersion: 'test', now: () => clock })
+  try {
+    initDb(dbPath, { allowCreate: true })
+    const alpha = savePlayerIdentity({ canonicalNick: 'Alpha', wtUserId: '301' }).id
+    const bravo = savePlayerIdentity({ canonicalNick: 'Bravo', wtUserId: '302' }).id
+    await Promise.all([service.refreshNow(alpha), service.refreshNow(alpha), service.refreshNow(bravo)])
+    assert.deepEqual(provider.fetched, ['Alpha', 'Bravo'])
+    assert.equal(provider.maxActive, 1)
+    assert.equal(getLatestPlayerExternalSnapshot(alpha, 'fake')?.rawJson, rawJson)
+    assert.equal(getLatestPlayerExternalCheck(bravo, 'fake')?.status, 'error')
+
+    const database = new DatabaseSync(dbPath, { readOnly: true })
+    try {
+      const row = database.prepare(`
+        SELECT typeof(raw_json) AS raw_type, typeof(raw_json_zstd) AS packed_type
+        FROM player_external_snapshots WHERE identity_id = ?
+      `).get(alpha)
+      assert.deepEqual({ ...row }, { raw_type: 'null', packed_type: 'blob' })
+    } finally {
+      database.close()
+    }
+  } finally {
+    await service.stop()
+    await closeWorkerPool()
+    closeDb()
+    rmSync(root, { recursive: true, force: true })
   }
 })

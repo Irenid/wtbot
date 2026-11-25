@@ -2,7 +2,7 @@ import { load, type CheerioAPI } from 'cheerio'
 import { config } from '../../config.js'
 import type { ParsedItem } from '../../db/index.js'
 import { readResponseJson, readResponseText } from '../../http-response.js'
-import type { ParserSource } from '../types.js'
+import { CHALLENGE_URL } from './wt-challenge.js'
 import { fetchWtResponse, WtRequestError, WT_USER_AGENT } from './wt-request.js'
 
 const PROFILE_URL = 'https://warthunder.com/en/community/userinfo/'
@@ -25,6 +25,12 @@ export interface PlayerProfile {
 export interface ParsedProfilePage {
   profile: PlayerProfile
   statistics: Record<PlayerMode, Record<string, string | null>>
+}
+
+export interface PlayerProfilePage {
+  html: string
+  url: string
+  parsed?: ParsedProfilePage
 }
 
 export interface PlayerReplayIdentity {
@@ -94,7 +100,7 @@ export class PlayerSchemaError extends Error {
   }
 }
 
-class PlayerHttpError extends Error {
+export class PlayerHttpError extends Error {
   constructor(
     readonly status: number,
     message: string,
@@ -134,15 +140,6 @@ function firstText($: CheerioAPI, selectors: string): string | null {
 function firstAttribute($: CheerioAPI, selectors: string, attribute: string): string | null {
   const value = $(selectors).first().attr(attribute)
   return typeof value === 'string' ? cleanText(value) : null
-}
-
-function looksLikeSessionPage($: CheerioAPI, html: string): boolean {
-  const body = $('body').text().replace(/\s+/g, ' ').trim().toLowerCase()
-  return (
-    $('input[type="password"], form[action*="login" i]').length > 0 ||
-    /cloudflare|access denied|forbidden|sign in|log in|войти/.test(body) ||
-    /cloudflare|access denied|forbidden/i.test(html.slice(0, 16_384))
-  )
 }
 
 function toAbsoluteHttpUrl(value: string | null, baseUrl: string): string | null {
@@ -213,7 +210,31 @@ function parseStatistics($: CheerioAPI): Record<PlayerMode, Record<string, strin
   }
 }
 
-const PROFILE_NOT_FOUND = /player\s+not\s+found|user\s+not\s+found|игрок не найден/i
+const PROFILE_NOT_FOUND = /(?:player|user)\s+not\s+found|игрок\s+не\s+найден/i
+const PROFILE_SIGN_IN = /\b(?:sign\s+in|log\s+in)\b|^войти$/i
+const PROFILE_ACCESS_DENIED = /^(?:just a moment|attention required|checking your browser|verify you are human|access denied|forbidden)\b/i
+
+function throwInvalidProfile($: CheerioAPI, nickname: string, url: string, hasProfile: boolean): never {
+  const title = $('title').text().trim()
+  if (
+    CHALLENGE_URL.test(url) || $('#challenge-form, #cf-challenge-running').length > 0
+    || PROFILE_ACCESS_DENIED.test(title)
+  ) {
+    throw new PlayerHttpError(403, `profile ${nickname}: the site returned a protection page`)
+  }
+  const body = $('body').clone()
+  body.find('script, style, template, nav, footer').remove()
+  if (PROFILE_NOT_FOUND.test(body.text())) {
+    throw new PlayerNotFoundError(`profile ${nickname}: player not found`)
+  }
+  if ($('input[type="password"]').length > 0 && (
+    PROFILE_SIGN_IN.test(title) || PROFILE_SIGN_IN.test($('h1').first().text().trim())
+  )) {
+    throw new PlayerSessionError(`profile ${nickname}: the site returned the sign-in page`)
+  }
+  const detail = hasProfile ? 'no nickname in the user-profile block' : 'no user-profile block'
+  throw new PlayerSchemaError(`profile ${nickname}: ${detail}`)
+}
 
 /**
  * Parses a profile page into the profile and its statistics. "Not found"
@@ -231,25 +252,18 @@ export function parsePlayerProfilePageHtml(
   const $ = load(html)
   const profile = $('.user-profile').first()
   if (profile.length === 0) {
-    if (looksLikeSessionPage($, html)) {
-      throw new PlayerSessionError(`profile ${requestedNickname}: the WT session expired or the site returned a protection page`)
-    }
-    if (PROFILE_NOT_FOUND.test($('body').text())) {
-      throw new PlayerNotFoundError(`profile ${requestedNickname}: player not found`)
-    }
-    throw new PlayerSchemaError(`profile ${requestedNickname}: no user-profile block`)
+    throwInvalidProfile($, requestedNickname, profileUrl, false)
   }
 
-  const nickname = firstText($, '.user-profile__data-nick a, .user-profile__data-nick')
-    ?? firstText($, '.user-profile h1, h1')
-  if (PROFILE_NOT_FOUND.test(nickname ?? $('body').text())) {
-    throw new PlayerNotFoundError(`profile ${requestedNickname}: player not found`)
-  }
-  if (nickname === null) {
-    throw new PlayerSchemaError(`profile ${requestedNickname}: no nickname in the user-profile block`)
-  }
-  if (/sign\s+in|log\s+in|войти/i.test(nickname)) {
-    throw new PlayerSessionError(`profile ${requestedNickname}: the site returned the sign-in page, update WT_COOKIE`)
+  const heading = firstText($, '.user-profile h1') ?? firstText($, 'h1')
+  const requested = normalizeNickname(requestedNickname)
+  const nickname = firstText($, '.user-profile__data-nick a') ?? firstText($, '.user-profile__data-nick')
+    ?? (heading !== null && normalizeNickname(heading) === requested ? heading : null)
+  if (
+    nickname === null
+    || (PROFILE_NOT_FOUND.test(nickname) && normalizeNickname(nickname) !== requested)
+  ) {
+    throwInvalidProfile($, requestedNickname, profileUrl, true)
   }
 
   const clanValue = firstText($, '.user-profile__data-clan a, .user-profile__data-clan')
@@ -258,10 +272,10 @@ export function parsePlayerProfilePageHtml(
     : null
   const dataRows = profile.children('ul').first().children('li')
   const levelRow = dataRows.filter((_, element) =>
-    /^(?:level|уровень)\b/i.test($(element).text().trim()),
+    /^(?:level|уровень)(?=[^\p{L}\d_]|$)/iu.test($(element).text().trim()),
   ).first()
   const registrationRow = dataRows.filter((_, element) =>
-    /^(?:registration(?: date)?|registered|дата регистрации)\b/i.test($(element).text().trim()),
+    /^(?:registration(?: date)?|registered|дата регистрации)(?=[^\p{L}\d_]|$)/iu.test($(element).text().trim()),
   ).first()
   const levelValue = firstText($, '.user-profile__data-level, .user-profile [class*="level"]')
     ?? cleanText(levelRow.text())
@@ -419,17 +433,45 @@ export function replayDataForPlayer(page: ReplayPage, nickname: string): {
  * limit as the scheduled wt-players source. Separate from parsing: the
  * player-stats provider reads every statistics block of the same page.
  */
+interface WtPlayerService {
+  fetchPlayerProfileHtml: typeof fetchPlayerProfileHtml
+  findReplayAccounts: typeof findReplayAccounts
+  collectPlayerItem: typeof collectPlayerItem
+}
+
+let playerService: WtPlayerService | null = null
+
+export function setWtPlayerService(service: WtPlayerService): void {
+  playerService = service
+}
+
 export async function fetchPlayerProfileHtml(
   nickname: string,
-): Promise<{ html: string; url: string }> {
-  const url = new URL(PROFILE_URL)
+): Promise<PlayerProfilePage> {
+  if (playerService) return playerService.fetchPlayerProfileHtml(nickname)
+  try {
+    return await requestPlayerProfile(nickname, 'en')
+  } catch (error) {
+    if (!(error instanceof PlayerNotFoundError || error instanceof PlayerSchemaError)) throw error
+    // Both locales must confirm a miss before it receives the long negative TTL.
+    try {
+      return await requestPlayerProfile(nickname, 'ru')
+    } catch (localizedError) {
+      if (localizedError instanceof PlayerNotFoundError) throw error
+      throw localizedError
+    }
+  }
+}
+
+async function requestPlayerProfile(nickname: string, locale: 'en' | 'ru'): Promise<PlayerProfilePage> {
+  const url = new URL(`/${locale}/community/userinfo/`, PROFILE_URL)
   url.searchParams.set('nick', nickname)
   let response: Response
   try {
     response = await fetchWtResponse(url, {
       headers: {
         accept: 'text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7',
-        'accept-language': 'en,en-US;q=0.9,en-GB;q=0.8,ru;q=0.7',
+        'accept-language': locale === 'ru' ? 'ru,ru-RU;q=0.9,en;q=0.8' : 'en,en-US;q=0.9,en-GB;q=0.8,ru;q=0.7',
         'cache-control': 'no-cache',
         pragma: 'no-cache',
         priority: 'u=0, i',
@@ -446,29 +488,32 @@ export async function fetchPlayerProfileHtml(
         'sec-gpc': '1',
         'upgrade-insecure-requests': '1',
         'user-agent': WT_USER_AGENT,
-        referer: `https://warthunder.com/en/community/searchplayers?name=${encodeURIComponent(nickname.toLowerCase())}`,
+        referer: `${url.origin}/${locale}/community/searchplayers?name=${encodeURIComponent(nickname.toLowerCase())}`,
       },
     }, `profile ${nickname}`)
   } catch (error) {
+    if (error instanceof WtRequestError && error.status !== 404) {
+      throw new PlayerHttpError(error.status, error.message)
+    }
     throwPlayerRequestError(error, nickname)
   }
   if (/login\.gaijin\.net|\/login(?:[/?]|$)/i.test(response.url)) {
     await response.body?.cancel().catch(() => undefined)
-    throw new PlayerSessionError(`profile ${nickname}: redirected to the sign-in page, renew WT_COOKIE`)
+    throw new PlayerSessionError(`profile ${nickname}: redirected to the sign-in page`)
   }
-  const profileContentType = response.headers.get('content-type')?.toLowerCase() ?? ''
-  const contentType = profileContentType
+  const contentType = response.headers.get('content-type')?.toLowerCase() ?? ''
   if (!contentType.includes('html')) {
     await response.body?.cancel().catch(() => undefined)
     throw new PlayerSchemaError(`profile ${nickname}: the server returned no HTML (Content-Type: ${contentType || 'missing'})`)
   }
   const html = await readResponseText(response, MAX_PROFILE_BYTES, `profile ${nickname}`)
-  return { html, url: response.url || url.toString() }
+  const profileUrl = response.url || url.toString()
+  return { html, url: profileUrl, parsed: parsePlayerProfilePageHtml(html, nickname, profileUrl) }
 }
 
 async function fetchProfile(nickname: string): Promise<ParsedProfilePage> {
   const page = await fetchPlayerProfileHtml(nickname)
-  return parsePlayerProfilePageHtml(page.html, nickname, page.url)
+  return page.parsed ?? parsePlayerProfilePageHtml(page.html, nickname, page.url)
 }
 
 async function fetchReplayPage(nickname: string): Promise<ReplayPage> {
@@ -523,6 +568,7 @@ async function fetchReplayPage(nickname: string): Promise<ReplayPage> {
  * Needs WT_COOKIE; an empty list does not prove there is no such account.
  */
 export async function findReplayAccounts(nickname: string): Promise<Array<{ userId: string; name: string }>> {
+  if (playerService) return playerService.findReplayAccounts(nickname)
   if (config.wtCookie.trim() === '') throw new PlayerSessionError(`${nickname}: WT_COOKIE is not set`)
   const page = await fetchReplayPage(nickname)
   const wanted = normalizeNickname(nickname)
@@ -550,13 +596,12 @@ async function collectPlayer(nickname: string): Promise<PlayerData> {
 }
 
 /**
- * Collects one profile through the same transport, cookie jar and rate limit
- * as the scheduled wt-players source. Exported for the voice player board: a
- * player who first joins a voice channel need not be in WT_PLAYER_NAMES.
+ * Collects one profile through the shared transport, cookie jar and rate limit.
+ * Used on demand by the voice player board.
  *
- * Every player collection runs through one queue, so the scheduler and the
- * board never request the same profile at once and HTTP requests keep one
- * order (fetchWtResponse spaces the requests themselves).
+ * Every player collection runs through one queue, so concurrent board refreshes
+ * never request the same profile at once and HTTP requests keep one order
+ * (fetchWtResponse spaces the requests themselves).
  */
 const playerCollectionTail: { current: Promise<void> } = { current: Promise.resolve() }
 const playerCollections = new Map<string, Promise<ParsedItem>>()
@@ -576,6 +621,7 @@ async function collectPlayerItemUnsafe(nickname: string): Promise<ParsedItem> {
 }
 
 export function collectPlayerItem(nickname: string): Promise<ParsedItem> {
+  if (playerService) return playerService.collectPlayerItem(nickname)
   const key = normalizeNickname(nickname)
   if (key === '') return Promise.reject(new Error('the player nick is empty'))
   const existing = playerCollections.get(key)
@@ -598,42 +644,4 @@ export function collectPlayerItem(nickname: string): Promise<ParsedItem> {
   playerCollections.set(key, result)
   playerCollectionTail.current = result.then(() => undefined, () => undefined)
   return result
-}
-
-export const wtPlayers: ParserSource = {
-  name: 'wt-players',
-  intervalMs: 30 * 60_000,
-  async run(signal) {
-    const nicknames = config.playerNames
-    if (nicknames.length === 0) return { summary: 'WT_PLAYER_NAMES is empty, nothing to collect', items: [] }
-    if (config.wtCookie.trim() === '') {
-      throw new Error('WT_COOKIE is not set: wt-players needs a signed-in WT session')
-    }
-
-    const items: ParsedItem[] = []
-    const errors: string[] = []
-    // Players go one by one through the shared queue on purpose: a 429 or a
-    // lost session must stop the batch without further requests.
-    for (const nickname of nicknames) {
-      signal.throwIfAborted()
-      try {
-        items.push(await collectPlayerItem(nickname))
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        if (error instanceof PlayerSessionError || (error instanceof PlayerHttpError && error.status === 429)) {
-          throw new Error(message)
-        }
-        errors.push(`${nickname}: ${message}`)
-        console.error(`[parser:wt-players] ${nickname}: ${message}`)
-      }
-    }
-
-    if (items.length === 0 && errors.length > 0) {
-      throw new Error(`no player could be collected: ${errors.join(' | ')}`)
-    }
-    // The player board reads "errors:" as a partial update (parserState)
-    let summary = `Players collected: ${items.length}/${nicknames.length}`
-    if (errors.length > 0) summary += `; errors: ${errors.join(' | ')}`
-    return { summary, items }
-  },
 }

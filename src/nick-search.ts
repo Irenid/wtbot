@@ -150,13 +150,6 @@ function soundOf(text: string): string {
   return out
 }
 
-/** The look view of a text: see the module comment. */
-export const foldNick = (text: string): string => lookOf(plain(text))
-/** The read view of a text: see the module comment. */
-export const foldRead = (text: string): string => readOf(plain(text))
-/** The sound view of a text: see the module comment. */
-export const foldSound = (text: string): string => soundOf(plain(text))
-
 // ---------- keyboard layout ----------
 
 const QWERTY = "`qwertyuiop[]asdfghjkl;'zxcvbnm,."

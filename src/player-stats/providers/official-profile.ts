@@ -1,9 +1,11 @@
 import {
   fetchPlayerProfileHtml,
   parsePlayerProfilePageHtml,
+  PlayerHttpError,
   PlayerNotFoundError,
   PlayerSchemaError,
   PlayerSessionError,
+  type PlayerProfilePage,
 } from '../../parsers/sources/wt-player.js'
 import { WtRequestError } from '../../parsers/sources/wt-request.js'
 import {
@@ -26,22 +28,16 @@ import {
 } from '../types.js'
 
 /**
- * Account-статистика с публичной страницы профиля warthunder.com.
+ * Account statistics from the public warthunder.com profile.
  *
- * Профиль ключуется ником: числового user id на странице нет (он приходит
- * только из реплеев), поэтому resolvePlayer возвращает ссылку по нику, а
- * wtUserId остаётся тем, что уже известно identity из локальных боёв.
- *
- * В raw snapshot кладётся не HTML страницы, а извлечённые строки: HTML меняется
- * при каждой загрузке (токены, реклама), и дедупликация по content_hash тогда
- * никогда бы не срабатывала, а база росла бы на 120 КБ за проверку.
+ * The page is keyed by nickname and does not publish the WT user id.
+ * Store the extracted fields so HTML changes do not defeat snapshot deduplication.
  */
 
 export interface OfficialProfileProviderOptions {
-  /** Возвращает Unix-время в секундах. */
+  /** Unix time in seconds. */
   now?: () => number
-  /** Загрузка страницы; подменяется в тестах. */
-  fetchProfile?: (nickname: string) => Promise<{ html: string; url: string }>
+  fetchProfile?: (nickname: string) => Promise<PlayerProfilePage>
 }
 
 interface ProfileDocument {
@@ -61,41 +57,36 @@ function platformFromNick(nick: string): string | null {
   return nick.match(/@(psn|live|epic)$/i)?.[1]?.toLowerCase() ?? null
 }
 
-/** Раскладывает ошибки транспорта и разбора по статусам snapshot. */
 function failureStatus(error: unknown): PlayerStatsFailureStatus {
   if (error instanceof PlayerNotFoundError) return 'not_found'
   if (error instanceof PlayerSessionError) return 'private'
   if (error instanceof PlayerSchemaError) return 'schema_error'
   if (error instanceof ProfileStatsLayoutError) return 'schema_error'
   if (error instanceof PlayerStatsSchemaError) return 'schema_error'
-  if (error instanceof WtRequestError) {
+  if (error instanceof PlayerHttpError || error instanceof WtRequestError) {
     if (error.status === 404) return 'not_found'
-    if (error.status === 401 || error.status === 403) return 'private'
     if (error.status === 429) return 'rate_limited'
-    return 'error'
   }
   return 'error'
 }
 
 export class OfficialProfileProvider implements PlayerStatsProvider {
   readonly source = OFFICIAL_PROFILE_SOURCE
+  readonly usesNickname = true
 
   private readonly now: () => number
-  private readonly loadProfile: (nickname: string) => Promise<{ html: string; url: string }>
+  private readonly loadProfile: NonNullable<OfficialProfileProviderOptions['fetchProfile']>
 
   constructor(options: OfficialProfileProviderOptions = {}) {
     this.now = options.now ?? (() => Math.floor(Date.now() / 1_000))
     this.loadProfile = options.fetchProfile ?? fetchPlayerProfileHtml
   }
 
-  /**
-   * Профиль адресуется ником, поэтому поиска как такового нет: возвращается
-   * ровно одна ссылка, а фактический ник берётся уже со страницы.
-   */
+  /** The profile page supplies the exact spelling of the nickname. */
   resolvePlayer(nick: string): Promise<PlayerReference[]> {
     const normalized = nick.trim()
     if (normalized === '') {
-      return Promise.reject(new Error('Ник для профиля warthunder.com не может быть пустым'))
+      return Promise.reject(new Error('The warthunder.com profile requires a nickname'))
     }
     return Promise.resolve([{
       source: this.source,
@@ -108,10 +99,10 @@ export class OfficialProfileProvider implements PlayerStatsProvider {
 
   async fetchPlayerStats(player: PlayerReference): Promise<RawPlayerStats> {
     if (player.source !== this.source) {
-      throw new Error(`PlayerReference источника ${player.source} нельзя передать в ${this.source}`)
+      throw new Error(`Cannot use a ${player.source} player reference with ${this.source}`)
     }
     const nickname = player.nick.trim()
-    if (nickname === '') throw new Error('Профиль warthunder.com требует непустой ник')
+    if (nickname === '') throw new Error('The warthunder.com profile requires a nickname')
     const fetchedAt = this.now()
 
     let document: ProfileDocument
@@ -129,16 +120,15 @@ export class OfficialProfileProvider implements PlayerStatsProvider {
       }
     }
 
-    // Профиль адресуется ником. Если страница показала другой ник, это чужой
-    // аккаунт (ник переименован или занят заново) — не приписываем его identity.
-    if (document.nick.trim().toLowerCase() !== nickname.toLowerCase()) {
+    // The page can confirm spelling and case. A different nickname requires ID-based evidence.
+    if (document.nick.trim().normalize('NFC').toLowerCase() !== nickname.normalize('NFC').toLowerCase()) {
       return {
         player,
         fetchedAt,
         sourceUpdatedAt: null,
-        status: 'not_found',
+        status: 'schema_error',
         rawJson: null,
-        error: `Страница профиля показала другой ник: ${document.nick.trim().slice(0, 64)}`,
+        error: `The profile returned a different nickname: ${document.nick.trim().slice(0, 64)}`,
         normalized: null,
       }
     }
@@ -150,15 +140,12 @@ export class OfficialProfileProvider implements PlayerStatsProvider {
         player: {
           source: this.source,
           sourcePlayerId: document.nick,
-          // Страница профиля не публикует числовой id и найдена по нику, поэтому
-          // provider не подтверждает wt_user_id: связь остаётся exact_nick,
-          // а не user_id с высокой уверенностью.
+          // A page found by nickname cannot confirm the WT user id.
           wtUserId: null,
           nick: document.nick,
           platform: platformFromNick(document.nick) ?? player.platform,
         },
         fetchedAt,
-        // Профиль не сообщает время своего обновления.
         sourceUpdatedAt: null,
         status: 'ok',
         rawJson,
@@ -180,9 +167,7 @@ export class OfficialProfileProvider implements PlayerStatsProvider {
 
   private async readProfile(nickname: string): Promise<ProfileDocument> {
     const page = await this.loadProfile(nickname)
-    // Разбор шапки заодно отличает «игрок не найден» и страницу входа от
-    // настоящей смены вёрстки.
-    const parsed = parsePlayerProfilePageHtml(page.html, nickname, page.url)
+    const parsed = page.parsed ?? parsePlayerProfilePageHtml(page.html, nickname, page.url)
     return {
       nick: parsed.profile.nickname,
       clan: parsed.profile.clan,

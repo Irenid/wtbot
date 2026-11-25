@@ -2,8 +2,8 @@
 
 How the player search (`/api/players`, the home page; `/scout`'s player
 autocomplete) finds a nick typed with mistakes, and why its weights are what
-they are. Code: `src/nick-search.ts`; contract: AGENTS.md section 8, "Player
-search". Measured on 2026-10-08 on a database copy: 20,086 nick keys of
+they are. Code: `src/nick-search.ts`; contract: `src/web/AGENTS.md` ("Player
+search"). Measured on 2026-10-08 on a database copy: 20,086 nick keys of
 replays, identities and aliases.
 
 ## What nicks look like

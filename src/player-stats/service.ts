@@ -1,4 +1,5 @@
 import {
+  getDbWorkerPath,
   getLatestPlayerExternalCheck,
   getLatestPlayerExternalStats,
   getPlayerIdentityById,
@@ -6,9 +7,11 @@ import {
   savePlayerExternalSnapshot,
   savePlayerIdentity,
 } from '../db/index.js'
+import { runWorkerTask, transferableBuffer } from '../workers/pool.js'
 import { PLAYER_EXTERNAL_SNAPSHOT_STATUSES, PLAYER_STATS_TTL_SECONDS } from './types.js'
 import {
   PlayerStatsProviderFailure,
+  type PlayerExternalSnapshotInput,
   type PlayerExternalStats,
   type PlayerIdentity,
   type PlayerReference,
@@ -21,6 +24,7 @@ import {
 const DEFAULT_TTL_SECONDS = PLAYER_STATS_TTL_SECONDS
 const DEFAULT_RETRY_BASE_SECONDS = 5 * 60
 const DEFAULT_RETRY_MAX_SECONDS = 6 * 60 * 60
+const SETUP_REFRESH_QUEUE_LIMIT = 128
 
 export interface PlayerStatsServiceOptions {
   provider: PlayerStatsProvider
@@ -28,13 +32,14 @@ export interface PlayerStatsServiceOptions {
   ttlSeconds?: number
   retryBaseSeconds?: number
   retryMaxSeconds?: number
+  onNicknameChanged?: (identityId: number) => void
   /** Возвращает Unix-время в секундах. */
   now?: () => number
 }
 
 interface PendingJob {
-  promise: Promise<void>
-  resolve: () => void
+  promise: Promise<boolean>
+  resolve: (updated: boolean) => void
   reject: (error: unknown) => void
 }
 
@@ -66,6 +71,19 @@ function emptyMetrics(): PlayerStatsServiceMetrics {
   }
 }
 
+async function persistPlayerSnapshot(snapshot: PlayerExternalSnapshotInput): Promise<void> {
+  const dbPath = getDbWorkerPath()
+  if (dbPath === null) {
+    savePlayerExternalSnapshot(snapshot)
+    return
+  }
+  const rawJson = snapshot.rawJson === null ? null : transferableBuffer(Buffer.from(snapshot.rawJson))
+  await runWorkerTask(
+    { kind: 'persist-player-snapshot', input: { dbPath, snapshot: { ...snapshot, rawJson } } },
+    { priority: 'normal', timeoutMs: 30_000, transferList: rawJson === null ? [] : [rawJson] },
+  )
+}
+
 /**
  * Ленивая однослотовая очередь provider-а. request() всегда читает SQLite
  * синхронно и только планирует refresh, поэтому внешний сервис не блокирует web/ingest.
@@ -76,8 +94,10 @@ export class PlayerStatsService {
   private readonly ttlSeconds: number
   private readonly retryBaseSeconds: number
   private readonly retryMaxSeconds: number
+  private readonly onNicknameChanged: PlayerStatsServiceOptions['onNicknameChanged']
   private readonly now: () => number
   private readonly queue: number[] = []
+  private readonly setupQueue: number[] = []
   private readonly jobs = new Map<number, PendingJob>()
   private readonly failureCounts = new Map<number, number>()
   private readonly nextRetryByIdentity = new Map<number, number>()
@@ -94,6 +114,7 @@ export class PlayerStatsService {
 
   constructor(options: PlayerStatsServiceOptions) {
     this.provider = options.provider
+    this.onNicknameChanged = options.onNicknameChanged
     this.parserVersion = options.parserVersion.trim()
     if (this.parserVersion === '') throw new Error('parserVersion не может быть пустым')
     this.ttlSeconds = positiveSeconds(options.ttlSeconds, DEFAULT_TTL_SECONDS, 'ttlSeconds')
@@ -120,35 +141,16 @@ export class PlayerStatsService {
   request(identityId: number): PlayerStatsCacheResult {
     this.metrics.requests += 1
     const identity = getPlayerIdentityById(identityId)
-    if (identity === null) throw new Error(`Identity ${identityId} не найдена`)
+    if (identity === null) throw new Error(`Player identity ${identityId} was not found`)
     const now = this.currentTime()
     const stats = getLatestPlayerExternalStats(identity.id, this.provider.source)
     const lastCheck = getLatestPlayerExternalCheck(identity.id, this.provider.source)
-    const active = this.jobs.get(identity.id)
-    let refreshQueued = active !== undefined
-
-    const canResolve = identity.wtUserId !== null || this.provider.requiresWtUserId !== true
-    if (active === undefined && this.accepting && canResolve) {
-      if (lastCheck?.status === 'ok' && now - lastCheck.lastCheckedAt < this.ttlSeconds) {
-        this.metrics.skippedFresh += 1
-      } else if (now < this.pausedUntil) {
-        this.metrics.skippedBackoff += 1
-      } else {
-        const nextRetryAt = this.nextRetryAt(identity.id, lastCheck)
-        if (nextRetryAt !== null && now < nextRetryAt) {
-          this.metrics.skippedBackoff += 1
-        } else {
-          const job = this.enqueue(identity.id)
-          void job.promise.catch(() => undefined)
-          refreshQueued = true
-        }
-      }
-    }
-
+    const refreshQueued = this.queueIfDue(identity, now, lastCheck) !== null
+    const currentCheck = this.checkForNickname(identity, lastCheck)
     const latestSuccessfulCheck = stats?.snapshot.lastCheckedAt ?? null
     const stale = stats !== null && (
-      lastCheck?.status !== 'ok'
-      || lastCheck.id !== stats.snapshot.id
+      currentCheck?.status !== 'ok'
+      || currentCheck.id !== stats.snapshot.id
       || latestSuccessfulCheck === null
       || now - latestSuccessfulCheck >= this.ttlSeconds
     )
@@ -156,13 +158,30 @@ export class PlayerStatsService {
       stats,
       stale,
       refreshQueued,
-      lastCheck,
-      nextRetryAt: this.nextRetryAt(identity.id, lastCheck),
+      lastCheck: currentCheck,
+      nextRetryAt: this.nextRetryAt(identity.id, currentCheck),
     }
   }
 
-  /** The identity's queued or running refresh; null — none. Settles when it ends (rejects as the job does). */
-  pending(identityId: number): Promise<void> | null {
+  /** Queue a setup profile behind regular requests without loading cached vehicle rows. */
+  queueSetupRefresh(identity: PlayerIdentity): Promise<boolean> | null {
+    if (!this.accepting) return null
+    const pending = this.pending(identity.id)
+    if (pending !== null) return pending
+    if (this.setupQueue.length >= SETUP_REFRESH_QUEUE_LIMIT) return null
+    this.metrics.requests += 1
+    const now = this.currentTime()
+    return this.queueIfDue(identity, now, getLatestPlayerExternalCheck(identity.id, this.provider.source), 'setup')?.promise ?? null
+  }
+
+  /** Scout reads the snapshots in a worker. Queue a check without decoding the cached stats here. */
+  queueScoutRefresh(identity: PlayerIdentity): Promise<boolean> | null {
+    this.metrics.requests += 1
+    return this.queueIfDue(identity, this.currentTime(), getLatestPlayerExternalCheck(identity.id, this.provider.source))?.promise ?? null
+  }
+
+  /** The identity's queued or running refresh. Resolves true when a usable snapshot was stored. */
+  pending(identityId: number): Promise<boolean> | null {
     return this.jobs.get(identityId)?.promise ?? null
   }
 
@@ -184,11 +203,11 @@ export class PlayerStatsService {
     if (this.stopPromise !== null) return this.stopPromise
     this.accepting = false
 
-    const cancelled = this.queue.splice(0)
+    const cancelled = [...this.queue.splice(0), ...this.setupQueue.splice(0)]
     for (const identityId of cancelled) {
       if (identityId === this.activeIdentityId) continue
       const job = this.jobs.get(identityId)
-      job?.resolve()
+      job?.resolve(false)
       this.jobs.delete(identityId)
     }
 
@@ -220,35 +239,77 @@ export class PlayerStatsService {
     return value
   }
 
+  private checkForNickname(
+    identity: PlayerIdentity,
+    lastCheck: ReturnType<typeof getLatestPlayerExternalCheck>,
+  ): typeof lastCheck {
+    if (!this.provider.usesNickname || lastCheck === null) return lastCheck
+    if (lastCheck.nick !== identity.canonicalNick) return null
+    // Retry failures from an older profile parser when the account is requested again.
+    return lastCheck.status !== 'ok' && lastCheck.parserVersion !== this.parserVersion ? null : lastCheck
+  }
+
   private nextRetryAt(
     identityId: number,
     lastCheck: ReturnType<typeof getLatestPlayerExternalCheck>,
   ): number | null {
+    if (lastCheck === null || lastCheck.status === 'ok') return null
     const inMemory = this.nextRetryByIdentity.get(identityId)
     if (inMemory !== undefined) return inMemory
-    if (lastCheck !== null && lastCheck.status !== 'ok') {
-      const delay = lastCheck.status === 'private' || lastCheck.status === 'not_found'
-        ? this.ttlSeconds
-        : this.retryBaseSeconds
-      return lastCheck.lastCheckedAt + delay
-    }
-    return null
+    const delay = lastCheck.status === 'private' || lastCheck.status === 'not_found'
+      ? this.ttlSeconds
+      : this.retryBaseSeconds
+    return lastCheck.lastCheckedAt + delay
   }
 
-  private enqueue(identityId: number): PendingJob {
-    if (!this.accepting) throw new Error('Сервис статистики игроков уже останавливается')
-    const existing = this.jobs.get(identityId)
-    if (existing !== undefined) return existing
+  private queueIfDue(
+    identity: PlayerIdentity, now: number, lastCheck: ReturnType<typeof getLatestPlayerExternalCheck>,
+    priority: 'normal' | 'setup' = 'normal',
+  ): PendingJob | null {
+    if (this.jobs.has(identity.id)) return this.enqueue(identity.id, priority)
+    if (!this.accepting || (identity.wtUserId === null && this.provider.requiresWtUserId === true)) return null
+    const currentCheck = this.checkForNickname(identity, lastCheck)
+    if (currentCheck !== lastCheck) {
+      this.failureCounts.delete(identity.id)
+      this.nextRetryByIdentity.delete(identity.id)
+    }
+    if (currentCheck?.status === 'ok' && now - currentCheck.lastCheckedAt < this.ttlSeconds) {
+      this.metrics.skippedFresh += 1
+      return null
+    }
+    if (now < this.pausedUntil || now < (this.nextRetryAt(identity.id, currentCheck) ?? 0)) {
+      this.metrics.skippedBackoff += 1
+      return null
+    }
+    const job = this.enqueue(identity.id, priority)
+    void job.promise.catch(() => undefined)
+    return job
+  }
 
-    let resolve!: () => void
+  private enqueue(identityId: number, priority: 'normal' | 'setup' = 'normal'): PendingJob {
+    const existing = this.jobs.get(identityId)
+    if (existing !== undefined) {
+      if (priority === 'normal') {
+        const index = this.setupQueue.indexOf(identityId)
+        if (index !== -1) {
+          this.setupQueue.splice(index, 1)
+          this.queue.push(identityId)
+        }
+      }
+      return existing
+    }
+    if (!this.accepting) throw new Error('Player stats service is stopping')
+
+    let resolve!: (updated: boolean) => void
     let reject!: (error: unknown) => void
-    const promise = new Promise<void>((resolveJob, rejectJob) => {
+    const promise = new Promise<boolean>((resolveJob, rejectJob) => {
       resolve = resolveJob
       reject = rejectJob
     })
     const job = { promise, resolve, reject }
     this.jobs.set(identityId, job)
-    this.queue.push(identityId)
+    const queue = priority === 'setup' ? this.setupQueue : this.queue
+    queue.push(identityId)
     this.metrics.queued += 1
     this.scheduleDrain()
     return job
@@ -259,7 +320,7 @@ export class PlayerStatsService {
     this.drainScheduled = true
     setImmediate(() => {
       this.drainScheduled = false
-      void this.drain()
+      void this.drain().catch((error: unknown) => console.warn('[player-stats] refresh queue failed:', errorMessage(error)))
     })
   }
 
@@ -268,7 +329,7 @@ export class PlayerStatsService {
     this.draining = true
     try {
       for (;;) {
-        const identityId = this.queue.shift()
+        const identityId = this.queue.shift() ?? this.setupQueue.shift()
         if (identityId === undefined) break
         const job = this.jobs.get(identityId)
         if (job === undefined) continue
@@ -276,7 +337,7 @@ export class PlayerStatsService {
           // Queued before the source answered 429: dropped, a later request queues it again.
           this.metrics.skippedBackoff += 1
           this.jobs.delete(identityId)
-          job.resolve()
+          job.resolve(false)
           continue
         }
         this.activeIdentityId = identityId
@@ -286,7 +347,7 @@ export class PlayerStatsService {
           this.metrics.byStatus[status] += 1
           if (status === 'ok') this.metrics.succeeded += 1
           else this.metrics.failed += 1
-          job.resolve()
+          job.resolve(status === 'ok')
         } catch (error) {
           this.metrics.failed += 1
           this.metrics.byStatus.error += 1
@@ -298,7 +359,7 @@ export class PlayerStatsService {
       }
     } finally {
       this.draining = false
-      if (this.queue.length > 0) this.scheduleDrain()
+      if (this.queue.length > 0 || this.setupQueue.length > 0) this.scheduleDrain()
       else if (this.jobs.size === 0) {
         for (const resolve of this.idleWaiters) resolve()
         this.idleWaiters.clear()
@@ -307,21 +368,28 @@ export class PlayerStatsService {
   }
 
   private async runRefresh(identityId: number): Promise<RawPlayerStats['status']> {
-    const identity = getPlayerIdentityById(identityId)
-    if (identity === null) throw new Error(`Identity ${identityId} исчезла до refresh`)
-    let result: RawPlayerStats
-    try {
-      const reference = await this.resolveReference(identity)
-      result = await this.provider.fetchPlayerStats(reference)
-    } catch (error) {
-      result = this.failureResult(identity, error)
+    let identity = getPlayerIdentityById(identityId)
+    if (identity === null) throw new Error(`Player identity ${identityId} disappeared before refresh`)
+    let result = await this.fetchStats(identity)
+    if (
+      this.accepting && this.provider.usesNickname
+      && (result.status === 'ok' || result.status === 'not_found' || result.status === 'schema_error')
+    ) {
+      // An ID-based source may have confirmed a rename while this request was in flight.
+      const current = getPlayerIdentityById(identityId)
+      if (current !== null && current.canonicalNick !== identity.canonicalNick) {
+        identity = current
+        this.failureCounts.delete(identityId)
+        this.nextRetryByIdentity.delete(identityId)
+        result = await this.fetchStats(identity)
+      }
     }
 
     if (result.player.source !== this.provider.source) {
       result = {
         ...result,
         status: 'schema_error',
-        error: 'Provider вернул PlayerReference другого source',
+        error: 'Provider returned a player reference from a different source',
         normalized: null,
       }
     }
@@ -329,7 +397,7 @@ export class PlayerStatsService {
       result = {
         ...result,
         status: 'schema_error',
-        error: 'Успешный ответ provider-а не содержит rawJson или normalized metrics',
+        error: 'Successful provider response is missing raw JSON or normalized metrics',
         normalized: null,
       }
     }
@@ -337,27 +405,28 @@ export class PlayerStatsService {
       result = {
         ...result,
         status: 'schema_error',
-        error: 'Неуспешный ответ provider-а содержит normalized metrics',
+        error: 'Failed provider response contains normalized metrics',
         normalized: null,
       }
     }
     if (result.status !== 'ok' && (result.error === null || result.error.trim() === '')) {
-      result = { ...result, error: `Provider вернул статус ${result.status} без описания ошибки` }
+      result = { ...result, error: `Provider returned status ${result.status} without an error description` }
     }
 
+    let nicknameChanged = false
     if (result.status === 'ok') {
       try {
-        this.updateIdentity(identity, result)
+        nicknameChanged = this.updateIdentity(identity, result)
       } catch (error) {
         result = {
           ...result,
           status: 'schema_error',
-          error: `Не удалось связать identity с ответом provider-а: ${errorMessage(error)}`,
+          error: `Could not link the player identity to the provider response: ${errorMessage(error)}`,
           normalized: null,
         }
       }
     }
-    savePlayerExternalSnapshot({
+    await persistPlayerSnapshot({
       identityId,
       source: this.provider.source,
       sourcePlayerId: result.player.sourcePlayerId,
@@ -370,6 +439,7 @@ export class PlayerStatsService {
       error: result.error,
       normalized: result.normalized,
     })
+    if (nicknameChanged) this.onNicknameChanged?.(identityId)
 
     // A 429 pauses every refresh, doubling while they repeat: the per-player back-off alone let the next players hit it again.
     if (result.status === 'rate_limited') {
@@ -396,6 +466,14 @@ export class PlayerStatsService {
       this.nextRetryByIdentity.set(identityId, this.currentTime() + delay)
     }
     return result.status
+  }
+
+  private async fetchStats(identity: PlayerIdentity): Promise<RawPlayerStats> {
+    try {
+      return await this.provider.fetchPlayerStats(await this.resolveReference(identity))
+    } catch (error) {
+      return this.failureResult(identity, error)
+    }
   }
 
   private async resolveReference(identity: PlayerIdentity): Promise<PlayerReference> {
@@ -434,22 +512,30 @@ export class PlayerStatsService {
     return reference
   }
 
-  private updateIdentity(identity: PlayerIdentity, result: RawPlayerStats): void {
+  private updateIdentity(identity: PlayerIdentity, result: RawPlayerStats): boolean {
+    const current = getPlayerIdentityById(identity.id)
+    if (current === null) throw new Error(`Player identity ${identity.id} disappeared during refresh`)
     const wtUserId = result.player.wtUserId
-    if (identity.wtUserId !== null && wtUserId !== null && identity.wtUserId !== wtUserId) {
-      throw new Error('Provider вернул wt_user_id, не совпадающий с identity')
+    if (current.wtUserId !== null && wtUserId !== null && current.wtUserId !== wtUserId) {
+      throw new Error('Provider returned a WT user id that does not match the identity')
     }
     if (wtUserId !== null) {
       const existing = getPlayerIdentityByWtUserId(wtUserId)
       if (existing !== null && existing.id !== identity.id) {
-        throw new Error(`wt_user_id ${wtUserId} уже принадлежит другой identity`)
+        throw new Error(`WT user id ${wtUserId} already belongs to another identity`)
       }
     }
+    const nicknameChangedDuringRefresh = current.canonicalNick !== identity.canonicalNick
+    if (this.provider.usesNickname && nicknameChangedDuringRefresh) {
+      throw new Error('The nickname changed while the provider was reading its profile')
+    }
+    // An overlapping ID-based check can still save its stats for the same account.
+    const canonicalNick = nicknameChangedDuringRefresh ? current.canonicalNick : result.player.nick
     savePlayerIdentity({
       identityId: identity.id,
-      wtUserId: identity.wtUserId ?? wtUserId,
-      canonicalNick: result.player.nick,
-      platform: result.player.platform ?? identity.platform,
+      wtUserId: current.wtUserId ?? wtUserId,
+      canonicalNick,
+      platform: nicknameChangedDuringRefresh ? current.platform : result.player.platform ?? current.platform,
       aliases: [{
         source: this.provider.source,
         externalId: result.player.sourcePlayerId,
@@ -459,6 +545,7 @@ export class PlayerStatsService {
         matchConfidence: wtUserId === null ? 'medium' : 'high',
       }],
     })
+    return canonicalNick !== current.canonicalNick
   }
 
   private failureResult(identity: PlayerIdentity, error: unknown): RawPlayerStats {

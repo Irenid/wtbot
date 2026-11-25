@@ -426,13 +426,9 @@ export interface BotText {
       fresh(time: string): string
     }
     voiceIntro: string
-    configuredIntro: string
     voiceLoaded(inVoice: number, loaded: number): string
-    collected(collected: number, configured: number): string
-    missing(nicks: string): string
     omitted(shown: number, total: number): string
     emptyVoice: { name: string; value: string }
-    emptyConfigured: { name: string; value: string }
     moved(channel: string): string
     replies: {
       guildOnly: string

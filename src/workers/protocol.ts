@@ -1,4 +1,5 @@
 import type { BattleInput, DbMaintenanceResult, PlayerReplayInsights, ScoutStatSharkBattles, ScoutTeamRow, SitePlayerSearchHit } from '../db/index.js'
+import type { PlayerExternalSnapshotInput } from '../player-stats/types.js'
 import type { Locale } from '../i18n/index.js'
 import type { MissionDocSummary, MissionInfo } from '../wrpl/mission-info.js'
 import type { ReplayResults, WrplHeader } from '../wrpl/replay.js'
@@ -223,6 +224,10 @@ export interface WorkerTaskMap {
       contentHash: string
     }
     output: { sqliteMs: number }
+  }
+  'persist-player-snapshot': {
+    input: { dbPath: string; snapshot: Omit<PlayerExternalSnapshotInput, 'rawJson'> & { rawJson: ArrayBuffer | null } }
+    output: null
   }
   'warm-sqlite': {
     input: { dbPath: string; statements: string[] }

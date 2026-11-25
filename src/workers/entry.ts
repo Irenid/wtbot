@@ -483,6 +483,19 @@ async function updatePlayerStatBoardPublication(
   }
 }
 
+async function persistPlayerSnapshot(
+  input: Extract<AnyWorkerTask, { kind: 'persist-player-snapshot' }>['input'],
+): Promise<{ value: null; transfer: [] }> {
+  const [{ database }, { savePlayerExternalSnapshot }] = await Promise.all([
+    ingestDatabase(input.dbPath),
+    import('../db/index.js'),
+  ])
+  const { rawJson: bytes, ...snapshot } = input.snapshot
+  const rawJson = bytes === null ? null : Buffer.from(bytes).toString('utf8')
+  savePlayerExternalSnapshot({ ...snapshot, rawJson }, database)
+  return { value: null, transfer: [] }
+}
+
 async function warmSqlite(
   input: Extract<AnyWorkerTask, { kind: 'warm-sqlite' }>['input'],
 ): Promise<{ value: { elapsedMs: number; statements: number }; transfer: [] }> {
@@ -1287,6 +1300,8 @@ async function execute(task: AnyWorkerTask): Promise<{ value: unknown; transfer:
       return recordParseResult(task.input)
     case 'update-player-stat-board-publication':
       return updatePlayerStatBoardPublication(task.input)
+    case 'persist-player-snapshot':
+      return persistPlayerSnapshot(task.input)
     case 'warm-sqlite':
       return warmSqlite(task.input)
     case 'read-site-dashboard-stats':

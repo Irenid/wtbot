@@ -2,9 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
   cachedNickIndex,
-  foldNick,
-  foldRead,
-  foldSound,
   NickIndex,
   prepareNickQuery,
   rankNicks,
@@ -18,32 +15,42 @@ const score = (query: string, nick: string) => {
   return result && [result.cost, result.kind, result.literal]
 }
 
+const LOOK_VIEW = 0
+const READ_VIEW = 1
+const SOUND_VIEW = 2
+
+function folded(text: string, view: number): string {
+  const prepared = prepareNickQuery(text).views.find((candidate) => candidate.view === view)
+  assert.ok(prepared)
+  return prepared.folded
+}
+
 test('the look view folds look-alikes to Latin, letters and digits only', () => {
-  assert.equal(foldNick('Zоroaster'), 'zoroaster') // Cyrillic о
-  assert.equal(foldNick('__Blеssеd__'), 'blessed') // Cyrillic е
-  assert.equal(foldNick('ВеТеРоК'), 'betepok')
-  assert.equal(foldNick('ΛNDERS'), 'anders')
-  assert.equal(foldNick('Zefix_7@psn'), 'zefix7')
-  assert.equal(foldNick('Loupák'), 'loupak')
-  assert.equal(foldNick('ёлка'), foldNick('Елка'))
-  assert.equal(foldNick('山田 妖精'), '山田妖精')
+  assert.equal(folded('Zоroaster', LOOK_VIEW), 'zoroaster') // Cyrillic о
+  assert.equal(folded('__Blеssеd__', LOOK_VIEW), 'blessed') // Cyrillic е
+  assert.equal(folded('ВеТеРоК', LOOK_VIEW), 'betepok')
+  assert.equal(folded('ΛNDERS', LOOK_VIEW), 'anders')
+  assert.equal(folded('Zefix_7@psn', LOOK_VIEW), 'zefix7')
+  assert.equal(folded('Loupák', LOOK_VIEW), 'loupak')
+  assert.equal(folded('ёлка', LOOK_VIEW), folded('Елка', LOOK_VIEW))
+  assert.equal(folded('山田 妖精', LOOK_VIEW), '山田妖精')
 })
 
 test('the read view reads Latin look-alikes and volapuk as Russian', () => {
-  assert.equal(foldRead('AKYJIA'), 'акула')
-  assert.equal(foldRead('4ert_Ha_CB9I3u'), 'чертнасвязи')
-  assert.equal(foldRead('AIIOSTOJI'), 'апостол')
-  assert.equal(foldRead('BblMblCEJI'), 'вымысел')
-  assert.equal(foldRead('Ветерок'), 'ветерок')
+  assert.equal(folded('AKYJIA', READ_VIEW), 'акула')
+  assert.equal(folded('4ert_Ha_CB9I3u', READ_VIEW), 'чертнасвязи')
+  assert.equal(folded('AIIOSTOJI', READ_VIEW), 'апостол')
+  assert.equal(folded('BblMblCEJI', READ_VIEW), 'вымысел')
+  assert.equal(folded('Ветерок', READ_VIEW), 'ветерок')
 })
 
 test('the sound view merges spellings of one sound', () => {
-  assert.equal(foldSound('Ветерок'), foldSound('veterok'))
-  assert.equal(foldSound('Хулиган'), foldSound('khuligan'))
-  assert.equal(foldSound('Хулиган'), foldSound('huligan'))
-  assert.equal(foldSound('Цапля'), foldSound('tsaplya'))
-  assert.equal(foldSound('Цапля'), foldSound('caplja'))
-  assert.equal(foldSound('Щука'), foldSound('shchuka'))
+  assert.equal(folded('Ветерок', SOUND_VIEW), folded('veterok', SOUND_VIEW))
+  assert.equal(folded('Хулиган', SOUND_VIEW), folded('khuligan', SOUND_VIEW))
+  assert.equal(folded('Хулиган', SOUND_VIEW), folded('huligan', SOUND_VIEW))
+  assert.equal(folded('Цапля', SOUND_VIEW), folded('tsaplya', SOUND_VIEW))
+  assert.equal(folded('Цапля', SOUND_VIEW), folded('caplja', SOUND_VIEW))
+  assert.equal(folded('Щука', SOUND_VIEW), folded('shchuka', SOUND_VIEW))
 })
 
 test('a query switches to the other keyboard layout', () => {

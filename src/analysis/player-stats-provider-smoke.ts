@@ -7,10 +7,12 @@ import {
   getPlayerIdentityAliases,
   getPlayerIdentityByWtUserId,
   initDb,
+  savePlayerExternalSnapshot,
   savePlayerIdentity,
 } from '../db/index.js'
-import { PlayerNotFoundError, PlayerSessionError } from '../parsers/sources/wt-player.js'
+import { PlayerHttpError, PlayerNotFoundError, PlayerSessionError } from '../parsers/sources/wt-player.js'
 import { WtRequestError } from '../parsers/sources/wt-request.js'
+import { PlayerStatsCoordinator, type PlayerStatsComparison } from '../player-stats/comparison.js'
 import { OFFICIAL_PROFILE_PARSER_VERSION } from '../player-stats/normalizer.js'
 import { OfficialProfileProvider } from '../player-stats/providers/official-profile.js'
 import { PlayerStatsService } from '../player-stats/service.js'
@@ -20,6 +22,7 @@ import {
   type PlayerStatsProvider,
   type RawPlayerStats,
 } from '../player-stats/types.js'
+import { buildServer } from '../web/index.js'
 
 /** Фрагмент страницы профиля с той же разметкой, что и на warthunder.com. */
 function profileFixture(nick: string): string {
@@ -68,7 +71,8 @@ async function verifyOfficialProfileProvider(): Promise<void> {
       requested.push(nickname)
       if (nickname === 'Missing') throw new PlayerNotFoundError(`профиль ${nickname}: игрок не найден`)
       if (nickname === 'Expired') throw new PlayerSessionError(`профиль ${nickname}: сессия WT истекла`)
-      if (nickname === 'Limited') throw new WtRequestError(429, false, 'HTTP 429')
+      if (nickname === 'Limited') throw new PlayerHttpError(429, 'HTTP 429')
+      if (nickname === 'Protected') throw new WtRequestError(403, true, 'HTTP 403')
       if (nickname === 'Broken') {
         return { html: '<html><body><div class="user-profile"><ul><li class="user-profile__data-nick">Broken</li></ul></div></body></html>', url: 'https://warthunder.com/' }
       }
@@ -127,6 +131,7 @@ async function verifyOfficialProfileProvider(): Promise<void> {
     ['Missing', 'not_found'],
     ['Expired', 'private'],
     ['Limited', 'rate_limited'],
+    ['Protected', 'error'],
     ['Broken', 'schema_error'],
   ] as const) {
     const failed = await provider.fetchPlayerStats({
@@ -140,7 +145,67 @@ async function verifyOfficialProfileProvider(): Promise<void> {
     assert.equal(failed.normalized, null)
     assert.ok(failed.error !== null && failed.error !== '')
   }
-  assert.deepEqual(requested, ['Venukbr', 'Missing', 'Expired', 'Limited', 'Broken'])
+  assert.deepEqual(requested, ['Venukbr', 'Missing', 'Expired', 'Limited', 'Protected', 'Broken'])
+}
+
+async function verifyRenamedOfficialProfile(): Promise<void> {
+  const requested: string[] = []
+  const currentNick = 'Хвойник'
+  const oldNick = 'пума_из_ККБ'
+  const now = 2_000
+  const provider = new OfficialProfileProvider({
+    now: () => now,
+    fetchProfile: async (nick) => {
+      requested.push(nick)
+      return { html: profileFixture(currentNick), url: 'https://warthunder.com/ru/community/userinfo/' }
+    },
+  })
+  const service = new PlayerStatsService({ provider, parserVersion: OFFICIAL_PROFILE_PARSER_VERSION, now: () => now })
+  const coordinator = new PlayerStatsCoordinator({ externalService: service })
+  initDb(':memory:')
+  const app = buildServer({
+    getBotStatus: () => ({ online: false, tag: null, guilds: 0, uptimeSec: 0 }),
+    refreshVoice: async () => ({ players: 0, clans: 0 }),
+    playerStats: coordinator,
+  })
+  try {
+    const identity = savePlayerIdentity({
+      wtUserId: '101',
+      canonicalNick: currentNick,
+      aliases: [{ source: 'wrpl', externalId: '101', nick: oldNick, seenAt: now - 60, matchMethod: 'user_id', matchConfidence: 'high' }],
+    })
+    savePlayerExternalSnapshot({
+      identityId: identity.id,
+      source: provider.source,
+      sourcePlayerId: oldNick,
+      nick: oldNick,
+      fetchedAt: now - 5,
+      sourceUpdatedAt: null,
+      status: 'not_found',
+      rawJson: null,
+      parserVersion: OFFICIAL_PROFILE_PARSER_VERSION,
+      error: 'Player not found',
+    })
+    const before = await app.inject('/api/players/101')
+    assert.equal(before.statusCode, 200)
+    assert.deepEqual(before.json().accounts, [])
+    const refresh = await app.inject({ method: 'POST', url: '/api/player-stats', payload: { player: oldNick } })
+    assert.equal(refresh.statusCode, 200)
+    const { stats } = refresh.json<{ stats: PlayerStatsComparison }>()
+    assert.equal(stats.account.refreshQueued, true)
+    assert.equal(stats.account.lastCheckStatus, null)
+    await service.waitForIdle()
+    assert.deepEqual(requested, [currentNick])
+    const after = await app.inject('/api/players/101')
+    assert.equal(after.statusCode, 200)
+    const profile = after.json<{ player: { nick: string }; accounts: { source: string; status: string }[] }>()
+    assert.equal(profile.player.nick, currentNick)
+    assert.equal(profile.accounts.find((account) => account.source === provider.source)?.status, 'ok')
+  } finally {
+    await app.close()
+    await service.stop()
+    closeDb()
+  }
 }
 
 interface FixtureResult {
@@ -378,5 +443,6 @@ async function verifyService(): Promise<void> {
 }
 
 await verifyOfficialProfileProvider()
+await verifyRenamedOfficialProfile()
 await verifyService()
 console.log(`Профиль warthunder.com ${OFFICIAL_PROFILE_PARSER_VERSION}, TTL и stale fallback: smoke-тест пройден`)

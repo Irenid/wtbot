@@ -258,8 +258,8 @@ const STATSHARK_WAIT_MS = 3 * 60_000
 
 /** StatShark refreshes for /scout pictures (src/index.ts wraps the lazy StatShark service). */
 export interface ScoutStatSharkSource {
-  /** Queues a refresh of the player's snapshot unless a fresh one exists; settles when it ends; null — nothing queued. */
-  refresh(userId: string): Promise<void> | null
+  /** Null when nothing was queued. True after a usable snapshot has been saved. */
+  refresh(userId: string): Promise<boolean> | null
 }
 
 export interface ScoutImageReport {
@@ -468,7 +468,7 @@ export async function scoutFromImage(
           return null
         }
       })
-      .filter((refresh): refresh is Promise<void> => refresh !== null)
+      .filter((refresh): refresh is Promise<boolean> => refresh !== null)
     if (queued.length > 0) {
       first.statShark.pending = true
       update = (async () => {

@@ -14,8 +14,8 @@ import { mapConcurrent } from '../concurrency.js'
 import {
   getDbWorkerPath,
   getEnabledPlayerStatBoards,
+  getItemByExternalId,
   getLatestItems,
-  getLatestParsePerSource,
   getPlayerStatBoard,
   getVoicePresence,
   getWtPlayerSnapshotAtOrBefore,
@@ -28,6 +28,7 @@ import {
   type VoicePresenceRow,
 } from '../db/index.js'
 import { botText, type BotText, type Locale, type PlayerFetchError } from '../i18n/index.js'
+import { normalizePlayerSearchKey } from '../nick-search.js'
 import {
   collectPlayerItem,
   normalizeNickname as normalizedNickname,
@@ -36,8 +37,10 @@ import {
   PlayerSessionError,
 } from '../parsers/sources/wt-player.js'
 import type { PlayerStatsComparison, PlayerStatsCoordinator } from '../player-stats/comparison.js'
+import type { WtUserIdLookupResult, WtUserIdResolver } from '../player-stats/id-lookup.js'
 import { runWorkerTask } from '../workers/pool.js'
 import { boardAudience } from './access.js'
+import { getLinkedDiscordPlayer } from './discord-player-link.js'
 import { guildLocale } from './locale.js'
 
 const SOURCE = 'wt-players'
@@ -121,6 +124,8 @@ const voiceFetches = new Map<string, {
 let boardClient: Client | null = null
 let pendingTick = false
 let playerStatsCoordinator: PlayerStatsCoordinator | null = null
+let playerIdLookup: Pick<WtUserIdResolver, 'resolve'> | null = null
+const accountIdLookups = new Map<string, Promise<WtUserIdLookupResult>>()
 let accountRefreshWait: Promise<void> | null = null
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -245,7 +250,7 @@ function playerField(entry: PlayerBoardEntry, t: BotText): { name: string; value
   const voiceLine = voice === undefined
     ? null
     : `🎙️ ${escapeMarkdown(voice.channelName)} (<#${voice.channelId}>)`
-  if (current === null) {
+  if (current === null && entry.item.id !== 0) {
     return {
       name: escapeMarkdown(entry.item.title || text.unknownPlayer).slice(0, 256),
       value: [voiceLine, text.unknownFormat]
@@ -254,31 +259,40 @@ function playerField(entry: PlayerBoardEntry, t: BotText): { name: string; value
       inline: false,
     }
   }
-  const previous = entry.baselineData ? playerView(entry.baselineData, current.nickname, text.unknownPlayer) : null
-  const profile = [
-    voiceLine,
-    current.clan ? text.squadron(escapeMarkdown(current.clan)) : text.noSquadron,
-    current.level === null ? null : text.level(current.level),
-    current.registrationDate ? text.registered(escapeMarkdown(current.registrationDate)) : null,
-    text.replaysFound(t.number(current.replayCount)),
-  ].filter((part): part is string => part !== null)
-  const lines = [
-    profile.join(' · '),
-    modeLine(text.modes.arcade, '🕹️', current.statistics['arcade'], previous?.statistics['arcade'] ?? null, t),
-    modeLine(text.modes.realistic, '🎯', current.statistics['realistic'], previous?.statistics['realistic'] ?? null, t),
-    modeLine(text.modes.simulation, '🛠️', current.statistics['simulation'], previous?.statistics['simulation'] ?? null, t),
-  ]
+  const previous = current !== null && entry.baselineData ? playerView(entry.baselineData, current.nickname, text.unknownPlayer) : null
+  const lines: string[] = []
+  if (current !== null) {
+    const profile = [
+      voiceLine,
+      current.clan ? text.squadron(escapeMarkdown(current.clan)) : text.noSquadron,
+      current.level === null ? null : text.level(current.level),
+      current.registrationDate ? text.registered(escapeMarkdown(current.registrationDate)) : null,
+      text.replaysFound(t.number(current.replayCount)),
+    ].filter((part): part is string => part !== null)
+    lines.push(
+      profile.join(' · '),
+      modeLine(text.modes.arcade, '🕹️', current.statistics['arcade'], previous?.statistics['arcade'] ?? null, t),
+      modeLine(text.modes.realistic, '🎯', current.statistics['realistic'], previous?.statistics['realistic'] ?? null, t),
+      modeLine(text.modes.simulation, '🛠️', current.statistics['simulation'], previous?.statistics['simulation'] ?? null, t),
+    )
+  } else if (voiceLine !== null) {
+    lines.push(voiceLine)
+  }
   if (entry.account !== undefined && entry.account !== null) lines.push(accountLine(entry.account, t))
   if (entry.accountError !== undefined && entry.accountError !== null) {
     lines.push(text.statistics(text.lookup[entry.accountError]))
   }
-  if (entry.fetchState === 'loading') lines.push(text.profileLoading)
-  if (entry.fetchState === 'unavailable') lines.push(text.profileUnavailable)
-  if (entry.fetchState === 'error') lines.push(text.profileError[entry.fetchError ?? 'other'])
-  if (previous === null) lines.push(text.firstDay)
+  const externalFallback = current === null && (entry.account?.account.totals.length ?? 0) > 0
+  if (!externalFallback) {
+    if (entry.fetchState === 'loading') lines.push(text.profileLoading)
+    if (entry.fetchState === 'unavailable') lines.push(text.profileUnavailable)
+    if (entry.fetchState === 'error') lines.push(text.profileError[entry.fetchError ?? 'other'])
+  }
+  if (current !== null && previous === null) lines.push(text.firstDay)
+  const nickname = current?.nickname ?? entry.account?.player.nick ?? (entry.item.title || text.unknownPlayer)
   return {
-    name: escapeMarkdown(current.nickname).slice(0, 256),
-    value: lines.join('\n').slice(0, 1024),
+    name: escapeMarkdown(nickname).slice(0, 256),
+    value: (lines.join('\n') || text.unknownFormat).slice(0, 1024),
     inline: false,
   }
 }
@@ -300,24 +314,18 @@ export function renderPlayerBoard(
   parse: ParseRecord | null,
   nowSec: number,
   configuredCount = entries.length,
-  missingNicknames: string[] = [],
+  _missingNicknames: string[] = [],
   options: PlayerBoardRenderOptions = {},
 ): PlayerBoardRender {
   const t = botText(options.locale)
   const text = t.playerBoard
-  const state = parserState(parse, nowSec, t)
+  const state = parse !== null ? parserState(parse, nowSec, t) : null
   const shown = entries.slice(0, MAX_RENDERED_PLAYERS)
-  const voiceMode = options.mode === 'voice' || entries.some((entry) => entry.voice !== undefined)
   const description = [
-    state.text,
-    voiceMode ? text.voiceIntro : text.configuredIntro,
+    state?.text ?? null,
+    text.voiceIntro,
     configuredCount > entries.length
-      ? voiceMode
-        ? text.voiceLoaded(configuredCount, entries.length)
-        : text.collected(entries.length, configuredCount)
-      : null,
-    !voiceMode && missingNicknames.length > 0
-      ? text.missing(`${missingNicknames.slice(0, 5).map((nickname) => escapeMarkdown(nickname)).join(', ')}${missingNicknames.length > 5 ? '…' : ''}`)
+      ? text.voiceLoaded(configuredCount, entries.length)
       : null,
   ].filter((line): line is string => line !== null)
   const candidateFields = shown.map((entry) => playerField(entry, t))
@@ -330,17 +338,17 @@ export function renderPlayerBoard(
     fields.push(field)
     usedCharacters += fieldCharacters
   }
-  const totalPlayers = voiceMode ? configuredCount : entries.length
+  const totalPlayers = Math.max(configuredCount, entries.length)
   const omitted = Math.max(0, totalPlayers - fields.length)
   if (omitted > 0) description.push(text.omitted(fields.length, totalPlayers))
   const embed = new EmbedBuilder()
     .setTitle(text.title)
-    .setColor(state.color)
+    .setColor(state?.color ?? 0x2ecc71)
     .setDescription(description.join('\n'))
     .setFooter({ text: text.footer })
 
   if (fields.length === 0) {
-    embed.addFields(voiceMode ? text.emptyVoice : text.emptyConfigured)
+    embed.addFields(text.emptyVoice)
   } else {
     embed.addFields(fields)
   }
@@ -355,25 +363,13 @@ export function renderPlayerBoard(
   return { payload, contentHash, playerCount: entries.length }
 }
 
-function placeholderItem(voice: VoicePresenceRow): StoredItem {
+function placeholderItem(voice: VoicePresenceRow, nickname: string): StoredItem {
   return {
     id: 0,
     source: SOURCE,
     externalId: `voice:${voice.guildId}:${voice.userId}`,
-    title: voice.wtNick,
-    data: {
-      profile: {
-        nickname: voice.wtNick,
-        clan: null,
-        level: null,
-        registrationDate: null,
-        avatar: null,
-      },
-      statistics: { arcade: {}, realistic: {}, simulation: {} },
-      replayIdentity: null,
-      replayCount: 0,
-      replays: [],
-    },
+    title: nickname,
+    data: null,
     updatedAt: 0,
     analysis: null,
   }
@@ -438,15 +434,31 @@ function fetchStateFor(
   return { state: 'loading', error: null }
 }
 
-function lookupAccountStats(nickname: string): {
+function queueAccountIdLookup(nick: string): void {
+  if (stopping || playerIdLookup === null) return
+  const key = normalizePlayerSearchKey(nick)
+  if (accountIdLookups.has(key)) return
+  const lookup = playerIdLookup.resolve(nick)
+  accountIdLookups.set(key, lookup)
+  void lookup.then((result) => {
+    if (result.status === 'found' && accountIdLookups.get(key) === lookup) requestPlayerBoardRefresh()
+  }).catch((error: unknown) => {
+    if (!stopping) console.warn('[player-board] account lookup failed:', fetchErrorMessage(error))
+  }).finally(() => {
+    if (accountIdLookups.get(key) === lookup) accountIdLookups.delete(key)
+  })
+}
+
+function lookupAccountStats(player: string): {
   account: PlayerStatsComparison | null
   error: AccountLookupError | null
 } {
   if (playerStatsCoordinator === null) return { account: null, error: null }
   try {
-    const result = playerStatsCoordinator.lookup({ player: nickname })
+    const result = playerStatsCoordinator.lookup({ player })
     if (result.status === 'ok') {
-      if (result.stats.account.refreshQueued && accountRefreshWait === null) {
+      if (result.stats.player.wtUserId === null) queueAccountIdLookup(player)
+      if (result.stats.accountSources.some((source) => source.refreshQueued) && accountRefreshWait === null) {
         const service = playerStatsCoordinator
         accountRefreshWait = service.waitForIdle()
           .then(() => requestPlayerBoardRefresh())
@@ -463,7 +475,7 @@ function lookupAccountStats(nickname: string): {
     }
     return { account: null, error: result.status === 'ambiguous' ? 'ambiguous' : 'unknown' }
   } catch (error) {
-    console.warn(`[player-board] account statistics of ${nickname}: ${fetchErrorMessage(error)}`)
+    console.warn(`[player-board] account statistics of ${player}: ${fetchErrorMessage(error)}`)
     return { account: null, error: 'error' }
   }
 }
@@ -487,7 +499,12 @@ function loadVoiceEntries(nowSec: number, shown: readonly VoicePresenceRow[], lo
 
   const cutoff = nowSec - DAY_SEC
   const entries = presence.slice(0, MAX_VOICE_PLAYERS_TO_LOAD).map((voice) => {
-    const item = latestByNickname.get(normalizedNickname(voice.wtNick)) ?? placeholderItem(voice)
+    const link = getLinkedDiscordPlayer(voice.userId)
+    const nickname = link?.wtNick ?? voice.wtNick
+    const localItem = link === undefined
+      ? latestByNickname.get(normalizedNickname(nickname))
+      : getItemByExternalId(SOURCE, link.wtUserId)
+    const item = localItem ?? placeholderItem(voice, nickname)
     const snapshot = item.id === 0
       ? null
       : getWtPlayerSnapshotAtOrBefore(item.externalId, item.title, cutoff)
@@ -495,8 +512,8 @@ function loadVoiceEntries(nowSec: number, shown: readonly VoicePresenceRow[], lo
     // Right after the history migration, updated_at proves the current value
     // did not change over the whole interval, so a zero delta is true.
     const unchangedForDay = item.id !== 0 && snapshot === null && currentData !== null && item.updatedAt <= cutoff
-    const fetchState = fetchStateFor(voice.wtNick, item, nowSec)
-    const account = lookupAccountStats(voice.wtNick)
+    const fetchState = fetchStateFor(nickname, item, nowSec)
+    const account = lookupAccountStats(link?.wtUserId ?? nickname)
     return {
       item,
       baselineData: snapshot?.data ?? (unchangedForDay ? currentData : null),
@@ -536,12 +553,11 @@ function buildCurrentRender(
   nowSec = Math.floor(Date.now() / 1000),
 ): PlayerBoardRender {
   const locale = boardLocale(client, guildId)
-  const parse = getLatestParsePerSource().find((entry) => entry.source === SOURCE) ?? null
   const presence = boardPresence(client, guildId, boardChannelId)
   const loaded = loadVoiceEntries(nowSec, presence, locale)
   return renderPlayerBoard(
     loaded.entries,
-    parse,
+    null,
     nowSec,
     presence.length,
     loaded.missingNicknames,
@@ -754,6 +770,8 @@ export function requestPlayerBoardRefresh(): void {
 
 export interface PlayerBoardPublisherOptions {
   playerStats?: PlayerStatsCoordinator | null
+  playerIdLookup?: Pick<WtUserIdResolver, 'resolve'> | null
+  refreshLinkedAccounts?: () => void
 }
 
 export function startPlayerBoardPublisher(
@@ -762,10 +780,20 @@ export function startPlayerBoardPublisher(
 ): void {
   boardClient = client
   playerStatsCoordinator = options.playerStats ?? null
+  playerIdLookup = options.playerIdLookup ?? null
   if (boardTimer !== null) return
   stopping = false
-  scheduleBoardTick(client)
-  boardTimer = setInterval(() => scheduleBoardTick(client), TICK_MS)
+  const tick = () => {
+    if (stopping) return
+    try {
+      options.refreshLinkedAccounts?.()
+    } catch (error) {
+      console.warn('[player-board] linked account refresh failed:', fetchErrorMessage(error))
+    }
+    scheduleBoardTick(client)
+  }
+  tick()
+  boardTimer = setInterval(tick, TICK_MS)
   boardTimer.unref()
   console.log('[player-board] board auto-update started')
 }
@@ -779,6 +807,8 @@ export async function stopPlayerBoardPublisher(): Promise<void> {
   pendingTick = false
   boardClient = null
   playerStatsCoordinator = null
+  playerIdLookup = null
+  accountIdLookups.clear()
   accountRefreshWait = null
   voiceFetches.clear()
   lastMessageValidation.clear()

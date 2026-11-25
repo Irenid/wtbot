@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
-import { EventEmitter } from 'node:events'
+import { EventEmitter, on } from 'node:events'
 import { OverwriteType, PermissionFlagsBits } from 'discord.js'
 
-// Конфиг импортируется лениво, поэтому smoke не требует WT-cookie и не делает
-// сетевых запросов; Discord token config читает только по требованию.
+// Set fixture configuration before importing the board.
 process.env['WT_COOKIE'] = ''
 process.env['WT_BROWSER_ENABLED'] = 'false'
+const linkedDiscordId = '100000000000000001'
+process.env['WT_DISCORD_PLAYER_LINKS'] = `${linkedDiscordId}:4242:ExternalPilot:ReportAlias`
 
 const db = await import('../db/index.js')
 type ParsedItem = import('../db/index.js').ParsedItem
@@ -18,9 +19,13 @@ const {
   saveItems,
   syncVoicePresence,
 } = db
-const { renderPlayerBoard } = await import('../bot/player-board.js')
-const { configurePlayerStatBoard, refreshPlayerStatBoard } = await import('../bot/player-board.js')
+const { configurePlayerStatBoard, refreshPlayerStatBoard, renderPlayerBoard, requestPlayerBoardRefresh, startPlayerBoardPublisher,
+  stopPlayerBoardPublisher } = await import('../bot/player-board.js')
+const { getLinkedDiscordPlayer, getLinkedPlayerByReportAlias } = await import('../bot/discord-player-link.js')
 const { startVoiceTracker } = await import('../bot/voice-tracker.js')
+const { PlayerStatsCoordinator } = await import('../player-stats/comparison.js')
+const { WtUserIdResolver } = await import('../player-stats/id-lookup.js')
+const { PlayerStatsService } = await import('../player-stats/service.js')
 
 class FakeClient extends EventEmitter {
   readonly guilds = {
@@ -132,6 +137,7 @@ try {
     payload: unknown
     edit: (payload: unknown) => Promise<unknown>
   }>()
+  const published = new EventEmitter()
   let nextMessageId = 1
   const textChannel = {
     isDMBased: () => false,
@@ -153,6 +159,7 @@ try {
         payload,
         edit: async (next: unknown) => {
           message.payload = next
+          published.emit('edit', next)
           return message
         },
       }
@@ -171,6 +178,86 @@ try {
   const configured = await configurePlayerStatBoard(discordLikeClient as never, guild.id, 'text-1')
   assert.equal(configured.playerCount, 1, 'the board leaves out a room some of its readers cannot see')
   assert.doesNotMatch(JSON.stringify([...messages.values()].map((message) => message.payload)), /Staff|Officer/)
+
+  const requested: Array<string | null> = []
+  const service = new PlayerStatsService({
+    parserVersion: 'test',
+    provider: {
+      source: 'statshark',
+      requiresWtUserId: true,
+      resolvePlayer: async () => [],
+      fetchPlayerStats: async (player) => {
+        requested.push(player.wtUserId)
+        const battles = player.wtUserId === '4242' ? 42 : 84
+        return {
+          player, fetchedAt: Math.floor(Date.now() / 1000), sourceUpdatedAt: null, status: 'ok',
+          rawJson: '{}', error: null, normalized: { totals: [{
+            gameType: null, mode: null, category: null, battles, victories: 27, defeats: battles - 27,
+            deaths: null, timePlayedSec: null, respawns: null, airKills: null, groundKills: null, navalKills: null,
+          }], vehicles: [] },
+        }
+      },
+    },
+  })
+  const coordinator = new PlayerStatsCoordinator({ externalServices: [service] })
+  const lookups: string[] = []
+  const idLookup = new WtUserIdResolver({
+    steps: [{
+      source: 'companion-profile', minIntervalMs: 0,
+      async find(nick) {
+        lookups.push(nick)
+        return nick === 'AutomaticPilot' ? [{ wtUserId: '4243', nick }] : []
+      },
+    }],
+    log: () => undefined,
+  })
+  try {
+    saveItems('wt-players', [{ ...item, externalId: '9999', title: 'ExternalPilot',
+      data: { ...item.data, profile: { nickname: 'ExternalPilot', clan: 'WRONG' } } }])
+    syncVoicePresence([])
+    startPlayerBoardPublisher(discordLikeClient as never, {
+      playerStats: coordinator,
+      playerIdLookup: idLookup,
+      refreshLinkedAccounts: () => {
+        assert.equal(getVoicePresence().length, 0)
+        const link = getLinkedDiscordPlayer(linkedDiscordId)
+        assert.ok(link)
+        const identity = db.getPlayerIdentityByWtUserId(link.wtUserId)
+        assert.ok(identity)
+        service.queueSetupRefresh(identity)
+      },
+    })
+    await coordinator.waitForIdle()
+    assert.deepEqual(requested, ['4242'], 'a configured account refreshes while nobody is in voice')
+    assert.equal(getLinkedPlayerByReportAlias('reportalias')?.wtUserId, '4242')
+    assert.deepEqual(db.findKnownPlayerMatches('ReportAlias'), [], 'the private alias is absent from public matching data')
+
+    const automaticUpdate = (async () => {
+      for await (const [payload] of on(published, 'edit', { signal: AbortSignal.timeout(5_000) })) {
+        if (JSON.stringify(payload).includes('84 account battles')) return
+      }
+    })()
+    syncVoicePresence([
+      { ...voiceEntry, userId: linkedDiscordId, displayName: 'Discord Alias', wtNick: 'Discord Alias' },
+      { ...voiceEntry, userId: 'automatic-user', displayName: 'AutomaticPilot (Tester)', wtNick: 'AutomaticPilot' },
+      staffEntry,
+    ])
+    requestPlayerBoardRefresh()
+    await automaticUpdate
+    const payload = JSON.stringify([...messages.values()].map((message) => message.payload))
+    assert.deepEqual(requested, ['4242', '4243'])
+    assert.deepEqual(lookups, ['AutomaticPilot'])
+    assert.equal(db.getPlayerIdentityByWtUserId('4243')?.canonicalNick, 'AutomaticPilot')
+    assert.match(payload, /ExternalPilot/)
+    assert.match(payload, /42 account battles/)
+    assert.match(payload, /84 account battles/)
+    assert.doesNotMatch(payload, /WRONG|Discord Alias|Staff|Officer|no WT session is set/)
+    assert.ok(!payload.includes(linkedDiscordId))
+  } finally {
+    await stopPlayerBoardPublisher()
+    await idLookup.stop()
+    await coordinator.stop()
+  }
   syncVoicePresence([])
 
   const client = new FakeClient()

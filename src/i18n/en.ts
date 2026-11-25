@@ -456,18 +456,11 @@ export const en: BotText = {
       fresh: (time) => `🟢 Data checked ${time}`,
     },
     voiceIntro: 'Only players in the watched voice channels are shown; fresh profiles load in the background.',
-    configuredIntro: 'The War Thunder source updates by itself about every 30 minutes.',
     voiceLoaded: (inVoice, loaded) => `In voice now: ${inVoice}; loaded on the board: ${loaded}.`,
-    collected: (collected, configured) => `Collected ${collected} of ${configured} configured players.`,
-    missing: (nicks) => `No current snapshot: ${nicks}.`,
     omitted: (shown, total) => `Showing ${shown} of ${total} players because of Discord's limits.`,
     emptyVoice: {
       name: 'Nobody is in the voice channels',
       value: 'When a player joins a watched voice channel, the board updates by itself.',
-    },
-    emptyConfigured: {
-      name: 'No data',
-      value: 'Add nicks to WT_PLAYER_NAMES and wait for a successful wt-players run.',
     },
     moved: (channel) => `The board moved to ${channel}. This message no longer updates.`,
     replies: {

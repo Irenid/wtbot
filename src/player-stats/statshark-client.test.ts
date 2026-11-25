@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { Page, Response } from 'playwright-core'
-import { fetchStatSharkBundle, StatSharkClientError } from './statshark-client.js'
+import { fetchStatSharkBundle, searchStatSharkNicks, StatSharkClientError } from './statshark-client.js'
 
 function browserFixture(
   hang: 'navigation' | 'body' | null,
@@ -140,3 +140,51 @@ for (const [name, challenge, clicks] of [
     assert.equal(fixture.clicks(), clicks)
   })
 }
+
+function nameSearchPage(body: string, status = 200) {
+  const ready = Promise.withResolvers<Response>()
+  let matches: ((response: Response) => boolean) | undefined
+  const page = {
+    route: async () => undefined,
+    unroute: async () => undefined,
+    close: async () => undefined,
+    goto: async (url: string) => assert.equal(url, 'https://statshark.net'),
+    waitForResponse: (predicate: (response: Response) => boolean) => {
+      matches = predicate
+      return ready.promise
+    },
+    locator: () => ({ first: () => ({
+      fill: async (nick: string) => {
+        assert.equal(nick, 'НовыйПилот')
+        const path = `/api/stat/GetIdByName?Name=${encodeURIComponent(nick)}&MaxCount=25`
+        const response = (url: string, code: number) => ({
+          url: () => url, status: () => code, request: () => ({ method: () => 'GET' }),
+          headers: () => ({}), body: async () => Buffer.from(body),
+        }) as unknown as Response
+        assert.ok(matches)
+        assert.equal(matches(response(`https://example.test${path}`, 200)), false)
+        assert.equal(matches(response('https://statshark.net/api/stat/GetIdByName?Name=Other', 200)), false)
+        assert.equal(matches(response(`https://statshark.net${path}`, 406)), false)
+        const result = response(`https://statshark.net${path}`, status)
+        assert.equal(matches(result), true)
+        ready.resolve(result)
+      },
+    }) }),
+  } as unknown as Page
+  return { withPage: async <T>(work: (page: Page) => Promise<T>) => work(page), timeoutMs: 500 }
+}
+
+test('StatShark name search reads numeric account keys from the site autocomplete', async () => {
+  const page = nameSearchPage(JSON.stringify({
+    '701': 'НовыйПилот', '702': { nick: 'НовыйПилот2' }, verified_slug: { nick: 'Another', verifiedslug: true },
+  }))
+  assert.deepEqual(await searchStatSharkNicks(' НовыйПилот ', page), [
+    { wtUserId: '701', nick: 'НовыйПилот' }, { wtUserId: '702', nick: 'НовыйПилот2' },
+  ])
+})
+
+test('StatShark name search surfaces rate limits and rejects an invalid reply', async () => {
+  await assert.rejects(searchStatSharkNicks('НовыйПилот', nameSearchPage('{}', 429)),
+    (error: unknown) => error instanceof StatSharkClientError && error.status === 429)
+  await assert.rejects(searchStatSharkNicks('НовыйПилот', nameSearchPage('{"701":null}')), /invalid name search results/)
+})

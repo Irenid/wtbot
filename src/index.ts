@@ -165,8 +165,7 @@ const scoutStatShark: ScoutStatSharkSource | null = statSharkPlayerStatsService 
       refresh(userId) {
         const resolution = resolveKnownPlayer(userId)
         if (resolution.status !== 'ok') return null
-        const cache = statSharkPlayerStatsService.request(resolution.identity.id)
-        return cache.refreshQueued ? statSharkPlayerStatsService.pending(resolution.identity.id) : null
+        return statSharkPlayerStatsService.queueScoutRefresh(resolution.identity)
       },
     }
 const playerStatsCoordinator = new PlayerStatsCoordinator({

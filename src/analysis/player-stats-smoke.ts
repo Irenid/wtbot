@@ -510,7 +510,7 @@ function main(): void {
         parserVersion: 'smoke-1',
         error: 'bad json',
       }),
-      /валидным JSON/,
+      /must be valid JSON/,
     )
     assert.throws(
       () => savePlayerExternalSnapshot({

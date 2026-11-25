@@ -459,18 +459,11 @@ export const ru: BotText = {
     },
     voiceIntro:
       'Показываются только игроки, которые сейчас находятся в отслеживаемых голосовых каналах; свежие профили догружаются в фоне.',
-    configuredIntro: 'Источник War Thunder обновляется автоматически примерно раз в 30 минут.',
     voiceLoaded: (inVoice, loaded) => `В голосе сейчас ${inVoice}; в табло загружено ${loaded}.`,
-    collected: (collected, configured) => `Собрано ${collected} из ${configured} настроенных игроков.`,
-    missing: (nicks) => `Нет текущего снимка: ${nicks}.`,
     omitted: (shown, total) => `Показано ${shown} из ${total} игроков из-за лимитов Discord.`,
     emptyVoice: {
       name: 'В голосовых каналах никого нет',
       value: 'Когда игрок зайдёт в отслеживаемый голосовой канал, табло обновится автоматически.',
-    },
-    emptyConfigured: {
-      name: 'Нет данных',
-      value: 'Добавьте ники в WT_PLAYER_NAMES и дождитесь успешного запуска wt-players.',
     },
     moved: (channel) => `Табло перенесено в ${channel}. Это сообщение больше не обновляется.`,
     replies: {

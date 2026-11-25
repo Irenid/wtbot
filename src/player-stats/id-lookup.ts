@@ -9,6 +9,8 @@ import {
 import { findReplayAccounts } from '../parsers/sources/wt-player.js'
 import { platformFromNick } from './comparison.js'
 import { COMPANION_PROFILE_SOURCE, searchCompanionNicks } from './providers/companion-profile.js'
+import { searchStatSharkNicks, StatSharkClientError } from './statshark-client.js'
+import { STATSHARK_SOURCE } from './statshark-normalizer.js'
 import type { PlayerIdentity } from './types.js'
 
 /** An account a source lists for a nick. */
@@ -34,11 +36,11 @@ export type WtUserIdLookupResult =
   | { status: 'not_found' }
   /** Several accounts on the nick, in local data or in one source. */
   | { status: 'ambiguous' }
-  /** The nick is not in local data: arbitrary input never reaches an external source. */
+  /** The caller requested a known-player lookup and the nick has no local evidence. */
   | { status: 'unknown_player' }
   /** MAX_PENDING nicks already wait. */
   | { status: 'busy' }
-  /** Every source failed, or the resolver is stopping. */
+  /** The search was incomplete, or the resolver is stopping. */
   | { status: 'error'; error: string }
 
 export interface WtUserIdResolverOptions {
@@ -55,11 +57,13 @@ const ERROR_TTL_MS = 5 * 60_000
 const MAX_OUTCOMES = 4_096
 /** Distinct nicks queued or running; more answer `busy` instead of growing the queue. */
 const MAX_PENDING = 32
-const ACCOUNT_ID = /^[1-9]\d*$/
+const ACCOUNT_ID = /^[1-9]\d{0,19}$/
 /** The companion host is not the warthunder.com queue; one request a second is its only pacing. */
 const COMPANION_INTERVAL_MS = 1_000
 /** The Replay API shares the warthunder.com queue (1.5 s spacing) with wt-replays: at most 6 a minute here. */
 const REPLAY_API_INTERVAL_MS = 10_000
+const STATSHARK_INTERVAL_MS = 10_000
+const STATSHARK_RATE_LIMIT_PAUSE_MS = 5 * 60_000
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -153,12 +157,21 @@ export class WtUserIdResolver {
 
   /** Never rejects. */
   resolve(nick: string): Promise<WtUserIdLookupResult> {
+    return this.resolveNick(nick, false)
+  }
+
+  /** For authenticated bot integrations that may submit a player's first known nick. */
+  discover(nick: string): Promise<WtUserIdLookupResult> {
+    return this.resolveNick(nick, true)
+  }
+
+  private resolveNick(nick: string, allowUnknown: boolean): Promise<WtUserIdLookupResult> {
     try {
       const query = nick.trim()
-      if (query === '' || query.length > 64) return Promise.resolve({ status: 'unknown_player' })
+      if (query === '' || query.length > 64 || /\p{Cc}/u.test(query)) return Promise.resolve({ status: 'unknown_player' })
       if (this.stopped) return Promise.resolve({ status: 'error', error: 'stopping' })
       const local = localResult(query)
-      if (local !== null) return Promise.resolve(local)
+      if (local !== null && (local.status !== 'unknown_player' || !allowUnknown)) return Promise.resolve(local)
       const key = normalizePlayerSearchKey(query)
       const outcome = this.outcomes.get(key)
       if (outcome !== undefined && outcome.expiresAt > this.now()) return Promise.resolve(outcome.result)
@@ -189,8 +202,7 @@ export class WtUserIdResolver {
     try {
       // An ingest or the previous lookup may have linked the nick while this one waited.
       const local = localResult(query)
-      if (local !== null) return local
-      result = await this.lookupExternally(query, key)
+      result = local !== null && local.status !== 'unknown_player' ? local : await this.lookupExternally(query, key)
     } catch (error) {
       // A failed write too: cached, so a broken database does not repeat the requests.
       result = { status: 'error', error: errorMessage(error) }
@@ -232,12 +244,15 @@ export class WtUserIdResolver {
       const [account] = accounts
       if (account === undefined) continue
       const [wtUserId, nick] = account
+      // Local evidence may have arrived while an external request was running.
+      const local = localResult(query)
+      if (local?.status === 'found' || local?.status === 'ambiguous') return local
       linkAccount(query, { wtUserId, nick }, step.source, Math.floor(this.now() / 1_000))
       this.log(`[player-id] ${query}: WT user id ${wtUserId} (${step.source})`)
       return { status: 'found', wtUserId }
     }
-    if (answered) {
-      this.log(`[player-id] ${query}: no account${errors.length > 0 ? `; failed: ${errors.join('; ')}` : ''}`)
+    if (answered && errors.length === 0) {
+      this.log(`[player-id] ${query}: no account`)
       return { status: 'not_found' }
     }
     const error = errors.length > 0 ? errors.join('; ') : 'no source answered'
@@ -260,7 +275,7 @@ export class WtUserIdResolver {
  * The public companion-app nick search (any account, a prefix list of 100),
  * then the Replay API by name (random battles of the last page, WT_COOKIE).
  */
-export function defaultWtUserIdLookupSteps(withReplayApi: boolean): WtUserIdLookupStep[] {
+export function defaultWtUserIdLookupSteps(withReplayApi: boolean, withStatShark = false): WtUserIdLookupStep[] {
   const steps: WtUserIdLookupStep[] = [{
     source: COMPANION_PROFILE_SOURCE,
     minIntervalMs: COMPANION_INTERVAL_MS,
@@ -275,6 +290,22 @@ export function defaultWtUserIdLookupSteps(withReplayApi: boolean): WtUserIdLook
       minIntervalMs: REPLAY_API_INTERVAL_MS,
       find: async (nick) => (await findReplayAccounts(nick))
         .map((account) => ({ wtUserId: account.userId, nick: account.name })),
+    })
+  }
+  if (withStatShark) {
+    let resumeAt = 0
+    steps.push({
+      source: STATSHARK_SOURCE,
+      minIntervalMs: STATSHARK_INTERVAL_MS,
+      async find(nick) {
+        if (Date.now() < resumeAt) throw new StatSharkClientError('StatShark name search paused after rate limiting', 429, 'nameSearch')
+        try {
+          return await searchStatSharkNicks(nick)
+        } catch (error) {
+          if (error instanceof StatSharkClientError && error.status === 429) resumeAt = Date.now() + STATSHARK_RATE_LIMIT_PAUSE_MS
+          throw error
+        }
+      },
     })
   }
   return steps

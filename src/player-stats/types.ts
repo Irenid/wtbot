@@ -43,6 +43,8 @@ export interface RawPlayerStats {
 
 export interface PlayerStatsProvider {
   readonly source: string
+  /** The profile URL is keyed by the account's current nickname. */
+  readonly usesNickname?: boolean
   /** Источник адресуется только стабильным WT user id и не умеет искать по нику. */
   readonly requiresWtUserId?: boolean
   resolvePlayer(nick: string): Promise<PlayerReference[]>

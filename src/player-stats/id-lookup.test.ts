@@ -199,15 +199,17 @@ test('no account is cached for hours, failures for minutes', async () => {
     const time = clock()
     const empty = step('empty', () => [])
     const down = failing('down')
-    const resolver = resolverOf([down, empty], time)
+    const resolver = resolverOf([empty], time)
 
-    // One source failed, the other answered: no account.
     assert.deepEqual(await resolver.resolve('Missing'), { status: 'not_found' })
     assert.deepEqual(await resolver.resolve('Missing'), { status: 'not_found' })
     assert.deepEqual(empty.calls, ['Missing'])
     time.state.now += 12 * 3_600_000
     await resolver.resolve('Missing')
     assert.deepEqual(empty.calls, ['Missing', 'Missing'])
+
+    const partial = resolverOf([down, empty], time)
+    assert.equal((await partial.resolve('Flaky')).status, 'error', 'an incomplete search can be retried sooner')
 
     const allDown = failing('down-too')
     const failingResolver = resolverOf([down, allDown], time)
@@ -219,6 +221,29 @@ test('no account is cached for hours, failures for minutes', async () => {
     time.state.now += 5 * 60_000
     await failingResolver.resolve('Flaky')
     assert.deepEqual(allDown.calls, ['Flaky', 'Flaky'])
+  } finally {
+    closeDb()
+  }
+})
+
+test('authenticated discovery can register a new exact match while public lookup stays local-only', async () => {
+  initDb(':memory:')
+  try {
+    const companion = step('companion-profile', () => [])
+    const statshark = step('statshark', () => [
+      { wtUserId: '702', nick: 'НовыйПилот2' }, { wtUserId: '701', nick: 'НовыйПилот' },
+    ])
+    const resolver = resolverOf([companion, statshark])
+    assert.deepEqual(await resolver.resolve('НовыйПилот'), { status: 'unknown_player' })
+    assert.deepEqual(companion.calls, [])
+    const first = resolver.discover('НовыйПилот')
+    assert.equal(resolver.discover('новыйпилот'), first)
+    assert.deepEqual(await first, { status: 'found', wtUserId: '701' })
+    assert.deepEqual(statshark.calls, ['НовыйПилот'])
+    assert.equal(getPlayerIdentityByWtUserId('701')?.canonicalNick, 'НовыйПилот')
+    assert.equal(getPlayerIdentityByWtUserId('702'), null)
+    assert.deepEqual(await resolver.resolve('НовыйПилот'), { status: 'found', wtUserId: '701' })
+    assert.deepEqual(statshark.calls, ['НовыйПилот'])
   } finally {
     closeDb()
   }

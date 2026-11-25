@@ -1,6 +1,7 @@
 import 'dotenv/config'
 import { isIP } from 'node:net'
 import { isLocale, LOCALES, type Locale } from './i18n/index.js'
+import { normalizePlayerSearchKey } from './nick-search.js'
 import { workerResourcePlan } from './runtime-options.js'
 
 function required(name: string): string {
@@ -73,6 +74,30 @@ function envCsvUnique(name: string): string[] {
   return values
 }
 
+interface DiscordPlayerLink { wtUserId: string; wtNick: string; reportAlias?: string }
+
+function envDiscordPlayerLinks(): ReadonlyMap<string, DiscordPlayerLink> {
+  const name = 'WT_DISCORD_PLAYER_LINKS'
+  const links = new Map<string, DiscordPlayerLink>()
+  const aliases = new Set<string>()
+  for (const entry of envCsvUnique(name)) {
+    const [discordId = '', wtUserId = '', wtNick = '', reportAlias, extra] = entry.split(':').map((part) => part.trim())
+    if (!/^[1-9]\d{16,19}$/.test(discordId) || !/^[1-9]\d{0,19}$/.test(wtUserId)
+      || wtNick === '' || wtNick.length > 64 || /\p{Cc}/u.test(wtNick) || extra !== undefined
+      || (reportAlias !== undefined && (reportAlias === '' || reportAlias.length > 64 || /\p{Cc}/u.test(reportAlias)))) {
+      throw new Error(`${name} requires comma-separated discord-id:wt-user-id:wt-nick[:report-alias] entries`)
+    }
+    if (links.has(discordId)) throw new Error(`${name} has more than one link for a Discord account`)
+    if (reportAlias !== undefined) {
+      const alias = normalizePlayerSearchKey(reportAlias)
+      if (aliases.has(alias)) throw new Error(`${name} has more than one link for a report alias`)
+      aliases.add(alias)
+    }
+    links.set(discordId, reportAlias === undefined ? { wtUserId, wtNick } : { wtUserId, wtNick, reportAlias })
+  }
+  return links
+}
+
 const workers = workerResourcePlan()
 
 /**
@@ -114,8 +139,8 @@ export const config = {
   statSharkPlayerStatsEnabled: envBoolean('STATSHARK_PLAYER_STATS_ENABLED', false),
   /** A nick-only profile looks up its WT user id: public companion search, then the Replay API (WT_COOKIE). */
   playerIdLookupEnabled: envBoolean('WT_PLAYER_ID_LOOKUP_ENABLED', true),
-  /** Ники для периодического сбора профилей и реплеев (через запятую). */
-  playerNames: envCsvUnique('WT_PLAYER_NAMES'),
+  /** Operator-supplied account links for Discord voice features. */
+  discordPlayerLinks: envDiscordPlayerLinks(),
   /** Куки залогиненной сессии warthunder.com (identity_*) для WT-парсеров. */
   wtCookie: process.env['WT_COOKIE'] ?? '',
   /**
@@ -169,8 +194,8 @@ export const config = {
    */
   battlesChannelId: (process.env['WT_BATTLES_CHANNEL'] ?? '').trim(),
   /**
-   * false — no battle or platoon posts, squadron channel renames or nickname
-   * changes (the performance soak or a dev run whose /settings name real channels).
+   * false — no battle or platoon posts or squadron channel renames
+   * (the performance soak or a dev run whose /settings name real channels).
    */
   announceEnabled: envBoolean('WT_ANNOUNCE_ENABLED', true),
   /**
