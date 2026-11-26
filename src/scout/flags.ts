@@ -242,7 +242,10 @@ function gridDistance(a: Float32Array, b: Float32Array): number {
  * onto the box's pixels, the best of half-pixel shifts. A coarse grid alone
  * mistook Israel for Argentina on a 17 px flag.
  */
-function fineDistance(image: RgbaImage, x0: number, y0: number, w: number, h: number, pack: FlagTemplatePack, index: number): number {
+function fineDistance(
+  image: RgbaImage, x0: number, y0: number, w: number, h: number,
+  pack: FlagTemplatePack, index: number, filterRadius: number,
+): number {
   const { width: tw, height: th, rgb } = pack
   const base = index * tw * th * 3
   let best = Number.POSITIVE_INFINITY
@@ -254,12 +257,12 @@ function fineDistance(image: RgbaImage, x0: number, y0: number, w: number, h: nu
       let n = 0
       for (let y = Math.ceil(by) + 1; y < Math.floor(by + h) - 1; y += 1) {
         if (y < 0 || y >= image.height) continue
-        const ty0 = ((y - by) / h) * th
-        const ty1 = ((y + 1 - by) / h) * th
+        const ty0 = ((y - by - filterRadius) / h) * th
+        const ty1 = ((y + 1 - by + filterRadius) / h) * th
         for (let x = Math.ceil(bx) + 1; x < Math.floor(bx + w) - 1; x += 1) {
           if (x < 0 || x >= image.width) continue
-          const tx0 = ((x - bx) / w) * tw
-          const tx1 = ((x + 1 - bx) / w) * tw
+          const tx0 = ((x - bx - filterRadius) / w) * tw
+          const tx1 = ((x + 1 - bx + filterRadius) / w) * tw
           let r = 0
           let g = 0
           let b = 0
@@ -314,12 +317,18 @@ export function classifyFlag(
     .filter((item) => allowed === null || allowed.has(item.icon))
     .sort((a, b) => a.coarse - b.coarse)
     .slice(0, FINE_CANDIDATES)
-    .map((item) => ({ icon: item.icon, distance: fineDistance(image, box.x0, y0, w, h, pack, item.index) }))
+
+  const rank = (filterRadius: number) => shortlist
+    .map((item) => ({ icon: item.icon, distance: fineDistance(image, box.x0, y0, w, h, pack, item.index, filterRadius) }))
     .sort((a, b) => a.distance - b.distance)
-  const best = shortlist[0]?.distance ?? Number.POSITIVE_INFINITY
-  if (!(best <= MAX_FLAG_DISTANCE)) return null
+  const unfiltered = rank(0)
+  if (!((unfiltered[0]?.distance ?? Number.POSITIVE_INFINITY) <= MAX_FLAG_DISTANCE)) return null
+
+  // Small flags lose fine stripes to resampling. Use a wider pixel footprint to rank existing flags.
+  const ranked = h >= 10 && h <= 18 ? rank(0.5) : unfiltered
+  const best = ranked[0]!.distance
   const sigma = Math.max(15, 0.4 * best)
-  const candidates = shortlist
+  const candidates = ranked
     .map((item) => ({ ...item, likelihood: Math.exp(-(item.distance ** 2 - best ** 2) / (2 * sigma * sigma)) }))
     .filter((item) => item.likelihood >= MIN_LIKELIHOOD)
     .slice(0, MAX_CANDIDATES)

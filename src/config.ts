@@ -205,6 +205,10 @@ export const config = {
    * (Developer Portal → Bot); without it only messages that mention the bot are read.
    */
   scoutChannelIds: envCsvUnique('WT_SCOUT_CHANNEL'),
+  /** The configured scout channel that also receives the opening-position forecast. */
+  scoutPositionsChannelId: (process.env['WT_SCOUT_POSITIONS_CHANNEL'] ?? '').trim(),
+  /** The scout channel whose replies are also posted in the positions channel. */
+  scoutPositionsSourceId: (process.env['WT_SCOUT_POSITIONS_SOURCE_CHANNEL'] ?? '').trim(),
   /** The squadron of the imported WT_BATTLES_CHANNEL (its tag core: no decorations or case); empty — every squadron. */
   clanTag: (process.env['WT_CLAN_TAG'] ?? '').trim(),
   /**

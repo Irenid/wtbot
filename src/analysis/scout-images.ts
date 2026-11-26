@@ -148,8 +148,8 @@ function scoreFlags(read: readonly ReadFlag[], truth: readonly string[]): { righ
 
 const tesseract = (process.env['SCOUT_TESSERACT'] ?? 'tesseract').split(' ').filter(Boolean)
 const list = (process.argv.length > 2 ? process.argv.slice(2) : ['data/scout-images']).flatMap(targets)
-// Each image runs one Tesseract process per pass (2 threads each).
-const parallel = Math.max(1, Math.floor((availableParallelism() - 2) / (OCR_PASSES.length * 2)))
+// Each image runs one single-threaded Tesseract process per pass.
+const parallel = Math.max(1, Math.floor((availableParallelism() - 2) / OCR_PASSES.length))
 const results: { target: Target; players: IndexedPlayer[]; read: ScoreboardReadResult | Error }[] = []
 let next = 0
 await Promise.all(Array.from({ length: parallel }, async () => {

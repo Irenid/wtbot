@@ -18,14 +18,14 @@ const FLAGS: Record<string, (u: number, v: number) => Rgb> = {
   disc: (u, v) => ((u - 0.5) ** 2 * 2.3 + (v - 0.5) ** 2 < 0.06 ? RED : WHITE),
 }
 
-function pack(): FlagTemplatePack {
+function pack(patterns = FLAGS): FlagTemplatePack {
   const width = 60
   const height = 40
-  const icons = Object.keys(FLAGS)
+  const icons = Object.keys(patterns)
   const rgb = new Uint8Array(icons.length * width * height * 3)
   icons.forEach((icon, index) => {
     for (let y = 0; y < height; y += 1) {
-      for (let x = 0; x < width; x += 1) rgb.set(FLAGS[icon]!((x + 0.5) / width, (y + 0.5) / height), ((index * height + y) * width + x) * 3)
+      for (let x = 0; x < width; x += 1) rgb.set(patterns[icon]!((x + 0.5) / width, (y + 0.5) / height), ((index * height + y) * width + x) * 3)
     }
   })
   return { icons, width, height, rgb }
@@ -96,6 +96,26 @@ test('no flags above the table, and boxes no flag is near, read nothing', () => 
   for (let y = line.y0; y < line.y1; y += 1) for (let x = 414; x < 446; x += 1) data.set([128, 128, 128, 255], (y * image.width + x) * 4)
   const templates = pack()
   assert.equal(classifyFlag(image, line.y0, line.y1, line.boxes[0]!, templates, templateGrids(templates), null), null)
+})
+
+test('a small filtered flag still matches narrow dark stripes', () => {
+  const templates = pack({
+    wide: (_u, v) => v < 1 / 3 || v > 2 / 3 ? [124, 163, 199] : [236, 237, 238],
+    narrow: (_u, v) => (v > 0.09 && v < 0.24) || (v > 0.76 && v < 0.91) ? [12, 88, 181] : [245, 245, 245],
+  })
+  const rows: Rgb[] = [
+    [100, 110, 120], [130, 160, 180], [80, 125, 165], [175, 213, 240],
+    [211, 227, 241], [220, 228, 235], [220, 228, 235], [210, 230, 240],
+    [155, 192, 229], [65, 105, 150], [110, 135, 160], [90, 100, 110],
+  ]
+  const width = 17
+  const height = rows.length
+  const data = new Uint8Array(width * height * 4)
+  rows.forEach((row, y) => {
+    for (let x = 0; x < width; x += 1) data.set([...row, 255], (y * width + x) * 4)
+  })
+  const flag = classifyFlag({ width, height, data }, 0, height, { x0: 0, x1: width }, templates, templateGrids(templates), null)
+  assert.equal(flag?.candidates[0]?.icon, 'narrow')
 })
 
 test('the widest gap parts the teams only near the table middle', () => {

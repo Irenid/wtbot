@@ -12,12 +12,15 @@
 import { escapeMarkdown } from 'discord.js'
 import { botText, type BotText } from '../i18n/index.js'
 import { vehicleInfo, type VehicleDict } from '../wrpl/vehicles.js'
-import { SESSION_GAP_SEC, TEAM_SIZE, type ScoutClass, type ScoutPlayerPrediction, type ScoutSetup, type VehicleChance } from './model.js'
+import { SESSION_GAP_SEC, TEAM_SIZE, type ScoutClass, type ScoutPlayerPrediction, type ScoutPlayerWithClassChances, type ScoutSetup, type VehicleChance } from './model.js'
 import type { ScoutImageReport, ScoutReport } from './report.js'
+import { scoutCellLabel, scoutSectorLabel } from './position-map.js'
 
 const CLASS_ORDER: readonly ScoutClass[] = ['F', 'H', 'T', 'L', 'AA']
 /** Second and third vehicles below this chance are left out of a player's line. */
 const MIN_ALTERNATIVE_CHANCE = 0.1
+/** A known roster makes lower-probability alternatives useful in a screenshot reply. */
+const IMAGE_MIN_ALTERNATIVE_CHANCE = 0.05
 /** A play chance is shown below this; mid-session nearly everyone is above it. */
 const SHOW_PLAY_CHANCE_BELOW = 0.9
 const MAX_FIELD = 1024
@@ -74,15 +77,22 @@ const byChance = (a: VehicleChance, b: VehicleChance): number => b.chance - a.ch
  * the guess is. The chance stands in brackets, as names end in numbers
  * ("TPK 6.41", "AMX-13 DCA 40").
  */
-function playerLine(player: ScoutPlayerPrediction, vehicles: VehicleDict, t: BotText, fakeName: string | null = null): string {
+function playerLine(
+  player: ScoutPlayerPrediction,
+  vehicles: VehicleDict,
+  t: BotText,
+  fakeName: string | null,
+  minAlternativeChance: number,
+): string {
   const name = (id: string) => escapeMarkdown(plainVehicleName(vehicleInfo(vehicles, id).name))
   const plays = player.playChance < SHOW_PLAY_CHANCE_BELOW ? ` (${t.scout.plays(percent(player.playChance))})` : ''
   const nick = escapeMarkdown(player.nick)
   const who = `${fakeName === null ? nick : t.scout.anonymousGuess(nick, escapeMarkdown(fakeName))}${plays}`
+  if (player.observedVehicle) return `${who} — **${name(player.observedVehicle)}** (${t.scout.observedVehicle})`
   const [best, ...rest] = [...player.vehicles, ...player.newVehicles].sort(byChance)
   // Without battles at this BR, a guess this weak names nothing.
   if (!best || (player.battlesAtCap === 0 && best.chance < MIN_ALTERNATIVE_CHANCE)) return `${who} — ${t.scout.noBattlesAtBr}`
-  const others = rest.slice(0, 2).filter((vehicle) => vehicle.chance >= MIN_ALTERNATIVE_CHANCE)
+  const others = rest.slice(0, 2).filter((vehicle) => vehicle.chance >= minAlternativeChance)
   const chance = (vehicle: VehicleChance) => `(${percent(vehicle.chance)})`
   const parts = [`**${name(best.vehicleId)}** ${chance(best)}`, ...others.map((vehicle) => `${name(vehicle.vehicleId)} ${chance(vehicle)}`)]
   return `${who} — ${parts.join(' · ')}`
@@ -154,21 +164,68 @@ const brText = (maxBr: number | null): string | null => (maxBr === null ? null :
  */
 const airLine = (setup: ScoutSetup, t: BotText): string => t.scout.air(percent(setup.airChance))
 
-/** Players grouped by the class of their most likely vehicle, one line each; `anonymous` — the one guessed behind a fake name. */
+/** Group by the likeliest vehicle's class and show higher class chances first. */
 function classFields(
-  players: readonly ScoutPlayerPrediction[],
+  players: readonly ScoutPlayerWithClassChances[],
   vehicles: VehicleDict,
   t: BotText,
-  anonymous: { userId: string; fakeName: string } | null = null,
+  anonymous: readonly { userId: string; fakeName: string }[] = [],
+  minAlternativeChance = MIN_ALTERNATIVE_CHANCE,
 ): { name: string; value: string }[] {
+  const fakeById = new Map(anonymous.map((entry) => [entry.userId, entry.fakeName]))
   const fields: { name: string; value: string }[] = []
   for (const cls of [...CLASS_ORDER, 'unknown'] as const) {
     const members = players.filter((player) => likelyClass(player, vehicles) === cls)
     if (members.length === 0) continue
+    if (cls !== 'unknown') members.sort((a, b) => b.classChances[cls] - a.classChances[cls])
+    const lines = members.map((player) => {
+      const fakeName = fakeById.get(player.userId) ?? null
+      return playerLine(player, vehicles, t, fakeName, minAlternativeChance)
+    })
     fields.push({
       name: `${t.scout.groups[cls]} · ${members.length}`,
-      value: clip(members.map((player) => playerLine(player, vehicles, t, player.userId === anonymous?.userId ? anonymous.fakeName : null)).join('\n'), MAX_FIELD),
+      value: clip(lines.join('\n'), MAX_FIELD),
     })
+  }
+  return fields
+}
+
+function positionFields(positions: NonNullable<ScoutImageReport['positions']>, t: BotText): ScoutEmbedText['fields'] {
+  const labels = t.scout.positions
+  const fields: ScoutEmbedText['fields'] = []
+  for (const alternative of positions.forecast.alternatives) {
+    const moment = alternative.horizons.find(horizon => horizon.seconds === 90)
+    if (!moment) continue
+    const lines = [escapeMarkdown(positions.title), labels.teams(moment.referenceTeams)]
+    const ground = moment.players.filter(player => player.groundChance >= 0.3).flatMap(player => {
+      const cells = player.cells.slice(0, 2).flatMap(option => {
+        const cell = scoutCellLabel(option.bounds, positions.grid)
+        return cell ? [`${cell} ${percent(option.chance)}`] : []
+      })
+      return cells.length ? [`${escapeMarkdown(clip(player.nick, 52))} — ${cells.join(' · ')}`] : []
+    })
+    if (ground.length) lines.push(labels.namedGround, ...ground)
+    const air = moment.airPlayers.flatMap(player => {
+      const sectors = player.sectors.slice(0, 2).map(sector => `${labels.airSector[sector.sector]} ${percent(sector.chance)}`)
+      return sectors.length ? [`${escapeMarkdown(clip(player.nick, 52))} · ${t.scout.groups[player.cls]} — ${sectors.join(' · ')}`] : []
+    })
+    if (!air.length) {
+      for (const aircraft of moment.air.filter(option => option.expectedPlayers >= 0.4)) {
+        const sectors = aircraft.sectors.slice(0, 2).map(sector => `${labels.airSector[sector.sector]} ${percent(sector.chance)}`)
+        if (sectors.length) air.push(`${t.scout.groups[aircraft.cls]} — ${sectors.join(' · ')}`)
+      }
+    }
+    if (air.length) lines.push(labels.namedAir, ...air)
+    if (moment.sectors.length && !positions.image) {
+      const cells = moment.sectors.slice(0, 4).flatMap(sector => {
+        const cell = scoutSectorLabel(sector.bounds, positions.grid)
+        return cell ? [`${cell} ${percent(sector.atLeastOne)}`] : []
+      })
+      if (cells.length) lines.push(cells.join(' · '))
+    }
+    if (lines.length > 2 || moment.sectors.length) {
+      fields.push({ name: clip(`${labels.side(alternative.side)} · ${labels.time(moment.seconds)}`, 256), value: clip(lines.join('\n'), MAX_FIELD) })
+    }
   }
   return fields
 }
@@ -178,17 +235,23 @@ function classFields(
  * class, unread rows in a field of their own. Flags and kill columns change
  * the chances, not the text; without flags a line asks for a later screenshot.
  */
-export function formatScoutImageReport(report: ScoutImageReport, t: BotText = botText()): ScoutEmbedText {
+export function formatScoutImageReport(report: ScoutImageReport, t: BotText = botText(), unmatchedFeed = false, showPositions = true): ScoutEmbedText {
   const title = clip(report.squadron ? squadronLabel(report.squadron.displayTag, report.squadron.name) : t.scout.enemyTeam, 256)
   const { prediction } = report
   const lines = [airLine(prediction.setup, t)]
+  const anonList = report.anonymousGuesses ?? (report.anonymous ? [report.anonymous] : [])
   const { read, rowsWithout } = report.enemyFlags
   if (!prediction.flags && read === 0) {
-    const total = report.recognised + (report.anonymous ? 1 : 0) + report.unread.length
+    const total = report.recognised + anonList.length + report.unread.length
     lines.push(rowsWithout === null ? t.scout.spawnFirst : rowsWithout >= total ? t.scout.noneSpawned : t.scout.flagsUnread)
   }
   if (report.statShark.pending) lines.push(t.scout.statSharkPending)
-  const fields = classFields(prediction.players, report.vehicles, t, report.anonymous)
+  if (report.feedMatches !== undefined) lines.push(t.scout.feedMatches(report.feedMatches))
+  if (unmatchedFeed) lines.push(t.scout.feedAttachHint)
+  if (showPositions && report.positionContextMissing) lines.push(t.scout.positions.contextHint)
+  if (showPositions && report.positions && report.positions.forecast.enemySide === null) lines.push(t.scout.positions.unknownSide)
+  const fields = classFields(prediction.players, report.vehicles, t, anonList, IMAGE_MIN_ALTERNATIVE_CHANCE)
+  if (showPositions && report.positions) fields.push(...positionFields(report.positions, t))
   if (report.unread.length > 0) {
     fields.push({
       name: t.scout.notRecognised(report.unread.length),

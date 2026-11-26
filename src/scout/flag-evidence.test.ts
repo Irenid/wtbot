@@ -2,9 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { VehicleDict } from '../wrpl/vehicles.js'
 import {
+  capFlagPrior,
   conditionOnFlags,
   dictionaryFlagIcons,
   dictionaryFlags,
+  inferOperatorPriorFromAllyFlags,
   IN_VEHICLE_WITH_ICON,
   IN_VEHICLE_WITHOUT_ICON,
   type FlagPosterior,
@@ -137,4 +139,54 @@ test('no flags, or more flags than rows: nothing to condition on', () => {
   const players: FlagRow[] = [{ vehicles: [{ vehicleId: 'us_tank', chance: 1 }], unseen: 0 }]
   assert.equal(conditionOnFlags(players, { flags: [], seats: inOrder(1), flagsOf }), null)
   assert.equal(conditionOnFlags(players, { flags: certain('usa', 'ussr'), seats: inOrder(1), flagsOf }), null)
+})
+
+test('unseen fallback weights the player\'s own flags by vehicle chance rather than diluting across low-chance options', () => {
+  const bigDict: VehicleDict = { ...dict }
+  const tinyDe: { vehicleId: string; chance: number }[] = []
+  for (let i = 0; i < 60; i += 1) {
+    const id = `de_extra_${i}`
+    bigDict[id] = { name: id, cls: 'T', country: 'germany', operator: 'germany_modern' }
+    tinyDe.push({ vehicleId: id, chance: 0.0005 })
+  }
+  const bigFlagsOf = dictionaryFlags(bigDict)
+  // 87% USSR tank, 3% spread across 60 German vehicles, 10% unseen.
+  const players: FlagRow[] = [{ vehicles: [{ vehicleId: 'su_tank', chance: 0.87 }, ...tinyDe], unseen: 0.10 }]
+  const ussrSeen = conditionOnFlags(players, { flags: certain('ussr'), seats: inOrder(1), flagsOf: bigFlagsOf })!
+  const deSeen = conditionOnFlags(players, { flags: certain('germany_modern'), seats: inOrder(1), flagsOf: bigFlagsOf })!
+  assertRowsSumToOne(ussrSeen)
+  assertRowsSumToOne(deSeen)
+  // With chance-weighted own flags, unseen aligns with USSR (~0.5 share), not diluted to Germany by 60 tiny options.
+  assert.ok(ussrSeen.players[0]!.unseen > 0.04, `ussr unseen ${ussrSeen.players[0]!.unseen}`)
+  assert.ok(deSeen.players[0]!.unseen < 0.25, `de unseen ${deSeen.players[0]!.unseen}`)
+})
+
+test('capFlagPrior builds smoothed empirical distributions and improves unread-row flag attribution', () => {
+  assert.equal(capFlagPrior(new Map([['su_tank', 20]]), flagsOf), null)
+  const prior = capFlagPrior(new Map([['su_tank', 90], ['de_tank', 10]]), flagsOf)!
+  assert.ok(prior)
+  assert.ok(Math.abs((prior.operator.icons.get('ussr') ?? 0) - 0.81) < 1e-9)
+  assert.ok(Math.abs((prior.operator.icons.get('germany_modern') ?? 0) - 0.09) < 1e-9)
+  assert.ok(Math.abs((prior.tree.icons.get('germany') ?? 0) - 0.072) < 1e-9)
+
+  // Cap is overwhelmingly USSR (95 vs 5 Germany). Known player is 50/50 USSR/Germany; unread row sits anywhere.
+  // Seeing ['ussr', 'germany_modern'] with capFlagPrior attributes 'ussr' more strongly to the unread row and 'de_tank' to the known player.
+  const skewedPrior = capFlagPrior(new Map([['su_tank', 95], ['de_tank', 5]]), flagsOf)!
+  const players: FlagRow[] = [{ vehicles: [{ vehicleId: 'su_tank', chance: 0.48 }, { vehicleId: 'de_tank', chance: 0.48 }], unseen: 0.04 }]
+  const seats: FlagSeat[] = [{ place: 0, inVehicle: IN_VEHICLE_WITHOUT_ICON }, { place: null, inVehicle: IN_VEHICLE_WITHOUT_ICON }]
+  const plain = conditionOnFlags(players, { flags: certain('ussr', 'germany_modern'), seats, flagsOf })!
+  const withPrior = conditionOnFlags(players, { flags: certain('ussr', 'germany_modern'), seats, flagsOf, capFlagPrior: skewedPrior })!
+  assertRowsSumToOne(withPrior)
+  assert.ok(chance(withPrior, 0, 'de_tank') > chance(plain, 0, 'de_tank') + 0.15)
+})
+
+test('inferOperatorPriorFromAllyFlags shifts the operator-flag prior from the friendly flag line', () => {
+  const prior = capFlagPrior(new Map([['de_tank', 50], ['ru_jet', 50], ['no_spg', 50]]), flagsOf)!
+  assert.equal(inferOperatorPriorFromAllyFlags([], prior, 0.75), 0.75)
+  assert.equal(inferOperatorPriorFromAllyFlags(certain('germany_modern'), null, 0.75), 0.75)
+
+  const op = inferOperatorPriorFromAllyFlags(certain('germany_modern', 'russia', 'norway'), prior, 0.75)
+  const tree = inferOperatorPriorFromAllyFlags(certain('germany', 'ussr', 'sweden'), prior, 0.75)
+  assert.ok(op > 0.95, `operator prior ${op}`)
+  assert.ok(tree < 0.2, `tree prior ${tree}`)
 })

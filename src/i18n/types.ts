@@ -335,6 +335,22 @@ export interface BotText {
     flagsUnread: string
     spawnFirst: string
     statSharkPending: string
+    observedVehicle: string
+    feedMatches(count: number): string
+    feedAttachHint: string
+      positions: {
+        title: string
+        time(seconds: number): string
+        side(side: 'A' | 'B'): string
+        unknownSide: string
+        teams(count: number): string
+        chanceLegend: string
+        namedGround: string
+        namedAir: string
+        contextHint: string
+        insufficient: string
+        airSector: Record<'approach' | 'left' | 'right' | 'objectives' | 'beyond', string>
+      }
     notRecognised(count: number): string
     /** A player guessed behind the game's anonymiser name; both Markdown-escaped. */
     anonymousGuess(nick: string, fakeName: string): string

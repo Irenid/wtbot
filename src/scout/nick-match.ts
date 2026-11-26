@@ -3,8 +3,8 @@
  * Each row comes as several readings, one per OCR pass (ocr.ts); a nick's
  * best find over them counts. OCR misreads letters and drops underscores, so
  * a nick is located by approximate substring search (Sellers) over
- * normalised text: letters and digits only, accents dropped, Cyrillic and
- * digit look-alikes folded to Latin. Short nicks hide anywhere, so a find
+ * normalised text: letters and digits only, accents dropped, Greek, Cyrillic
+ * and digit look-alikes folded to Latin. Short nicks hide anywhere, so a find
  * counts when its squadron tag precedes it, or it is long and exact, or its
  * squadron already holds that side. The layout decides the side: in a row
  * the right-hand nick is the enemy (the game always shows the own team on
@@ -12,7 +12,7 @@
  */
 
 import { lookAlike } from '../nick-search.js'
-import type { OcrRow } from './ocr.js'
+import { OCR_PASSES, type OcrRow } from './ocr.js'
 
 export interface KnownPlayer {
   userId: string
@@ -37,7 +37,9 @@ export interface NickMatch extends KnownPlayer {
  * digits, strokes, the Cyrillic з, the Cyrillic pass's "$" for a Latin S
  * ("Шизойд $5$ ранга") and the Latin passes' "B" for ß ("YoBni").
  */
-const FOLD: Record<string, string> = { з: '3', '0': 'o', '1': 'i', l: 'i', '|': 'i', '!': 'i', $: 's', ß: 'b' }
+const FOLD: Record<string, string> = { з: '3', ъ: 'b', ь: 'b', '0': 'o', '1': 'i', l: 'i', '|': 'i', '!': 'i', $: 's', ß: 'b' }
+/** These Greek capitals resemble different Latin letters from their lowercase forms. */
+const GREEK_CAPITALS: Record<string, string> = { Η: 'h', Ν: 'n', Σ: 'e', Υ: 'y', Ω: 'o' }
 
 /**
  * Letters and digits only, lower case, accents dropped, look-alikes folded:
@@ -47,8 +49,8 @@ const FOLD: Record<string, string> = { з: '3', '0': 'o', '1': 'i', l: 'i', '|':
 export function foldForMatch(text: string): string {
   let out = ''
   // NFKD splits accents off (no pass reads "Loupák" with its á); NFC joins Hangul jamo back into syllables.
-  for (const char of text.normalize('NFKD').replace(/\p{M}/gu, '').normalize('NFC').toLowerCase()) {
-    const look = lookAlike(char)
+  for (const char of text.normalize('NFKD').replace(/\p{M}/gu, '').normalize('NFC')) {
+    const look = GREEK_CAPITALS[char] ?? lookAlike(char.toLowerCase())
     const folded = FOLD[look] ?? look
     if (/[\p{L}\p{N}]/u.test(folded)) out += folded
   }
@@ -56,6 +58,7 @@ export function foldForMatch(text: string): string {
 }
 
 const isWide = (char: string): boolean => /[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}]/u.test(char)
+const hasLetter = (text: string): boolean => /\p{L}/u.test(text)
 
 /** A CJK character tells as much as two Latin ones. */
 export function nickWeight(chars: readonly string[]): number {
@@ -74,17 +77,43 @@ const SELF_EVIDENT_WEIGHT_ONE_EDIT = 16
 /** A find whose stored tag stands right before it, read exactly, may differ by one edit more ("Tilands" for "Tilarids"), from this weight. */
 const TAG_EXTRA_EDIT_WEIGHT = 5
 
+// Reusable synchronous DP scratch buffers for Sellers' and Levenshtein loops
+// (avoids 2×pattern.length JS array allocations per candidate match).
+let sellersCap = 128
+let sellersPrevDist = new Int32Array(sellersCap)
+let sellersCurrDist = new Int32Array(sellersCap)
+let sellersPrevStart = new Int32Array(sellersCap)
+let sellersCurrStart = new Int32Array(sellersCap)
+let editPrev = new Int32Array(sellersCap)
+let editCurr = new Int32Array(sellersCap)
+
+function ensureSellersBuffers(size: number): void {
+  if (size <= sellersCap) return
+  while (sellersCap < size) sellersCap *= 2
+  sellersPrevDist = new Int32Array(sellersCap)
+  sellersCurrDist = new Int32Array(sellersCap)
+  sellersPrevStart = new Int32Array(sellersCap)
+  sellersCurrStart = new Int32Array(sellersCap)
+}
+
 /** Sellers' DP: per end position j of `text`, the fewest edits of `pattern` against a substring ending at j, and its start. */
-function sellers(pattern: readonly string[], text: readonly string[]): { distances: number[]; starts: number[] } {
-  let previous = new Array<number>(text.length + 1).fill(0)
-  let previousStart = Array.from({ length: text.length + 1 }, (_, j) => j)
+function sellers(pattern: readonly string[], text: readonly string[]): { distances: Int32Array; starts: Int32Array } {
+  const cols = text.length + 1
+  ensureSellersBuffers(cols)
+  let previous = sellersPrevDist
+  let current = sellersCurrDist
+  let previousStart = sellersPrevStart
+  let currentStart = sellersCurrStart
+  for (let j = 0; j < cols; j += 1) {
+    previous[j] = 0
+    previousStart[j] = j
+  }
   for (let i = 1; i <= pattern.length; i += 1) {
-    const current = new Array<number>(text.length + 1)
-    const currentStart = new Array<number>(text.length + 1)
+    const pChar = pattern[i - 1]
     current[0] = i
     currentStart[0] = 0
     for (let j = 1; j <= text.length; j += 1) {
-      const substitute = previous[j - 1]! + (pattern[i - 1] === text[j - 1] ? 0 : 1)
+      const substitute = previous[j - 1]! + (pChar === text[j - 1] ? 0 : 1)
       const remove = previous[j]! + 1
       const insert = current[j - 1]! + 1
       if (substitute <= remove && substitute <= insert) {
@@ -98,18 +127,34 @@ function sellers(pattern: readonly string[], text: readonly string[]): { distanc
         currentStart[j] = currentStart[j - 1]!
       }
     }
+    const tmpDist = previous
     previous = current
+    current = tmpDist
+    const tmpStart = previousStart
     previousStart = currentStart
+    currentStart = tmpStart
   }
   return { distances: previous, starts: previousStart }
 }
 
-/** Best approximate occurrence of `pattern` in `text` (both char arrays): edits and the [start, end) span. */
-export function approximateFind(pattern: readonly string[], text: readonly string[]): { distance: number; start: number; end: number } {
+/** Best approximate occurrence, favouring whole OCR words at the same distance. */
+export function approximateFind(
+  pattern: readonly string[],
+  text: readonly string[],
+  words?: readonly number[],
+): { distance: number; start: number; end: number } {
   const { distances, starts } = sellers(pattern, text)
   let best = { distance: Number.POSITIVE_INFINITY, start: 0, end: 0 }
+  let bestWhole = false
   for (let j = 0; j <= text.length; j += 1) {
-    if (distances[j]! < best.distance) best = { distance: distances[j]!, start: starts[j]!, end: j }
+    const distance = distances[j]!
+    if (distance > best.distance) continue
+    const start = starts[j]!
+    const whole = words !== undefined && start < j && words[start - 1] !== words[start] && words[j - 1] !== words[j]
+    if (distance < best.distance || (whole && !bestWhole)) {
+      best = { distance, start, end: j }
+      bestWhole = whole
+    }
   }
   return best
 }
@@ -139,19 +184,33 @@ export function tagJustBefore(tag: readonly string[], text: readonly string[], e
 function editDistance(a: string, b: string): number {
   const x = [...a]
   const y = [...b]
-  let previous = Array.from({ length: y.length + 1 }, (_, j) => j)
+  const cols = y.length + 1
+  if (cols > editPrev.length) {
+    const nextCap = Math.max(cols, editPrev.length * 2)
+    editPrev = new Int32Array(nextCap)
+    editCurr = new Int32Array(nextCap)
+  }
+  let previous = editPrev
+  let current = editCurr
+  for (let j = 0; j < cols; j += 1) previous[j] = j
   for (let i = 1; i <= x.length; i += 1) {
-    const current = [i]
+    const xi = x[i - 1]
+    current[0] = i
     for (let j = 1; j <= y.length; j += 1) {
-      current[j] = Math.min(previous[j - 1]! + (x[i - 1] === y[j - 1] ? 0 : 1), previous[j]! + 1, current[j - 1]! + 1)
+      const sub = previous[j - 1]! + (xi === y[j - 1] ? 0 : 1)
+      const del = previous[j]! + 1
+      const ins = current[j - 1]! + 1
+      current[j] = sub <= del ? (sub <= ins ? sub : ins) : (del <= ins ? del : ins)
     }
+    const tmp = previous
     previous = current
+    current = tmp
   }
   return previous[y.length]!
 }
 
-/** Case and underscores kept: tells apart nicks that fold alike ("__MAVERiCK__", "__Maverick____"). */
-const rawForm = (text: string): string => text.normalize('NFKC').replace(/[^\p{L}\p{N}_]/gu, '')
+/** Keep case and nickname separators to distinguish nicks that fold alike. */
+const rawForm = (text: string): string => text.normalize('NFKC').replace(/[^\p{L}\p{N}._#-]/gu, '')
 
 interface NickPattern {
   chars: string[]
@@ -161,6 +220,10 @@ interface NickPattern {
 
 export interface IndexedPlayer extends KnownPlayer, NickPattern {
   tagChars: string[]
+  /** Too short or repetitive to search inside other words. */
+  exactOnly: boolean
+  /** Exact screen spelling for names that could otherwise look like score cells. */
+  literal: string | null
   /** The Latin and Cyrillic letters of a nick decorated with kana or CJK ("GRIMッ", "Felonメ"): the passes read either part, rarely both. */
   plain: NickPattern | null
 }
@@ -176,21 +239,43 @@ export const displayedNick = (nick: string): string => nick.replace(/@\w+$/u, ''
 
 /** Two-character CJK nicks ("F ツ") need whole words below; other short or repetitive patterns match score noise. */
 const matchable = (chars: readonly string[]): boolean =>
-  chars.some((char) => /\p{L}/u.test(char)) && (chars.length >= 3 && new Set(chars).size >= 3
+  chars.some(hasLetter) && (chars.length >= 3 && new Set(chars).size >= 3
     || chars.length === 2 && new Set(chars).size === 2 && chars.some(isWide))
+
+/** Exact words also admit repeated letters and short nicks with a digit, decoration or non-ASCII character. */
+function matchableExact(nick: string, chars: readonly string[]): boolean {
+  if (chars.length < 2 || !chars.some((char) => hasLetter(char) && char !== 'i' && char !== 'o')) return false
+  // Bare Latin bigrams like FY can be an OCR artefact of a two-character CJK nickname.
+  return chars.every((char) => char === chars[0])
+    || (chars.length === 2 && !/^[A-Za-z]{2}$/u.test(nick))
+    || (new Set(chars).size === 2 && /[\p{L}\p{N}][._#-]+[\p{L}\p{N}]/u.test(nick))
+}
+
+const literalWord = (text: string): string => text.normalize('NFKC').replace(/\s/gu, '')
+
+/** A single CJK character or a number with visible separators needs repeated literal evidence. */
+function literalNickname(nick: string): string | null {
+  const text = literalWord(nick)
+  if ([...text].length === 1 && isWide(text)) return text
+  return /^[0-9._#-]+$/u.test(text) && /[0-9]/u.test(text)
+    && text.replace(/[0-9]/gu, '').length >= 2 ? text : null
+}
 
 const pattern = (chars: string[]): NickPattern => ({ chars, weight: nickWeight(chars), bigrams: bigramsOf(chars) })
 
 export function indexPlayers(players: readonly KnownPlayer[]): IndexedPlayer[] {
   const out: IndexedPlayer[] = []
   for (const player of players) {
-    const chars = [...foldForMatch(displayedNick(player.nick))]
-    if (!matchable(chars)) continue
+    const nick = displayedNick(player.nick)
+    const chars = [...foldForMatch(nick)]
+    const exactOnly = !matchable(chars)
+    const literal = exactOnly ? literalNickname(nick) : null
+    if (exactOnly && literal === null && !matchableExact(nick, chars)) continue
     // Decorations only: "青春爆二不会遇到T90学姐" is no "T90".
     const narrow = chars.filter((char) => !isWide(char))
     const wide = chars.length - narrow.length
-    const plain = wide > 0 && narrow.length >= 1.5 * wide && matchable(narrow) ? pattern(narrow) : null
-    out.push({ ...player, ...pattern(chars), tagChars: [...foldForMatch(player.clanTag)], plain })
+    const plain = !exactOnly && wide > 0 && narrow.length >= 1.5 * wide && matchable(narrow) ? pattern(narrow) : null
+    out.push({ ...player, ...pattern(chars), tagChars: [...foldForMatch(player.clanTag)], exactOnly, literal, plain })
   }
   return out
 }
@@ -201,17 +286,20 @@ interface Candidate extends NickMatch {
   right: number
   weight: number
   tagChars: string[]
+  exactOnly: boolean
+  /** The complete nickname was matched, including any CJK decoration. */
+  complete: boolean
   /** Per reading the nick was found in: the folded text before it, where a squadron tag stands. */
   before: string[][]
   /** The find ends a word in some reading: not the head of a longer nick. */
   endsWord: boolean
-  /** Edits between the displayed nick and the words read there, case and underscores kept. */
+  /** Edits between the displayed nick and the words read there, case and separators kept. */
   rawDistance: number
+  rawCaseInsensitiveDistance: number
 }
 
 /** Score columns: digit-only words, and words folding to o and i alone (a Cyrillic pass reads zeros as "о"). */
 const isScoreWord = (text: string): boolean => !/\p{L}/u.test(text) || [...foldForMatch(text)].every((char) => char === 'o' || char === 'i')
-const hasLetter = (text: string): boolean => /\p{L}/u.test(text)
 
 /**
  * A word without letters this close after a word with them, in that word's
@@ -219,6 +307,9 @@ const hasLetter = (text: string): boolean => /\p{L}/u.test(text)
  * "Шизойд SSS ранга" "Шизойд $5$ ранга"); score columns stand far apart.
  */
 const NICK_GAP_CHARS = 1.5
+
+const wordsTouch = (a: OcrRow['words'][number], b: OcrRow['words'][number]): boolean =>
+  b.x0 - a.x1 <= NICK_GAP_CHARS * (a.x1 - a.x0) / Math.max(1, [...a.text].length)
 
 /** A reading as folded characters with their word's x and index, score columns left out. */
 function readingText(row: OcrRow): { chars: string[]; xs: number[]; words: number[] } {
@@ -228,7 +319,7 @@ function readingText(row: OcrRow): { chars: string[]; xs: number[]; words: numbe
   let previous: OcrRow['words'][number] | null = null
   row.words.forEach((word, index) => {
     const nickTail = previous !== null && hasLetter(previous.text) && !hasLetter(word.text)
-      && word.x0 - previous.x1 <= (NICK_GAP_CHARS * (previous.x1 - previous.x0)) / Math.max(1, [...previous.text].length)
+      && wordsTouch(previous, word)
     if (isScoreWord(word.text) && !nickTail) return
     previous = word
     const folded = [...foldForMatch(word.text)]
@@ -241,13 +332,82 @@ function readingText(row: OcrRow): { chars: string[]; xs: number[]; words: numbe
   return { chars, xs, words }
 }
 
-const core = (tag: string): string => tag.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase()
+/** A low-information nickname must account for complete, adjacent OCR words. */
+function exactWordFind(nick: readonly string[], row: OcrRow, chars: readonly string[], words: readonly number[]): ReturnType<typeof approximateFind> | null {
+  for (let start = 0; start + nick.length <= chars.length; start += 1) {
+    const end = start + nick.length
+    if (words[start - 1] === words[start] || words[end - 1] === words[end]) continue
+    if (!nick.every((char, offset) => char === chars[start + offset])) continue
+    const first = words[start]!
+    const last = words[end - 1]!
+    const parts = row.words.slice(first, last + 1)
+    if (parts.some((part, index) => index > 0 && !wordsTouch(parts[index - 1]!, part))) continue
+    const next = row.words[words[end]!]
+    if (next && hasLetter(next.text) && wordsTouch(parts[parts.length - 1]!, next)) continue
+    return { start, end, distance: 0 }
+  }
+  return null
+}
+
+export const squadronCore = (tag: string): string => tag.replace(/[^\p{L}\p{N}]/gu, '').toLowerCase()
 
 /** Chars of text kept before a find: a 5-character tag, decorations and a space. */
 const BEFORE_CHARS = 12
 
 /** Text a find explains: a long nick with an edit beats an exact short one inside it ("ace" took "ЯсельныйГенералヅ"). */
 const explained = (match: Candidate): number => match.weight - 2 * match.distance
+
+// Best first: confirmed by the tag, the most text explained, fewer edits, then the spelling.
+const compareCandidates = (a: Candidate, b: Candidate): number =>
+  Number(b.tagSeen) - Number(a.tagSeen)
+  || explained(b) - explained(a)
+  || a.distance - b.distance
+  || a.rawDistance - b.rawDistance
+  || a.rawCaseInsensitiveDistance - b.rawCaseInsensitiveDistance
+
+const overlap = (a: Candidate, b: Candidate): boolean =>
+  Math.min(a.right, b.right) >= Math.max(a.left, b.left)
+
+interface MatchPattern {
+  player: IndexedPlayer
+  nick: NickPattern
+  wholeWords: boolean
+  allowed: number
+  withTag: number
+  minShared: number
+}
+
+const matchIndexes = new WeakMap<readonly IndexedPlayer[], {
+  patterns: MatchPattern[]
+  postings: Map<string, number[]>
+}>()
+
+function matchIndex(players: readonly IndexedPlayer[]) {
+  const cached = matchIndexes.get(players)
+  if (cached) return cached
+
+  const patterns: MatchPattern[] = []
+  const postings = new Map<string, number[]>()
+  for (const player of players) {
+    if (player.literal !== null) continue
+    for (const nick of player.plain ? [player, player.plain] : [player]) {
+      const wholeWords = player.exactOnly || nick.chars.length === 2
+      const allowed = wholeWords ? 0 : allowedDistance(nick.weight)
+      const withTag = !wholeWords && nick.weight >= TAG_EXTRA_EDIT_WEIGHT ? allowed + 1 : allowed
+      const index = patterns.length
+      // k edits break at most 2k bigrams. Repeated nickname bigrams each count.
+      patterns.push({ player, nick, wholeWords, allowed, withTag, minShared: Math.max(1, nick.bigrams.length - 2 * withTag) })
+      for (const bigram of nick.bigrams) {
+        const matches = postings.get(bigram)
+        if (matches) matches.push(index)
+        else postings.set(bigram, [index])
+      }
+    }
+  }
+  const index = { patterns, postings }
+  matchIndexes.set(players, index)
+  return index
+}
 
 /**
  * Every known player found in each row: `readings[pass][row]`, a nick's best
@@ -257,6 +417,8 @@ const explained = (match: Candidate): number => match.weight - 2 * match.distanc
  */
 export function matchRows(readings: readonly (readonly OcrRow[])[], players: readonly IndexedPlayer[]): Candidate[][] {
   const rowCount = Math.max(0, ...readings.map((reading) => reading.length))
+  const { patterns, postings } = matchIndex(players)
+  const shared = new Uint32Array(patterns.length)
   const best = new Map<string, Candidate>()
   for (let rowIndex = 0; rowIndex < rowCount; rowIndex += 1) {
     for (const reading of readings) {
@@ -264,37 +426,33 @@ export function matchRows(readings: readonly (readonly OcrRow[])[], players: rea
       if (!row) continue
       const { chars, xs, words } = readingText(row)
       if (chars.length < 2) continue
-      const rowBigrams = new Set(bigramsOf(chars))
-      for (const player of players) {
-        let found: { nick: NickPattern; hit: ReturnType<typeof approximateFind>; before: string[]; tagSeen: boolean } | null = null
-        for (const nick of player.plain ? [player, player.plain] : [player]) {
-          const allowed = allowedDistance(nick.weight)
-          const withTag = nick.weight >= TAG_EXTRA_EDIT_WEIGHT ? allowed + 1 : allowed
-          let shared = 0
-          for (const bigram of nick.bigrams) if (rowBigrams.has(bigram)) shared += 1
-          // k edits break at most 2k bigrams.
-          if (shared === 0 || shared < nick.bigrams.length - 2 * withTag) continue
-          const hit = approximateFind(nick.chars, chars)
-          if (hit.distance > withTag) continue
-          if (nick.chars.length === 2) {
-            // A tiny nick must explain whole words, never two letters inside another name or tag.
-            const last = Math.max(hit.start, hit.end - 1)
-            if (hit.start > 0 && words[hit.start - 1] === words[hit.start] || hit.end < chars.length && words[hit.end] === words[last]) continue
-            const tail = row.words[words[last]!]
-            const next = row.words[words[hit.end]!]
-            if (tail && next && hasLetter(next.text) && next.x0 - tail.x1 <= NICK_GAP_CHARS * (tail.x1 - tail.x0) / Math.max(1, [...tail.text].length)) continue
-          }
-          const before = chars.slice(Math.max(0, hit.start - BEFORE_CHARS), hit.start + 1)
-          const tagSeen = tagJustBefore(player.tagChars, before)
-          // The extra edit needs the tag read exactly ("Millу" of 1PAW took the own tag "WLILY" behind its frame read "MaW")
-          // and the text read at least as long as the nick but one ("Nurik kz" took the head of "kz nurik").
-          if (hit.distance > allowed && (!tagJustBefore(player.tagChars, before, 0) || hit.end - hit.start < nick.chars.length - 1)) continue
-          found = { nick, hit, before, tagSeen }
-          break
+      shared.fill(0)
+      for (const bigram of new Set(bigramsOf(chars))) {
+        const matches = postings.get(bigram)
+        if (matches) for (const index of matches) shared[index] = shared[index]! + 1
+      }
+      // Preserve player order for ties. A plain spelling is tried only if the full nickname failed.
+      for (let index = 0; index < patterns.length; index += 1) {
+        const { player, nick, wholeWords, allowed, withTag, minShared } = patterns[index]!
+        if (shared[index]! < minShared) continue
+        const hit = wholeWords ? exactWordFind(nick.chars, row, chars, words) : approximateFind(nick.chars, chars, words)
+        if (!hit || hit.distance > withTag) continue
+        // A short fragment inside other text may be part of a tag or a different nickname.
+        if (nick.weight < SELF_EVIDENT_WEIGHT && words[hit.end - 1] === words[hit.end]
+          && (hit.distance > 0 || words[hit.start - 1] === words[hit.start])) continue
+        const before = chars.slice(Math.max(0, hit.start - BEFORE_CHARS), hit.start + 1)
+        const tagSeen = player.exactOnly
+          ? tagJustBefore(player.tagChars, before.slice(0, -1), 0)
+          : tagJustBefore(player.tagChars, before)
+        // The extra edit requires an exact tag and a match within one character of the nickname's length.
+        if (hit.distance > allowed && (!tagJustBefore(player.tagChars, before, 0) || hit.end - hit.start < nick.chars.length - 1)) continue
+        if (nick === player && player.plain) {
+          index += 1
         }
-        if (!found) continue
-        const { hit, before } = found
         const last = Math.max(hit.start, hit.end - 1)
+        const rawNick = rawForm(displayedNick(player.nick))
+        const rawText = rawForm(row.words.slice(words[hit.start], words[last]! + 1).map((word) => word.text).join(''))
+        const rawDistance = editDistance(rawNick, rawText)
         const candidate: Candidate = {
           userId: player.userId,
           nick: player.nick,
@@ -302,23 +460,26 @@ export function matchRows(readings: readonly (readonly OcrRow[])[], players: rea
           row: rowIndex,
           x: (xs[hit.start]! + xs[last]!) / 2,
           distance: hit.distance,
-          tagSeen: found.tagSeen,
-          squadron: core(player.clanTag),
+          tagSeen,
+          squadron: squadronCore(player.clanTag),
           left: xs[hit.start]!,
           right: xs[last]!,
-          weight: found.nick.weight,
+          weight: nick.weight,
           tagChars: player.tagChars,
+          exactOnly: player.exactOnly,
+          complete: nick === player,
           before: [before],
           endsWord: hit.end >= chars.length || words[hit.end] !== words[last],
-          rawDistance: editDistance(
-            rawForm(displayedNick(player.nick)),
-            rawForm(row.words.slice(words[hit.start], words[last]! + 1).map((word) => word.text).join('')),
-          ),
+          rawDistance,
+          rawCaseInsensitiveDistance: rawDistance === 0 ? 0 : editDistance(rawNick.toLowerCase(), rawText.toLowerCase()),
         }
         const key = `${rowIndex}:${player.userId}`
         const previous = best.get(key)
         if (!previous) {
           best.set(key, candidate)
+        } else if (!overlap(candidate, previous)) {
+          // The same text can occur on both sides. Keep the tag with the location that supplied it.
+          if (compareCandidates(candidate, previous) < 0) best.set(key, candidate)
         } else {
           const kept = explained(candidate) > explained(previous) ? candidate : previous
           best.set(key, {
@@ -327,22 +488,18 @@ export function matchRows(readings: readonly (readonly OcrRow[])[], players: rea
             before: [...previous.before, ...candidate.before],
             endsWord: previous.endsWord || candidate.endsWord,
             rawDistance: Math.min(previous.rawDistance, candidate.rawDistance),
+            rawCaseInsensitiveDistance: Math.min(previous.rawCaseInsensitiveDistance, candidate.rawCaseInsensitiveDistance),
           })
         }
       }
     }
   }
-  // Best first: confirmed by the tag, the most text explained, fewer edits, then the spelling.
-  const found = [...best.values()].sort((a, b) =>
-    Number(b.tagSeen) - Number(a.tagSeen)
-    || explained(b) - explained(a)
-    || a.distance - b.distance
-    || a.rawDistance - b.rawDistance)
+  const found = [...best.values()].sort(compareCandidates)
   const taken = new Set<string>()
   const result = Array.from({ length: rowCount }, () => [] as Candidate[])
   for (const match of found) {
     if (taken.has(match.userId)) continue
-    if (result[match.row]!.some((other) => Math.min(match.right, other.right) >= Math.max(match.left, other.left))) continue
+    if (result[match.row]!.some((other) => overlap(match, other))) continue
     taken.add(match.userId)
     result[match.row]!.push(match)
   }
@@ -363,9 +520,22 @@ export interface TeamSplit {
   oneSide: NickMatch[]
   /** The enemy squadron's tag as read before a nick, folded; null — none read. */
   enemyTag: string[] | null
+  enemySquadron: string | null
 }
 
-const strip = ({ left: _l, right: _r, weight: _w, tagChars: _t, before: _b, endsWord: _e, rawDistance: _d, ...match }: Candidate, squadron = match.squadron): NickMatch =>
+export interface EnemyTagAlignment {
+  tagStart: number
+  tagEnd: number
+  textHeight: number
+  taggedRows: readonly boolean[]
+  /** The shared tag was read without edits in this row. */
+  exactTaggedRows: readonly boolean[]
+}
+
+const inTaggedNickColumn = (x: number, { tagEnd, textHeight }: EnemyTagAlignment): boolean =>
+  x >= tagEnd && x <= tagEnd + 2 * textHeight
+
+const strip = ({ left: _l, right: _r, weight: _w, tagChars: _t, exactOnly: _x, complete: _c, before: _b, endsWord: _e, rawDistance: _d, rawCaseInsensitiveDistance: _i, ...match }: Candidate, squadron = match.squadron): NickMatch =>
   ({ ...match, squadron })
 
 const median = (values: readonly number[]): number => {
@@ -388,15 +558,15 @@ const median = (values: readonly number[]): number => {
 export function splitTeams(rows: readonly Candidate[][]): TeamSplit {
   const all = rows.flat()
   const shownTags = new Map<string, string[]>()
-  for (const match of all) if (match.tagSeen) shownTags.set(core(match.clanTag), match.tagChars)
+  for (const match of all) if (match.tagSeen) shownTags.set(squadronCore(match.clanTag), match.tagChars)
   const shown = new Map<Candidate, string>()
   for (const match of all) {
     if (match.tagSeen) {
-      shown.set(match, core(match.clanTag))
+      shown.set(match, squadronCore(match.clanTag))
       continue
     }
     // A shown tag alone also stands before the head of a longer unknown nick ("kexik" in "kexik1234").
-    if (!match.endsWord) continue
+    if (!match.endsWord || match.exactOnly) continue
     for (const [tagCore, tag] of shownTags) {
       if (match.before.some((text) => tagJustBefore(tag, text))) {
         shown.set(match, tagCore)
@@ -405,8 +575,8 @@ export function splitTeams(rows: readonly Candidate[][]): TeamSplit {
     }
   }
   const squadronOf = (match: Candidate): string => shown.get(match) ?? match.squadron
-  const strong = rows.map((row) => row.filter((m) =>
-    m.tagSeen || (m.distance === 0 && m.weight >= SELF_EVIDENT_WEIGHT) || (m.distance <= 1 && m.weight >= SELF_EVIDENT_WEIGHT_ONE_EDIT)))
+  const strong = rows.map((row) => row.filter((m) => m.tagSeen || (!m.exactOnly && (
+    (m.distance === 0 && m.weight >= SELF_EVIDENT_WEIGHT) || (m.distance <= 1 && m.weight >= SELF_EVIDENT_WEIGHT_ONE_EDIT)))))
   const midpoints = strong.filter((row) => row.length >= 2).map((row) => (row[0]!.x + row[row.length - 1]!.x) / 2)
   let splitX: number | null = midpoints.length > 0 ? median(midpoints) : null
   const byCore = new Map<string, number[]>()
@@ -423,7 +593,7 @@ export function splitTeams(rows: readonly Candidate[][]): TeamSplit {
     }
   }
   if (splitX === null) {
-    return { allies: [], enemies: [], splitX: null, allyEdge: null, enemyRows: rows.map(() => false), oneSide: strong.flat().map((m) => strip(m, squadronOf(m))), enemyTag: null }
+    return { allies: [], enemies: [], splitX: null, allyEdge: null, enemyRows: rows.map(() => false), oneSide: strong.flat().map((m) => strip(m, squadronOf(m))), enemyTag: null, enemySquadron: null }
   }
   const cut = splitX
   const strongSide = (right: boolean) => strong.flat().filter((m) => (m.x >= cut) === right)
@@ -455,6 +625,7 @@ export function splitTeams(rows: readonly Candidate[][]): TeamSplit {
       if (!strongIds.has(match.userId)) {
         if (squadronOf(match) !== (right ? enemyCore : allyCore)) continue
         const side = right ? enemyColumn : allyColumn
+          if (match.exactOnly && !side) continue
         if (side && Math.abs(edge(match, right) - side.at) > side.slack) continue
       }
       if (right) {
@@ -467,7 +638,232 @@ export function splitTeams(rows: readonly Candidate[][]): TeamSplit {
       }
     }
   })
-  return { allies, enemies, splitX, allyEdge: allyColumn?.at ?? null, enemyRows, oneSide: [], enemyTag: enemyCore === null ? null : shownTags.get(enemyCore) ?? null }
+  return { allies, enemies, splitX, allyEdge: allyColumn?.at ?? null, enemyRows, oneSide: [], enemyTag: enemyCore === null ? null : shownTags.get(enemyCore) ?? null, enemySquadron: enemyCore }
+}
+
+/** Read the complete literal nickname from adjacent words in the confirmed nickname column. */
+function literalNicknameX(words: OcrRow['words'], nick: string, alignment: EnemyTagAlignment): number | null {
+  for (let start = 0; start < words.length; start += 1) {
+    const first = words[start]!
+    if (!inTaggedNickColumn(first.x0, alignment)) continue
+    const previous = words[start - 1]
+    if (previous && previous.x0 >= alignment.tagEnd && wordsTouch(previous, first)) continue
+    let text = ''
+    for (let end = start; end < words.length; end += 1) {
+      const word = words[end]!
+      if (word.confidence < 40 || (end > start && word.x0 - words[end - 1]!.x1 > alignment.textHeight)) break
+      text += literalWord(word.text)
+      if (!nick.startsWith(text)) break
+      if (text !== nick) continue
+      const next = words[end + 1]
+      if (next && wordsTouch(word, next) && /[\p{L}\p{N}._#-]/u.test(next.text)) break
+      return (first.x0 + word.x1) / 2
+    }
+  }
+  return null
+}
+
+function recoverLiteralEnemy(
+  readings: readonly (readonly OcrRow[])[],
+  row: number,
+  players: readonly IndexedPlayer[],
+  alignment: EnemyTagAlignment,
+): NickMatch | null {
+  let found: NickMatch | null = null
+  for (const player of players) {
+    if (player.literal === null) continue
+    const nick = player.literal
+    const xs = readings.flatMap((reading) => {
+      const x = literalNicknameX(reading[row]?.words ?? [], nick, alignment)
+      return x === null ? [] : [x]
+    })
+    if (xs.length < 2) continue
+    if (found !== null) return null
+    found = {
+      userId: player.userId, nick: player.nick, clanTag: player.clanTag, row,
+      x: median(xs), distance: 0, tagSeen: false, squadron: squadronCore(player.clanTag),
+    }
+  }
+  return found
+}
+
+const closingStrokes = /^([a-z0-9_]{5,}?)([j)\]}]{3,})$/iu
+const damagedStroke = /[)\]}]/u
+
+/** The English pass can read a run of J glyphs as closing brackets. Require a corroborated prefix. */
+function recoverStrokeEnemy(
+  readings: readonly (readonly OcrRow[])[],
+  row: number,
+  players: readonly IndexedPlayer[],
+  alignment: EnemyTagAlignment,
+): NickMatch | null {
+  const words = readings.flatMap((reading, pass) => (reading[row]?.words ?? [])
+    .filter((word) => inTaggedNickColumn(word.x0, alignment))
+    .map((word) => ({ word, pass })))
+  let found: NickMatch | null = null
+  for (const { word, pass } of words) {
+    const tail = closingStrokes.exec(word.text.toLowerCase())
+    if (!tail || !damagedStroke.test(tail[2]!)) continue
+    const prefix = tail[1]!
+    const supported = words.some((other) => other.pass !== pass
+      && other.pass < OCR_PASSES.length && other.word.confidence >= 45
+      && Math.abs(other.word.x0 - word.x0) < alignment.textHeight
+      && other.word.text.toLowerCase().startsWith(prefix))
+    if (!supported) continue
+    const nick = prefix + 'j'.repeat(tail[2]!.length)
+    const candidates = players.filter((player) => displayedNick(player.nick).toLowerCase() === nick)
+    if (candidates.length !== 1) continue
+    const player = candidates[0]!
+    if (found && found.userId !== player.userId) return null
+    found = {
+      userId: player.userId, nick: player.nick, clanTag: player.clanTag, row,
+      x: (word.x0 + word.x1) / 2, distance: 0, tagSeen: false, squadron: squadronCore(player.clanTag),
+    }
+  }
+  return found
+}
+
+interface WrappedNickname {
+  player: IndexedPlayer
+  inner: string
+  kana: string
+}
+
+/** A matching wide glyph on both ends, with a narrow core followed by kana. */
+function wrappedNickname(player: IndexedPlayer): WrappedNickname | null {
+  const { chars } = player
+  const outer = chars[0]
+  const kana = chars.at(-2)
+  if (!outer || outer !== chars.at(-1) || !isWide(outer) || !kana
+    || !/[\p{Script=Hiragana}\p{Script=Katakana}]/u.test(kana)) return null
+  const inner = chars.slice(1, -2)
+  return matchable(inner) && !inner.some(isWide) ? { player, inner: inner.join(''), kana } : null
+}
+
+const wideGlyph = (text: string): boolean => {
+  const glyphs = [...foldForMatch(text)]
+  return glyphs.length === 1 && isWide(glyphs[0]!)
+}
+
+/** Associate the exact core and kana from separate reads of the same nickname. */
+function recoverWrappedEnemy(
+  readings: readonly (readonly OcrRow[])[],
+  row: number,
+  candidates: readonly WrappedNickname[],
+  alignment: EnemyTagAlignment,
+): NickMatch | null {
+  const { textHeight, tagStart, tagEnd, taggedRows } = alignment
+  const start = taggedRows[row] ? tagEnd : tagStart - textHeight
+  const end = taggedRows[row] ? tagEnd + 3 * textHeight : tagStart + 2 * textHeight
+  const rows = readings.map((reading) => reading[row]?.words ?? [])
+  let found: NickMatch | null = null
+  for (const { player, inner, kana } of candidates) {
+    for (const words of rows) {
+      const word = words.find((word) => {
+        if (word.x0 < start || word.x0 > end) return false
+        const text = foldForMatch(word.text)
+        return text === inner || (text.startsWith(inner) && [...text.slice(inner.length)].length === 1)
+      })
+      if (!word) continue
+      const kanaX = word.x0 + (word.x1 - word.x0) * [...inner].length / [...foldForMatch(word.text)].length
+      const corroborated = rows.some((other) => other !== words && other.some((glyph, pos) => {
+        if (glyph.confidence < 75 || foldForMatch(glyph.text) !== kana || Math.abs(glyph.x0 - kanaX) > 0.65 * textHeight) return false
+        const next = other[pos + 1]
+        // The outer glyphs can be misread, but their boxes must still flank the text.
+        return next && next.x0 - glyph.x1 <= 1.5 * textHeight && wideGlyph(next.text)
+          && other.slice(0, pos).some((before) => before.x0 < word.x0 && before.x1 >= word.x0 - 0.75 * textHeight
+            && before.x1 <= word.x0 + 0.5 * textHeight && wideGlyph(before.text))
+      }))
+      if (!corroborated) continue
+      if (found !== null) return null
+      found = {
+        userId: player.userId, nick: player.nick, clanTag: player.clanTag, row,
+        x: (word.x0 + word.x1) / 2, distance: 0, tagSeen: false, squadron: squadronCore(player.clanTag),
+      }
+      break
+    }
+  }
+  return found
+}
+
+/**
+ * Use the confirmed squadron to fill empty rows and settle conflicting matches
+ * without discarding sound identifications made with an older stored tag.
+ */
+export function recoverAlignedEnemies(
+  readings: readonly (readonly OcrRow[])[],
+  players: readonly IndexedPlayer[],
+  split: TeamSplit,
+  alignment: EnemyTagAlignment,
+): void {
+  if (!split.enemyTag || split.enemySquadron === null) return
+  const conflicting = new Map<number, number>()
+  split.enemies.forEach((match, index) => {
+    if (alignment.exactTaggedRows[match.row] && squadronCore(match.clanTag) !== split.enemySquadron) {
+      conflicting.set(match.row, index)
+    }
+  })
+  if (conflicting.size === 0 && split.enemyRows.every(Boolean)) return
+  const taken = new Set([...split.enemies, ...split.allies].map((match) => match.userId))
+  const squadron = players.filter((player) => squadronCore(player.clanTag) === split.enemySquadron)
+  if (squadron.length === 0) return
+  // OCR may drop the count in a joined run of separators. Leave those competing spellings unresolved.
+  const literals = squadron.flatMap((player) => player.literal === null ? [] : [
+    { player, shape: player.literal.replace(/([._#-])\1+/gu, '$1') },
+  ])
+  const unambiguousLiterals = literals.filter(({ player, shape }) =>
+    !literals.some((other) => other.player.userId !== player.userId && other.shape === shape))
+    .map(({ player }) => player)
+  const strokeNicks = squadron.filter((player) => /^[a-z0-9_]{5,}j{3,}$/iu.test(displayedNick(player.nick)))
+  const wrappedNicks = squadron.map(wrappedNickname).filter((nick) => nick !== null)
+  const unambiguousWrapped = wrappedNicks.filter(({ player, inner, kana }) =>
+    !wrappedNicks.some((other) => other.player.userId !== player.userId && other.inner === inner && other.kana === kana)
+    && !squadron.some((other) => other.userId !== player.userId && other.chars.join('') === inner + kana))
+  const { tagStart, tagEnd, textHeight, taggedRows } = alignment
+  const revisited = readings.map((reading) => reading.map((row, index) =>
+    split.enemyRows[index] && !conflicting.has(index) ? { words: [] } : row))
+  matchRows(revisited, squadron.filter((player) => !taken.has(player.userId))).forEach((row, index) => {
+    const conflictIndex = conflicting.get(index)
+    if (conflictIndex !== undefined) {
+      const current = split.enemies[conflictIndex]!
+      const currentNick = foldForMatch(displayedNick(current.nick))
+      const better = row.filter((match) => !taken.has(match.userId) && match.complete && match.endsWord && match.distance === 0
+        && inTaggedNickColumn(match.left, alignment)
+        && ((foldForMatch(displayedNick(match.nick)) === currentNick && Math.abs(match.x - current.x) <= textHeight)
+          || (current.x < tagEnd - 0.5 * textHeight && match.rawCaseInsensitiveDistance === 0)))
+      if (better.length === 1) {
+        const match = better[0]!
+        split.enemies[conflictIndex] = strip(match)
+        taken.add(match.userId)
+      }
+      return
+    }
+    if (split.enemyRows[index]) return
+    const candidates = row.filter((match) => {
+      if (!match.complete || !match.endsWord || match.distance !== 0) return false
+      if (taggedRows[index]) {
+        return match.rawCaseInsensitiveDistance === 0 && inTaggedNickColumn(match.left, alignment)
+      }
+      // With the tag absent, require more nickname text and allow frame strokes near its start.
+      return !match.exactOnly && match.weight >= 5 && match.rawDistance <= 2
+        && match.left >= tagStart - 2 * textHeight && match.left <= tagStart + textHeight
+    })
+    let match = candidates.length === 1 ? strip(candidates[0]!) : null
+    if (candidates.length === 0 && taggedRows[index]) {
+      match = recoverLiteralEnemy(revisited, index, unambiguousLiterals.filter((player) => !taken.has(player.userId)), alignment)
+      if (!match && strokeNicks.length > 0) {
+        match = recoverStrokeEnemy(revisited, index, strokeNicks, alignment)
+        if (match && taken.has(match.userId)) match = null
+      }
+    }
+    if (candidates.length === 0 && !match && unambiguousWrapped.length > 0) {
+      match = recoverWrappedEnemy(revisited, index, unambiguousWrapped.filter(({ player }) => !taken.has(player.userId)), alignment)
+    }
+    if (!match || taken.has(match.userId)) return
+    split.enemies.push(match)
+    split.enemyRows[index] = true
+    taken.add(match.userId)
+  })
 }
 
 const WIDE_GAP = /(?<=[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}]) (?=[\p{Script=Han}\p{Script=Hangul}\p{Script=Hiragana}\p{Script=Katakana}])/gu

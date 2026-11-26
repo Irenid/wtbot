@@ -43,17 +43,24 @@ export function runTesseract(
   languages: string,
   command: readonly string[] = ['tesseract'],
   options: readonly string[] = ['--psm', '6'],
+  timeoutMs = OCR_TIMEOUT_MS,
+  onInputWritten?: () => void,
 ): Promise<string> {
-  return new Promise((resolve, reject) => {
+  const inputWritten = () => {
+    onInputWritten?.()
+    onInputWritten = undefined
+  }
+  return new Promise<string>((resolve, reject) => {
     const [binary, ...prefix] = command
     const child = spawn(binary!, [...prefix, 'stdin', 'stdout', '-l', languages, ...options, 'tsv'], {
       stdio: ['pipe', 'pipe', 'pipe'],
-      env: { ...process.env, OMP_THREAD_LIMIT: '2' },
+      // Language passes already run side by side. Extra OpenMP threads compete with the other passes.
+      env: { ...process.env, OMP_THREAD_LIMIT: '1' },
     })
     const chunks: Buffer[] = []
     let size = 0
     let stderr = ''
-    const timer = setTimeout(() => child.kill('SIGKILL'), OCR_TIMEOUT_MS)
+    const timer = setTimeout(() => child.kill('SIGKILL'), timeoutMs)
     child.stdout.on('data', (chunk: Buffer) => {
       size += chunk.length
       if (size > MAX_OUTPUT_BYTES) child.kill('SIGKILL')
@@ -74,8 +81,8 @@ export function runTesseract(
     child.stdin.on('error', () => {
       // The process died early; 'close' reports why.
     })
-    child.stdin.end(Buffer.from(input.buffer, input.byteOffset, input.length))
-  })
+    child.stdin.end(Buffer.from(input.buffer, input.byteOffset, input.length), inputWritten)
+  }).finally(inputWritten)
 }
 
 /** TSV words (level 5) placed into sheet rows by their vertical centre; x back in source pixels. */

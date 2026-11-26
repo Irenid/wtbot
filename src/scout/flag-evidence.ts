@@ -41,6 +41,10 @@ export interface FlagEvidence {
   seats: readonly FlagSeat[]
   /** Null — a vehicle the dictionary does not know: any flag. */
   flagsOf: (vehicleId: string) => VehicleFlags | null
+  /** Optional prior that the viewer's game shows operator flags (e.g. updated from ally flags). */
+  operatorPrior?: number | undefined
+  /** Optional empirical cap flag distribution for unread rows and unseen-vehicle fallback. */
+  capFlagPrior?: CapFlagPrior | null | undefined
 }
 
 /** A recognised player's vehicle chances; `unseen` — a vehicle not seen from them at this BR. */
@@ -92,15 +96,89 @@ export interface FlagPosterior {
 }
 
 /** A flag share: `any` for every flag, plus named flags. */
-interface Shown {
+export interface FlagDistribution {
   any: number
   icons: ReadonlyMap<string, number>
 }
 
-/** A seat's options (a player's vehicles, then unseen; anyone for a row nobody was recognised in) with their chances. */
-interface SeatOptions {
+/** Empirical flag distributions for a BR cap under operator and nation-tree settings. */
+export interface CapFlagPrior {
+  operator: FlagDistribution
+  tree: FlagDistribution
+}
+
+/**
+ * Builds empirical flag distributions for a BR cap from observed spawns.
+ * Blends 90% empirical cap shares with 10% uniform ANY_FLAG_SHARE so rare flags stay reachable.
+ * Returns null when fewer than 32 known spawns are available.
+ */
+export function capFlagPrior(
+  capSpawns: ReadonlyMap<string, number>,
+  flagsOf: (vehicleId: string) => VehicleFlags | null,
+): CapFlagPrior | null {
+  const operator = new Map<string, number>()
+  const tree = new Map<string, number>()
+  let operatorTotal = 0
+  let treeTotal = 0
+  for (const [vehicleId, count] of capSpawns) {
+    if (!(count > 0)) continue
+    const flags = flagsOf(vehicleId)
+    if (!flags) continue
+    operator.set(flags.operator, (operator.get(flags.operator) ?? 0) + count)
+    operatorTotal += count
+    for (const { icon, share } of flags.tree) {
+      tree.set(icon, (tree.get(icon) ?? 0) + count * share)
+      treeTotal += count * share
+    }
+  }
+  if (operatorTotal < 32 || treeTotal <= 0) return null
+  const smooth = (counts: Map<string, number>, total: number): FlagDistribution => {
+    const icons = new Map<string, number>()
+    for (const [icon, count] of counts) icons.set(icon, 0.9 * (count / total))
+    return { any: 0.1 * ANY_FLAG_SHARE, icons }
+  }
+  return { operator: smooth(operator, operatorTotal), tree: smooth(tree, treeTotal) }
+}
+
+/**
+ * Updates the prior probability that the viewer has operator flags enabled using
+ * the friendly team's flag line (read on the same screenshot, so the viewer's
+ * setting is identical for both sides).
+ */
+export function inferOperatorPriorFromAllyFlags(
+  allyFlags: readonly FlagReading[],
+  prior: CapFlagPrior | null,
+  basePrior = DEFAULT_OPERATOR_FLAGS_PRIOR,
+): number {
+  if (allyFlags.length === 0 || !prior) return basePrior
+  let logOdds = Math.log(Math.max(1e-6, Math.min(1 - 1e-6, basePrior)) / (1 - Math.max(1e-6, Math.min(1 - 1e-6, basePrior))))
+  for (const reading of allyFlags) {
+    let weightSum = 0
+    let pOp = 0
+    let pTree = 0
+    for (const candidate of reading) {
+      if (!(candidate.likelihood > 0)) continue
+      weightSum += candidate.likelihood
+      pOp += candidate.likelihood * (prior.operator.any + (prior.operator.icons.get(candidate.icon) ?? 0))
+      pTree += candidate.likelihood * (prior.tree.any + (prior.tree.icons.get(candidate.icon) ?? 0))
+    }
+    if (!(weightSum > 0)) continue
+    logOdds += Math.log(Math.max(1e-4, pOp / weightSum) / Math.max(1e-4, pTree / weightSum))
+  }
+  logOdds = Math.max(-6, Math.min(6, logOdds))
+  return 1 / (1 + Math.exp(-logOdds))
+}
+
+type Shown = FlagDistribution
+
+/** Unique flag patterns of a seat, grouping vehicles that show the exact same flag distribution. */
+interface GroupedSeatOptions {
   chances: readonly number[]
-  shown: (setting: Setting) => readonly Shown[]
+  groups: (setting: Setting) => {
+    unique: readonly Shown[]
+    weights: Float64Array
+    optionGroup: Int32Array
+  }
 }
 
 type Setting = 'operator' | 'tree'
@@ -164,7 +242,7 @@ function optionSteps(shown: Shown, inVehicle: number, index: ReadonlyMap<string,
   return { stay, bring }
 }
 
-function sumSteps(parts: readonly Steps[], weights: readonly number[], k: number): Steps {
+function sumSteps(parts: readonly Steps[], weights: ArrayLike<number>, k: number): Steps {
   const stay = new Float64Array(k + 1)
   const bring = new Float64Array(k + 1)
   parts.forEach((part, o) => {
@@ -183,42 +261,96 @@ function sumSteps(parts: readonly Steps[], weights: readonly number[], k: number
 export function conditionOnFlags(
   players: readonly FlagRow[],
   evidence: FlagEvidence,
-  options: { operatorPrior?: number } = {},
+  options: { operatorPrior?: number; capFlagPrior?: CapFlagPrior | null } = {},
 ): FlagPosterior | null {
-  const operatorPrior = options.operatorPrior ?? DEFAULT_OPERATOR_FLAGS_PRIOR
+  const operatorPrior = options.operatorPrior ?? evidence.operatorPrior ?? DEFAULT_OPERATOR_FLAGS_PRIOR
+  const capPrior = options.capFlagPrior !== undefined ? options.capFlagPrior : (evidence.capFlagPrior ?? null)
   const k = evidence.flags.length
   const seats = Array.from({ length: Math.max(evidence.seats.length, players.length) }, (_, i): FlagSeat => evidence.seats[i] ?? { place: null, inVehicle: null })
   if (k === 0 || k > seats.length) return null
   const readings = lineReadings(evidence.flags)
   if (readings.length === 0) return null
 
-  const any: Shown = { any: ANY_FLAG_SHARE, icons: new Map() }
+  const fallbackAny: Shown = { any: ANY_FLAG_SHARE, icons: new Map() }
+  const anyFor = (setting: Setting): Shown => capPrior ? capPrior[setting] : fallbackAny
+  // Intern Shown objects across vehicles that share the same operator flag or nation tree (~12 unique vs ~160 vehicles).
+  const opShownCache = new Map<string, Shown>()
+  const treeShownCache = new Map<readonly { icon: string; share: number }[], Shown>()
   const shownBy = (setting: Setting, vehicleId: string): Shown | null => {
     const flags = evidence.flagsOf(vehicleId)
     if (!flags) return null
-    return setting === 'operator'
-      ? { any: 0, icons: new Map([[flags.operator, 1]]) }
-      : { any: 0, icons: new Map(flags.tree.map(({ icon, share }) => [icon, share])) }
+    if (setting === 'operator') {
+      let cached = opShownCache.get(flags.operator)
+      if (!cached) {
+        cached = { any: 0, icons: new Map([[flags.operator, 1]]) }
+        opShownCache.set(flags.operator, cached)
+      }
+      return cached
+    }
+    let cached = treeShownCache.get(flags.tree)
+    if (!cached) {
+      cached = { any: 0, icons: new Map(flags.tree.map(({ icon, share }) => [icon, share])) }
+      treeShownCache.set(flags.tree, cached)
+    }
+    return cached
   }
-  const seatOptions: SeatOptions[] = seats.map((_, index) => {
+  const seatOptions: GroupedSeatOptions[] = seats.map((_, index) => {
     const player = players[index]
-    if (!player) return { chances: [1], shown: () => [any] }
-    const cache = new Map<Setting, Shown[]>()
+    if (!player) {
+      const cache = new Map<Setting, { unique: readonly Shown[]; weights: Float64Array; optionGroup: Int32Array }>()
+      return {
+        chances: [1],
+        groups: (setting) => {
+          let g = cache.get(setting)
+          if (!g) {
+            g = { unique: [anyFor(setting)], weights: Float64Array.from([1]), optionGroup: Int32Array.from([0]) }
+            cache.set(setting, g)
+          }
+          return g
+        },
+      }
+    }
+    const chances = [...player.vehicles.map((vehicle) => vehicle.chance), player.unseen]
+    const cache = new Map<Setting, { unique: readonly Shown[]; weights: Float64Array; optionGroup: Int32Array }>()
     return {
-      chances: [...player.vehicles.map((vehicle) => vehicle.chance), player.unseen],
-      shown: (setting) => {
-        let list = cache.get(setting)
-        if (list) return list
+      chances,
+      groups: (setting) => {
+        let grouped = cache.get(setting)
+        if (grouped) return grouped
         const known = player.vehicles.map((vehicle) => shownBy(setting, vehicle.vehicleId))
-        // A vehicle not seen from the player leans to the flags of their own vehicles.
+        // A vehicle not seen from the player leans to the flags of their likely vehicles (weighted by prior chance).
         const own = new Map<string, number>()
-        for (const shown of known) for (const [icon, share] of shown?.icons ?? []) own.set(icon, (own.get(icon) ?? 0) + share / player.vehicles.length)
-        const unseen: Shown = own.size > 0
-          ? { any: ANY_FLAG_SHARE / 2, icons: new Map([...own].map(([icon, share]) => [icon, share / 2])) }
-          : any
-        list = [...known.map((shown) => shown ?? any), unseen]
-        cache.set(setting, list)
-        return list
+        let weightSum = 0
+        for (let o = 0; o < known.length; o += 1) {
+          const shown = known[o]
+          const weight = player.vehicles[o]!.chance
+          if (!shown || !(weight > 0)) continue
+          weightSum += weight
+          for (const [icon, share] of shown.icons) own.set(icon, (own.get(icon) ?? 0) + weight * share)
+        }
+        let unseen: Shown = fallbackAny
+        if (weightSum > 0 && own.size > 0) {
+          unseen = { any: ANY_FLAG_SHARE / 2, icons: new Map([...own].map(([icon, value]) => [icon, (value / weightSum) / 2])) }
+        }
+        const unique: Shown[] = []
+        const groupWeights: number[] = []
+        const shownIdx = new Map<Shown, number>()
+        const optionGroup = new Int32Array(chances.length)
+        for (let o = 0; o < chances.length; o += 1) {
+          const sh = o < known.length ? (known[o] ?? fallbackAny) : unseen
+          let gIdx = shownIdx.get(sh)
+          if (gIdx === undefined) {
+            gIdx = unique.length
+            unique.push(sh)
+            groupWeights.push(0)
+            shownIdx.set(sh, gIdx)
+          }
+          optionGroup[o] = gIdx
+          groupWeights[gIdx]! += chances[o]!
+        }
+        grouped = { unique, weights: Float64Array.from(groupWeights), optionGroup }
+        cache.set(setting, grouped)
+        return grouped
       },
     }
   })
@@ -242,15 +374,31 @@ export function conditionOnFlags(
     for (const { chance: unseenInVehicle, prior: gridPrior } of grid) {
       readings.forEach((reading, readingIndex) => {
         const index = new Map(reading.icons.map((icon, x) => [icon, x]))
-        const optionStepsOf = (seat: number): Steps[] => {
-          const inVehicle = seats[seat]!.inVehicle ?? unseenInVehicle
-          return seatOptions[seat]!.shown(setting).map((shown) => optionSteps(shown, inVehicle, index, k))
+        // Cache optionSteps per (inVehicle, Shown) within this reading so shared flags compute once across all seats.
+        const stepMemo = new Map<number, Map<Shown, Steps>>()
+        const stepsFor = (shown: Shown, inVehicle: number): Steps => {
+          let byShown = stepMemo.get(inVehicle)
+          if (!byShown) stepMemo.set(inVehicle, (byShown = new Map()))
+          let st = byShown.get(shown)
+          if (!st) {
+            st = optionSteps(shown, inVehicle, index, k)
+            byShown.set(shown, st)
+          }
+          return st
         }
-        const perOption = placed.map(optionStepsOf)
-        const steps = perOption.map((parts, i) => sumSteps(parts, seatOptions[placed[i]!]!.chances, k))
+        const placedGroups = placed.map((seat) => seatOptions[seat]!.groups(setting))
+        const perGroupSteps = placed.map((seat, i) => {
+          const inVehicle = seats[seat]!.inVehicle ?? unseenInVehicle
+          return placedGroups[i]!.unique.map((shown) => stepsFor(shown, inVehicle))
+        })
+        const steps = perGroupSteps.map((parts, i) => sumSteps(parts, placedGroups[i]!.weights, k))
         // Rows standing anywhere: their average steps (they differ only by the icon read).
         const floatSteps = f > 0
-          ? sumSteps(floating.map((seat) => sumSteps(optionStepsOf(seat), seatOptions[seat]!.chances, k)), floating.map(() => 1 / f), k)
+          ? sumSteps(floating.map((seat) => {
+              const g = seatOptions[seat]!.groups(setting)
+              const inVehicle = seats[seat]!.inVehicle ?? unseenInVehicle
+              return sumSteps(g.unique.map((shown) => stepsFor(shown, inVehicle)), g.weights, k)
+            }), floating.map(() => 1 / f), k)
           : null
         const size = (m + 1) * (f + 1) * (k + 1)
         const forward = new Float64Array(size)
@@ -293,7 +441,10 @@ export function conditionOnFlags(
         placed.forEach((seat, i) => {
           if (seat >= players.length) return
           const chances = seatOptions[seat]!.chances
-          perOption[i]!.forEach((option, o) => {
+          const groupSteps = perGroupSteps[i]!
+          const groupSums = new Float64Array(groupSteps.length)
+          for (let g = 0; g < groupSteps.length; g += 1) {
+            const option = groupSteps[g]!
             let sum = 0
             for (let r = 0; r <= f; r += 1) {
               for (let j = 0; j <= k; j += 1) {
@@ -302,8 +453,13 @@ export function conditionOnFlags(
                 sum += before * (option.stay[j]! * backward[at(i + 1, r, j)]! + (j < k ? option.bring[j]! * backward[at(i + 1, r, j + 1)]! : 0))
               }
             }
-            through[seat]![o]! += weight * chances[o]! * sum
-          })
+            groupSums[g] = sum
+          }
+          const optGroup = placedGroups[i]!.optionGroup
+          const rowOut = through[seat]!
+          for (let o = 0; o < chances.length; o += 1) {
+            rowOut[o]! += weight * chances[o]! * groupSums[optGroup[o]!]!
+          }
         })
       })
     }

@@ -1,4 +1,7 @@
 import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
 import { PNG } from 'pngjs'
 import type { VehicleClass } from '../wrpl/vehicles.js'
@@ -16,6 +19,7 @@ import {
 } from './nick-match.js'
 import { parseTesseractTsv, type OcrRow } from './ocr.js'
 import { decodeImage, encodePgm, findScoreboardRows, scoreboardSheet, type RgbaImage } from './scoreboard-image.js'
+import { readScoreboard } from './scoreboard-read.js'
 
 /**
  * A dark image with 8 rows of light "text" strokes (any colour), 32 px apart,
@@ -115,6 +119,39 @@ test('PNG decodes; other bytes are refused', () => {
   assert.throws(() => decodeImage(new Uint8Array([1, 2, 3, 4])), /Not a PNG or JPEG/)
 })
 
+test('candidate loading overlaps recognition after the models receive their input', async (t) => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'scout-ocr-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const ready = path.join(dir, 'candidates-ready')
+  const command = [process.execPath, '-e', `
+    const { existsSync } = require('node:fs')
+    process.stdin.resume()
+    process.stdin.on('end', () => {
+      const deadline = Date.now() + 5000
+      const wait = setInterval(() => {
+        if (existsSync(process.argv[1])) {
+          clearInterval(wait)
+          process.stdout.write('level\\n')
+        } else if (Date.now() >= deadline) {
+          clearInterval(wait)
+          process.exitCode = 1
+        }
+      }, 10)
+    })
+  `, '--', ready]
+  const image = syntheticScoreboard([210, 50, 50])
+  const png = new PNG({ width: image.width, height: image.height })
+  png.data.set(image.data)
+  let loads = 0
+  const result = await readScoreboard(PNG.sync.write(png), () => {
+    loads += 1
+    writeFileSync(ready, '')
+    return []
+  }, command)
+  assert.equal(result.status, 'no-players')
+  assert.equal(loads, 1)
+})
+
 test('TSV words land in their rows with source x', () => {
   const tsv = [
     'level\tpage_num\tblock_num\tpar_num\tline_num\tword_num\tleft\ttop\twidth\theight\tconf\ttext',
@@ -178,6 +215,34 @@ test('known nicks are found in rows; the right-hand one is the enemy; short look
   assert.deepEqual(split.allies.map((m) => m.nick).sort(), ['Romzesi_1', 'gervewe55675'])
   assert.ok(split.splitX! > 400 && split.splitX! < 600)
   assert.deepEqual(unreadEnemyRows([rows], split), [{ row: 3, text: 'DrORoger' }])
+})
+
+test('short and repeated nicknames require exact whole words and squadron evidence', () => {
+  const indexed = indexPlayers([
+    ...players,
+    { userId: '30', nick: '2S', clanTag: '=7WOLF=' },
+    { userId: '31', nick: '_-Ёж-_', clanTag: '=7WOLF=' },
+    { userId: '32', nick: 'ъъъъ', clanTag: '=7WOLF=' },
+    { userId: '33', nick: '0011', clanTag: '=7WOLF=' },
+    { userId: '34', nick: 'B0B_B0B', clanTag: '=7WOLF=' },
+    { userId: '35', nick: 'r_22', clanTag: '=7WOLF=' },
+  ])
+  const anchors: OcrRow[] = [
+    { words: [word('FiZZY', 200), own('gervewe55675'), word('7WOLF', 520), word('GivenMoment_', 590)] },
+    { words: [word('FiZZY', 200), own('Romzesi_1'), word('7WOLF', 520), word('Azadx5x', 590)] },
+  ]
+  const read = (...words: OcrRow['words']) => splitTeams(matchRows([[...anchors, { words }]], indexed))
+  assert.equal(read(word('7WOLF', 520), word('2S', 590)).enemies.at(-1)?.nick, '2S')
+  assert.equal(read(word('7WOLF', 520), word('bbbb', 590)).enemies.at(-1)?.nick, 'ъъъъ')
+  assert.equal(read(word('7WQLFx', 520), word('_-Еж-_', 590)).enemies.at(-1)?.nick, '_-Ёж-_')
+  assert.equal(read(word('7WOLF', 520), word('BOB_BOB', 590)).enemies.at(-1)?.nick, 'B0B_B0B')
+  assert.equal(read(word('7WOLF', 520), word('r_22', 590)).enemies.at(-1)?.nick, 'r_22')
+  for (const text of ['125', '2SX', 'X2S', '2Z', 'bbbbbb', '0011']) {
+    assert.equal(read(word('7WOLF', 520), word(text, 590)).enemyRows.at(-1), false, text)
+  }
+  assert.equal(read(word('7WOLF', 520), word('2S', 590), word('EXTRA', 609)).enemyRows.at(-1), false)
+  assert.equal(read(word('2S', 750)).enemyRows.at(-1), false)
+  assert.equal(splitTeams(matchRows([[{ words: [word('2S', 590)] }]], indexed)).oneSide.length, 0)
 })
 
 test('every pass is searched: a nick read in one counts, the best find wins', () => {
@@ -264,6 +329,52 @@ test('a tag counts right before the nick only; nicks folding alike are told apar
   assert.deepEqual(matches.map((row) => row.map((m) => [m.userId, m.tagSeen])), [[['2', true]], [['4', true]]])
 })
 
+test('nickname separators distinguish players with the same folded nickname and tag', () => {
+  const nicks = ['Wave-Rider', 'Wave_Rider', 'WaveRider']
+  const indexed = indexPlayers(nicks.map((nick, i) => ({ userId: String(i + 1), nick, clanTag: '=7WOLF=' })))
+  for (const nick of nicks) {
+    const row = { words: [word('7WOLF', 520), word(nick, 590)] }
+    assert.deepEqual(matchRows([[row]], indexed)[0]?.map((match) => match.nick), [nick])
+  }
+})
+
+test('a complete nickname wins over the same text inside its squadron tag', () => {
+  const indexed = indexPlayers([{ userId: '1', nick: 'WOLF', clanTag: '=WOLF=' }])
+  const row = { words: [word('xWOLFx', 300), word('WOLF', 370)] }
+  const found = splitTeams(matchRows([[row]], indexed))
+  assert.deepEqual(found.oneSide.map(({ nick, tagSeen, x }) => [nick, tagSeen, x]), [['WOLF', true, 386]])
+})
+
+test('matching text on opposite sides keeps the location of the reading with its tag', () => {
+  const indexed = indexPlayers([{ userId: '1', nick: 'Storm', clanTag: '=WOLF=' }])
+  const left: OcrRow[] = [{ words: [word('Rider', 80), word('Storm', 150)] }]
+  const right: OcrRow[] = [{ words: [word('WOLF', 510), word('Storm', 590)] }]
+  for (const readings of [[left, right], [right, left]]) {
+    const match = matchRows(readings, indexed)[0]?.[0]
+    assert.equal(match?.x, 610)
+    assert.equal(match?.tagSeen, true)
+  }
+})
+
+test('an edited fragment of another word cannot beat a complete nickname in another pass', () => {
+  const indexed = indexPlayers([
+    { userId: '1', nick: 'HPnot', clanTag: '=xALLx=' },
+    { userId: '2', nick: 'ЖанГлотВРотДам', clanTag: '=xALLx=' },
+  ])
+  const script = { words: [word('=xALLx=', 310), word('XaHrnotBPoTham', 375)] }
+  const cyrillic = { words: [word('=хАЦх=', 310), word('ЖанГлотВРотДам', 375)] }
+  assert.deepEqual(matchRows([[script], [cyrillic]], indexed)[0]?.map(({ nick }) => nick), ['ЖанГлотВРотДам'])
+})
+
+test('the preserved separators settle a spelling tie across OCR passes', () => {
+  const indexed = indexPlayers([
+    { userId: '1', nick: 'WaveRider', clanTag: '=7WOLF=' },
+    { userId: '2', nick: '_WaveRider_', clanTag: '=7WOLF=' },
+  ])
+  const read = (nick: string) => [{ words: [word('7WOLF', 520), word(nick, 590)] }]
+  assert.deepEqual(matchRows([read('WaveRider_'), read('_waverider_')], indexed)[0]?.map(({ nick }) => nick), ['_WaveRider_'])
+})
+
 test('a decorated nick is found by its letters; a long nick with an edit beats a short exact one inside it', () => {
   const indexed = indexPlayers([
     { userId: '1', nick: 'GRIMッ', clanTag: '┾7WOLF┿' },
@@ -306,6 +417,8 @@ test('Greek and stroked letters fold to their Latin look-alikes, as OCR reads th
   assert.equal(foldForMatch('MΛRS'), 'mars')
   assert.equal(foldForMatch('ZΞROX'), 'zerox')
   assert.equal(foldForMatch('Λthena_0ł'), 'athenaoi')
+  assert.equal(foldForMatch('ΙΩΑΝΝΗΣ ΒΡΟΝΤΗ'), foldForMatch('IOANNHE BPONTH'))
+  assert.equal(foldForMatch('ΝΙΚΗ ΥΣ'), foldForMatch('NIKH YE'))
 })
 
 test('a known team with flags read: a player between two nations takes the flagged one', () => {

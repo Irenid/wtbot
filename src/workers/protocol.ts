@@ -1,4 +1,5 @@
-import type { BattleInput, DbMaintenanceResult, PlayerReplayInsights, ScoutStatSharkBattles, ScoutTeamRow, SitePlayerSearchHit } from '../db/index.js'
+import type { BattleInput, DbMaintenanceResult, PlayerReplayInsights, ScoutSessionRosterRow, ScoutStatSharkBattles, ScoutTeamRow, SitePlayerSearchHit } from '../db/index.js'
+import type { ClanSeasonStageWindow } from '../clan-season.js'
 import type { PlayerExternalSnapshotInput } from '../player-stats/types.js'
 import type { Locale } from '../i18n/index.js'
 import type { MissionDocSummary, MissionInfo } from '../wrpl/mission-info.js'
@@ -16,9 +17,11 @@ import type { TacticalMapMeta, TacticalMapSpec } from '../tactical-map/spec.js'
 /** FlagTemplatePack (src/scout/flags.ts) with its pixels as a transferable buffer. */
 export interface WireFlagTemplates { icons: string[]; width: number; height: number; rgb: ArrayBuffer }
 import type { ScoreboardReadResult } from '../scout/scoreboard-read.js'
-import type { AnonymousGuess } from '../scout/anonymous.js'
+import type { ScoutPositionsDisplay, ScoutPositionsInput } from '../scout/position-worker.js'
+import type { AnonymousGuess, RecoveredPlayerGuess } from '../scout/anonymous.js'
 import type { ClanSnapshot } from '../web/clan-snapshot.js'
 import type { RateInput, RateOutput } from '../platoons/rate.js'
+import type { readScoutMissionContext, ScoutMissionContextInput } from '../scout/position-worker.js'
 import type { SquadronDay } from '../web/squadron-day.js'
 
 /** Короткая сводка событий, которую можно вернуть без клонирования траекторий. */
@@ -184,6 +187,10 @@ export interface WorkerTaskMap {
     input: { dbPath: string; clan: string; day: string; now: number }
     output: SquadronDay | null
   }
+  'read-scout-mission-context': {
+    input: ScoutMissionContextInput
+    output: Awaited<ReturnType<typeof readScoutMissionContext>>
+  }
   'parse-results': {
     input: { part: ArrayBuffer; realNames: [string, string][] }
     output: { header: WrplHeader; results: ReplayResults } | null
@@ -257,8 +264,8 @@ export interface WorkerTaskMap {
   }
   /**
    * /scout by picture: the recognised players' rows and the season stages, the
-   * cap's spawns so far (every squadron), the players' StatShark battles and
-   * the own squadron's rows (allyTags; its air habit). With `anonymous` (the
+    * cap's spawns, earlier same-BR rows, the players' StatShark battles and
+    * the own squadron's rows (allyTags; its air habit). With `anonymous` (the
    * enemy squadron's tags and the unread rows' text) it first guesses who hides
    * behind an anonymiser name (src/scout/anonymous.ts) and reads that player too.
    */
@@ -268,19 +275,29 @@ export interface WorkerTaskMap {
       userIds: string[]
       fromTs: number
       toTs: number
+      lateSessionId?: string | undefined
       allyTags: string[]
       allyFromTs: number
+      enemyTags?: string[] | undefined
+      recognisedRows?: { userId: string; row: number }[] | undefined
+      unreadRows?: number[] | undefined
       anonymous?: { tags: string[]; unread: string[] } | undefined
     }
     output: {
       anonymous: AnonymousGuess | null
+      recovered: RecoveredPlayerGuess[]
       rows: ScoutTeamRow[]
-      stages: { startsAt: number; endsAt: number; maxBr: number }[]
+      previousCapRows: ScoutTeamRow[]
+      stages: ClanSeasonStageWindow[]
       capSpawns: [string, number][]
+      priorCapSpawns: [string, number][]
       statShark: ScoutStatSharkBattles[]
       allyRows: ScoutTeamRow[]
+      enemySqRows: ScoutTeamRow[]
+      sessionRosters: ScoutSessionRosterRow[]
     }
   }
+  'read-scout-positions': { input: ScoutPositionsInput; output: ScoutPositionsDisplay | null }
   /** Platoons (src/bot/platoons.ts): who the voice members are and their strength now (src/platoons/rate.ts). */
   'read-platoon-players': {
     input: { dbPath: string } & RateInput
@@ -291,7 +308,9 @@ export interface WorkerTaskMap {
     input: { dbPath: string; tags: string[]; fromTs: number; toTs: number }
     output: {
       rows: ScoutTeamRow[]
-      stages: { startsAt: number; endsAt: number; maxBr: number }[]
+      stages: ClanSeasonStageWindow[]
+      capSpawns: [string, number][]
+      priorCapSpawns: [string, number][]
       elapsedMs: number
     }
   }

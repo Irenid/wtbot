@@ -12,8 +12,12 @@ import { readEnemyRowIcons, type RowIcon } from './row-icons.js'
 import { readEnemyColumns, type RowColumns } from './scoreboard-columns.js'
 import { decodeImage, encodePgm, findScoreboardRows, scoreboardSheet } from './scoreboard-image.js'
 import { parseTesseractTsv, runTesseract, OCR_PASSES } from './ocr.js'
-import { indexPlayers, matchRows, splitTeams, unreadEnemyRows, type IndexedPlayer, type KnownPlayer, type NickMatch } from './nick-match.js'
-import { enemyNickSheet, readEnemyNickRetries } from './nick-retry.js'
+import { readScoreboardMission } from './mission-ocr.js'
+import {
+  indexPlayers, matchRows, recoverAlignedEnemies, splitTeams, unreadEnemyRows,
+  type IndexedPlayer, type KnownPlayer, type NickMatch,
+} from './nick-match.js'
+import { enemyNickSheet, findEnemyTagAlignment, readEnemyNickRetries, readShortEnemyNickname } from './nick-retry.js'
 
 export interface ScoreboardReadResult {
   /** no-table — no evenly spaced rows; one-side — one team read, its side unknown; no-players — nobody known. */
@@ -34,13 +38,15 @@ export interface ScoreboardReadResult {
   enemyIcons: (RowIcon | null)[] | null
   /** Per row, the enemy side's numbers (null — a cell not read); the whole null — the columns are not in the picture. */
   enemyColumns: (RowColumns | null)[] | null
+  /** Header candidates from the top left of the full scoreboard. */
+  missionLines?: readonly string[]
   ms: { layout: number; ocr: number; match: number; flags: number; columns: number }
 }
 
 /** `flags.icons` — the flags vehicles show (the vehicle dictionary's trees and operators); null — every template. */
 export async function readScoreboard(
   bytes: Uint8Array,
-  players: readonly IndexedPlayer[],
+  candidates: readonly IndexedPlayer[] | (() => readonly IndexedPlayer[]),
   tesseract: readonly string[] = ['tesseract'],
   flags: { pack: FlagTemplatePack; icons: ReadonlySet<string> | null } | null = null,
 ): Promise<ScoreboardReadResult> {
@@ -53,23 +59,30 @@ export async function readScoreboard(
   const sheet = scoreboardSheet(image, layout)
   const ocrStarted = performance.now()
   const pgm = encodePgm(sheet)
-  const readings = await Promise.all(OCR_PASSES.map(async (languages) => parseTesseractTsv(await runTesseract(pgm, languages, tesseract), sheet)))
-  ms.ocr = performance.now() - ocrStarted
+  const handoffs = typeof candidates === 'function' ? OCR_PASSES.map(() => Promise.withResolvers<void>()) : []
+  const ocr = Promise.all(OCR_PASSES.map(async (languages, pass) => parseTesseractTsv(
+    await runTesseract(pgm, languages, tesseract, undefined, undefined, handoffs[pass]?.resolve), sheet,
+  ))).finally(() => { ms.ocr = performance.now() - ocrStarted })
+  // Give the child processes the whole image before the synchronous SQLite read.
+  const index = typeof candidates === 'function' ? Promise.all(handoffs.map(handoff => handoff.promise)).then(candidates) : candidates
+  const [readings, players] = await Promise.all([ocr, index])
   const matchStarted = performance.now()
   const split = splitTeams(matchRows(readings, players))
-  ms.match = performance.now() - matchStarted
   const middle = tableMiddle(split.allyEdge, layout)
-  // Keep the measured full-row scale; only the unread nicks need a larger small-text pass.
-  const retrySource = split.enemyTag && split.enemyRows.some((found) => !found) && layout.textHeight < 42 / 4
-    ? scoreboardSheet(image, layout, 6) : sheet
-  const retrySheet = enemyNickSheet(retrySource, layout, readings, split, middle)
+  const alignment = findEnemyTagAlignment(layout, readings, split, middle)
+  ms.match = performance.now() - matchStarted
+  // Keep the measured full-row scale. The nickname retry can use a larger scale.
+  const needsRetry = alignment !== null && split.enemyRows.some((found) => !found)
+  const retrySource = needsRetry && layout.textHeight < 42 / 4 ? scoreboardSheet(image, layout, 6) : sheet
+  const retrySheet = needsRetry ? enemyNickSheet(retrySource, layout, split.enemyRows, middle, alignment) : null
   if (retrySheet) {
     const retryStarted = performance.now()
     const retries = await readEnemyNickRetries(retrySheet, readings, tesseract)
     ms.ocr += performance.now() - retryStarted
     if (retries.length > 0) {
       const retryMatchStarted = performance.now()
-      const retried = splitTeams(matchRows([...readings, ...retries], players))
+      readings.push(...retries)
+      const retried = splitTeams(matchRows(readings, players))
       const taken = new Set([...split.enemies, ...split.allies].map((match) => match.userId))
       for (const match of retried.enemies) {
         if (split.enemyRows[match.row] || taken.has(match.userId)) continue
@@ -77,10 +90,24 @@ export async function readScoreboard(
         split.enemyRows[match.row] = true
         taken.add(match.userId)
       }
-      split.enemies.sort((a, b) => a.row - b.row)
-      readings.push(...retries)
       ms.match += performance.now() - retryMatchStarted
     }
+  }
+  if (alignment) {
+    const reviewStarted = performance.now()
+    recoverAlignedEnemies(readings, players, split, alignment)
+    ms.match += performance.now() - reviewStarted
+    if (retrySheet) {
+      const retryStarted = performance.now()
+      const result = await readShortEnemyNickname(retrySource, readings, players, split, alignment, tesseract)
+      ms.ocr += performance.now() - retryStarted
+      if (result) {
+        split.enemies.push(result.match)
+        split.enemyRows[result.match.row] = true
+        readings.push(layout.rows.map((_, row) => ({ words: row === result.match.row ? result.words : [] })))
+      }
+    }
+    split.enemies.sort((a, b) => a.row - b.row)
   }
   const ocrRows = layout.rows.map((_, index) => readings.map((reading) => reading[index]!.words.map((word) => word.text).join(' ')))
   const base = { rows: layout.rows.length, ocrRows, enemies: split.enemies, allies: split.allies, oneSide: split.oneSide, ms }
@@ -92,14 +119,16 @@ export async function readScoreboard(
   const enemyIcons = readEnemyRowIcons(image, layout, middle)
   ms.flags = performance.now() - flagsStarted
   const columnsStarted = performance.now()
-  const enemyColumns = await readEnemyColumns(image, layout, middle, tesseract).catch((error: unknown) => {
-    // The reply still comes without the kill columns.
-    console.warn('[scout] reading the enemy columns failed:', error)
-    return null
-  })
-  ms.columns = performance.now() - columnsStarted
+  const [enemyColumns, missionLines] = await Promise.all([
+    readEnemyColumns(image, layout, middle, tesseract).catch((error: unknown) => {
+      // The reply still comes without the kill columns.
+      console.warn('[scout] reading the enemy columns failed:', error)
+      return null
+    }).finally(() => { ms.columns = performance.now() - columnsStarted }),
+    readScoreboardMission(image, layout, tesseract).catch(() => []),
+  ])
   const unread = unreadEnemyRows(readings, split)
-  return { status: 'ok', unread: unread.map((row) => row.text), unreadRows: unread.map((row) => row.row), flags: read, enemyIcons, enemyColumns, ...base }
+  return { status: 'ok', unread: unread.map((row) => row.text), unreadRows: unread.map((row) => row.row), flags: read, enemyIcons, enemyColumns, missionLines, ...base }
 }
 
 const CANDIDATE_TTL_MS = 10 * 60_000

@@ -607,9 +607,12 @@ async function readScoutHistory(
   input: Extract<AnyWorkerTask, { kind: 'read-scout-history' }>['input'],
 ): Promise<{ value: WorkerTaskResult<'read-scout-history'>; transfer: [] }> {
   if (!existsSync(input.dbPath)) throw new Error(`Database not found: ${input.dbPath}`)
-  const [{ DatabaseSync }, { getScoutStages, getScoutTeamRows }] = await Promise.all([
+  const [{ DatabaseSync }, { getScoutCapSpawns, getScoutStages, getScoutTeamRows }, { PRIOR_CAP_BLEND_THRESHOLD, periodBounds }, { recommendedStageAt }, { priorStagePeriods }] = await Promise.all([
     import('node:sqlite'),
     import('../db/index.js'),
+    import('../scout/model.js'),
+    import('../clan-season.js'),
+    import('../scout/history.js'),
   ])
   const database = new DatabaseSync(input.dbPath, { readOnly: true })
   const started = performance.now()
@@ -619,7 +622,23 @@ async function readScoutHistory(
     database.exec('PRAGMA cache_size = -16384;')
     const rows = getScoutTeamRows(input.tags, input.fromTs, input.toTs, database)
     const stages = getScoutStages(database)
-    return { value: { rows, stages, elapsedMs: performance.now() - started }, transfer: [] }
+    const stage = recommendedStageAt(stages, input.toTs - 1)
+    const capFrom = stage ? periodBounds(stage).from : input.toTs - 7 * 86_400
+    const capSpawns = capFrom < input.toTs ? getScoutCapSpawns(capFrom, input.toTs, database) : []
+    let capTotal = 0
+    for (const [, count] of capSpawns) capTotal += count
+    const priorCapSpawns: [string, number][] = []
+    if (stage && capTotal < PRIOR_CAP_BLEND_THRESHOLD) {
+      const merged = new Map<string, number>()
+      for (const period of priorStagePeriods(stages, stage, input.toTs)) {
+        const w = period.exact ? 1 : 0.6
+        for (const [vid, cnt] of getScoutCapSpawns(period.from, period.to, database)) {
+          merged.set(vid, (merged.get(vid) ?? 0) + cnt * w)
+        }
+      }
+      priorCapSpawns.push(...merged)
+    }
+    return { value: { rows, stages, capSpawns, priorCapSpawns, elapsedMs: performance.now() - started }, transfer: [] }
   } finally {
     database.close()
   }
@@ -636,17 +655,18 @@ async function readScoreboardImage(
     import('../scout/scoreboard-read.js'),
   ])
   const flags = input.flags ? { ...input.flags, rgb: new Uint8Array(input.flags.rgb) } : null
-  const players = candidateIndex(`${input.dbPath}:${input.fromTs - (input.fromTs % 600)}`, () => {
+  const loadPlayers = () => candidateIndex(`${input.dbPath}:${input.fromTs - (input.fromTs % 600)}`, () => {
     const database = new DatabaseSync(input.dbPath, { readOnly: true })
     try {
       database.exec('PRAGMA busy_timeout = 5000;')
+      database.exec('PRAGMA mmap_size = 1073741824;')
       return getScoutRecentPlayers(input.fromTs, database)
     } finally {
       database.close()
     }
   })
   const flagIcons = input.flagIcons ? new Set(input.flagIcons) : null
-  return { value: await readScoreboard(new Uint8Array(input.image), players, undefined, flags ? { pack: flags, icons: flagIcons } : null), transfer: [] }
+  return { value: await readScoreboard(new Uint8Array(input.image), loadPlayers, undefined, flags ? { pack: flags, icons: flagIcons } : null), transfer: [] }
 }
 
 /** /scout by picture: the flag templates, drawn once per process (the main thread keeps them). */
@@ -659,43 +679,152 @@ async function renderFlagTemplatesTask(
   return { value: { icons: pack.icons, width: pack.width, height: pack.height, rgb }, transfer: [rgb] }
 }
 
-/** /scout by picture: the recognised players' rows, the cap's spawns so far, their StatShark battles, the own squadron's rows. */
+/** /scout by picture: player and BR history, StatShark battles, squadron cap rows and co-play anonymous recovery. */
 async function readScoutPlayers(
   input: Extract<AnyWorkerTask, { kind: 'read-scout-players' }>['input'],
 ): Promise<{ value: WorkerTaskResult<'read-scout-players'>; transfer: [] }> {
   if (!existsSync(input.dbPath)) throw new Error(`Database not found: ${input.dbPath}`)
-  const [{ DatabaseSync }, db, { periodBounds, stageAt }, { ANONYMOUS_WINDOWS_SEC, fakeFirstNames, guessAnonymous }] = await Promise.all([
+  const [
+    { DatabaseSync }, db, { PRIOR_CAP_BLEND_THRESHOLD, periodBounds }, { recommendedStageAt },
+    { ANONYMOUS_WINDOWS_SEC, fakeFirstNames, guessAnonymous, guessTeamPlayers },
+    { previousCapPeriods, priorStagePeriods },
+  ] = await Promise.all([
     import('node:sqlite'),
     import('../db/index.js'),
     import('../scout/model.js'),
+    import('../clan-season.js'),
     import('../scout/anonymous.js'),
+    import('../scout/history.js'),
   ])
   const database = new DatabaseSync(input.dbPath, { readOnly: true })
   try {
     database.exec('PRAGMA busy_timeout = 5000;')
     database.exec('PRAGMA mmap_size = 1073741824;')
     const stages = db.getScoutStages(database)
-    const stage = stageAt(stages, input.toTs)
+    const stage = recommendedStageAt(stages, input.toTs - 1)
     const capFrom = stage ? periodBounds(stage).from : input.toTs - 7 * 86_400
+    const initialRows = db.getScoutPlayerRows(input.userIds, input.fromTs, input.toTs, database, input.toTs, input.lateSessionId)
+
     const hidden = input.anonymous
-    const anonymous = hidden && hidden.unread.length > 0 && hidden.tags.length > 0
-      ? guessAnonymous(
-          hidden.unread,
-          fakeFirstNames(db.getScoutFakeNames(database)),
-          db.getScoutAnonymousPlayers(hidden.tags.slice(0, 8), input.toTs - ANONYMOUS_WINDOWS_SEC.at(-1)!, database),
-          new Set(input.userIds),
-          input.toTs,
-        )
-      : null
-    const userIds = anonymous ? [...input.userIds, anonymous.userId] : input.userIds
+    let recovered: Awaited<ReturnType<typeof guessTeamPlayers>> = []
+    if (hidden && hidden.unread.length > 0) {
+      const names = fakeFirstNames(db.getScoutFakeNames(database))
+      const clanCandidates = hidden.tags.length > 0
+        ? db.getScoutAnonymousPlayers(hidden.tags.slice(0, 8), input.toTs - ANONYMOUS_WINDOWS_SEC.at(-1)!, database)
+        : []
+      if (input.recognisedRows && input.unreadRows && input.unreadRows.length === hidden.unread.length) {
+        // Identify recent co-play anchor sessions (>= 3 recognised enemies on the same team within 6 h).
+        const anchorCutoff = input.toTs - 6 * 3_600
+        const teamCounts = new Map<string, { sessionId: string; team: number; endTime: number; count: number }>()
+        for (const row of initialRows) {
+          const endTime = row.startTime + row.durationSec
+          if (endTime < anchorCutoff || endTime >= input.toTs) continue
+          const key = `${row.sessionId}:${row.team}`
+          let entry = teamCounts.get(key)
+          if (!entry) {
+            entry = { sessionId: row.sessionId, team: row.team, endTime, count: 0 }
+            teamCounts.set(key, entry)
+          }
+          entry.count += 1
+        }
+        const anchorTeams = [...teamCounts.values()]
+          .filter((entry) => entry.count >= 3)
+          .sort((a, b) => b.endTime - a.endTime)
+          .slice(0, 6)
+        const anchorSessionIds = [...new Set(anchorTeams.map((entry) => entry.sessionId))]
+        const anchorRosters = anchorSessionIds.length > 0 ? db.getScoutSessionRosters(anchorSessionIds, database) : []
+        const membersByTeam = new Map<string, { userId: string; nick: string; isAnonymous: boolean }[]>()
+        for (const r of anchorRosters) {
+          if (!r.userId || !r.nick) continue
+          const key = `${r.sessionId}:${r.team}`
+          let list = membersByTeam.get(key)
+          if (!list) membersByTeam.set(key, (list = []))
+          list.push({ userId: r.userId, nick: r.nick, isAnonymous: r.isAnonymous === true })
+        }
+        const anchors = anchorTeams.map((entry) => ({
+          endTime: entry.endTime,
+          members: membersByTeam.get(`${entry.sessionId}:${entry.team}`) ?? [],
+        }))
+        const unreadItems = hidden.unread.map((text, index) => ({
+          index,
+          row: input.unreadRows![index]!,
+          text,
+        }))
+        recovered = guessTeamPlayers(input.recognisedRows, unreadItems, names, clanCandidates, anchors, input.toTs)
+      } else if (hidden.tags.length > 0) {
+        const single = guessAnonymous(hidden.unread, names, clanCandidates, new Set(input.userIds), input.toTs)
+        if (single) recovered = [{ ...single, kind: 'anonymous' }]
+      }
+    }
+    const firstAnon = recovered.find((entry) => entry.kind === 'anonymous')
+    const anonymous = firstAnon ? { index: firstAnon.index, userId: firstAnon.userId, nick: firstAnon.nick } : null
+
+    const knownSet = new Set(input.userIds)
+    const recoveredNewIds = recovered.map((entry) => entry.userId).filter((id) => !knownSet.has(id))
+    const userIds = recoveredNewIds.length > 0 ? [...input.userIds, ...recoveredNewIds] : input.userIds
+    const extraRows = recoveredNewIds.length > 0
+      ? db.getScoutPlayerRows(recoveredNewIds, input.fromTs, input.toTs, database, input.toTs, input.lateSessionId)
+      : []
+    const rows = extraRows.length > 0
+      ? [...initialRows, ...extraRows].sort((a, b) => b.startTime - a.startTime)
+      : initialRows
+
+    const previousCapRows = stage
+      ? previousCapPeriods(stages, stage, input.toTs).flatMap(({ from, to }) =>
+          db.getScoutPlayerRows(userIds, from, to, database, input.toTs))
+      : []
+    const allyRows = input.allyTags.length > 0 ? db.getScoutTeamRows(input.allyTags, input.allyFromTs, input.toTs, database) : []
+    const enemyTags = input.enemyTags ?? hidden?.tags ?? []
+    const enemySqRows = enemyTags.length > 0 && capFrom < input.toTs
+      ? db.getScoutTeamRows(enemyTags.slice(0, 8), capFrom, input.toTs, database)
+      : []
+    const capSpawns = capFrom < input.toTs ? db.getScoutCapSpawns(capFrom, input.toTs, database) : []
+    let capTotal = 0
+    for (const [, count] of capSpawns) capTotal += count
+    const priorCapSpawns: [string, number][] = []
+    if (stage && capTotal < PRIOR_CAP_BLEND_THRESHOLD) {
+      const merged = new Map<string, number>()
+      for (const period of priorStagePeriods(stages, stage, input.toTs)) {
+        const w = period.exact ? 1 : 0.6
+        for (const [vid, cnt] of db.getScoutCapSpawns(period.from, period.to, database)) {
+          merged.set(vid, (merged.get(vid) ?? 0) + cnt * w)
+        }
+      }
+      priorCapSpawns.push(...merged)
+    }
+    // Fetch compact rosters of each enemy's latest battle at this cap plus recent 3 h ally sessions (rematch detection).
+    const recentSessionIds: string[] = []
+    const seenSessions = new Set<string>()
+    const addSession = (sessionId: string): void => {
+      if (recentSessionIds.length >= 16 || seenSessions.has(sessionId)) return
+      seenSessions.add(sessionId)
+      recentSessionIds.push(sessionId)
+    }
+    const seenLatestByPlayer = new Set<string>()
+    for (const row of rows) {
+      if (row.startTime < capFrom || row.vehicle === null || seenLatestByPlayer.has(row.userId)) continue
+      seenLatestByPlayer.add(row.userId)
+      addSession(row.sessionId)
+    }
+    const rematchCutoff = input.toTs - 3 * 3600
+    for (const row of allyRows) {
+      if (row.startTime + row.durationSec < rematchCutoff) break
+      if (row.ingestedAt >= input.toTs || row.startTime + row.durationSec >= input.toTs) continue
+      addSession(row.sessionId)
+    }
     return {
       value: {
         anonymous,
-        rows: db.getScoutPlayerRows(userIds, input.fromTs, input.toTs, database),
+        recovered,
+        rows,
+        previousCapRows,
         stages,
-        capSpawns: capFrom < input.toTs ? db.getScoutCapSpawns(capFrom, input.toTs, database) : [],
+        capSpawns,
+        priorCapSpawns,
         statShark: db.getScoutStatSharkBattles(userIds, database),
-        allyRows: input.allyTags.length > 0 ? db.getScoutTeamRows(input.allyTags, input.allyFromTs, input.toTs, database) : [],
+        allyRows,
+        enemySqRows,
+        sessionRosters: db.getScoutSessionRosters(recentSessionIds, database),
       },
       transfer: [],
     }
@@ -1288,6 +1417,10 @@ async function execute(task: AnyWorkerTask): Promise<{ value: unknown; transfer:
   switch (task.kind) {
     case 'read-squadron-day':
       return readSquadronDayTask(task.input)
+    case 'read-scout-mission-context': {
+      const { readScoutMissionContext } = await import('../scout/position-worker.js')
+      return { value: await readScoutMissionContext(task.input), transfer: [] }
+    }
     case 'parse-results':
       return { value: await parseResults(task.input), transfer: [] }
     case 'parse-battle':
@@ -1326,6 +1459,11 @@ async function execute(task: AnyWorkerTask): Promise<{ value: unknown; transfer:
       return renderFlagTemplatesTask(task.input)
     case 'read-scout-players':
       return readScoutPlayers(task.input)
+    case 'read-scout-positions': {
+      const { readScoutPositions } = await import('../scout/position-worker.js')
+      const value = await readScoutPositions(task.input, rasterize)
+      return { value, transfer: value?.image ? [value.image] : [] }
+    }
     case 'render-scoreboard':
       return await renderScoreboard(task.input)
     case 'render-media':

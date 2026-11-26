@@ -615,7 +615,8 @@ export class CpuWorkerPool {
       job.task.kind === 'render-scoreboard' ||
       job.task.kind === 'render-media' ||
       job.task.kind === 'render-media-kind' ||
-      job.task.kind === 'render-heatmap'
+      job.task.kind === 'render-heatmap' ||
+      job.task.kind === 'read-scout-positions'
     ) slot.renderJobsCompleted++
     if (message.response.ok) this.settle(job, null, message.response.value)
     else {
