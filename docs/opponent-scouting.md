@@ -34,6 +34,12 @@ battles — ban-safe methods only (last section).
 History is limited to the current BR stage (`clan_season_stages`: the cap
 drops weekly) and to battles parsed by our start + 30 s.
 
+Scouting uses the applicable Ground RB catalog to filter predicted vehicles
+against the stage cap, including candidates from earlier stages. A replay
+spawn preserves its client version's rating. Starts under a different vehicle
+BR contribute less to the decayed vehicle frequency. The same rules apply to
+the scouting backtests.
+
 - **Squadrons requeue at once.** Gap between a squadron's battles
   p10/p50/p90 0/1/10 min; 93.4% within 30 min (one session). The previous
   battle is parsed by the next one's start + 30 s in 92.5%. The enemy's latest
@@ -162,12 +168,12 @@ downscaled to 2000 px), 51 enemies the bot has battles of. Reading, rewritten
   battle, the screenshot shows =FTNDS=), else the stored one. Among finds over
   the same text the one explaining most text wins (weight minus twice the
   edits; "ace" of "メAce" took the place of "ЯсельныйГенералヅ"), then the
-  spelling with case and underscores ("__MAVERiCK__" against
+  spelling with case and nickname separators ("__MAVERiCK__" against
   "__Maverick____"). A nick decorated with kana or CJK ("GRIMッ") also matches
   by its letters when they outnumber the decoration 1.5 to 1. Score columns
   are skipped: digit-only words and words of `о`/`o`/`i` alone (the Cyrillic
-  pass reads zeros as "о"), and nicks of under 3 distinct characters
-  ("ooooooox").
+  pass reads zeros as "о"). Two-character and repetitive nicks need exact
+  whole words and squadron evidence.
 - **Result:** 50 of 51 enemies, 47 of 47 allies, no false find; the one-team
   crop answers "only one team". Before: 34 of 51 and 38 of 47 allies with one
   false (the overlay). The three channel screenshots: 20 of 20 known enemies
@@ -245,6 +251,55 @@ cells 192/192. The recovered rows show `BIG-_-OLO` and `F ツ`. Six regression
 tests cover crop alignment, hidden tags, short-name boundaries, source
 coordinates, scaling and concurrent retry failures.
 
+**Short and untagged nicknames, 2026-11-18.** Two-character nicks with digits,
+decorations or non-ASCII characters and nicks made of repeated letters match
+complete OCR words with an exact tag or an established squadron column. The
+matcher folds Greek capitals by their written shape and keeps hyphens and
+other nickname separators when comparing otherwise equal spellings.
+
+The crop retry uses the measured tag column to recover complete nickname
+matches in unread rows from the confirmed enemy squadron. A tagged row uses
+the nickname's regular position after the tag. An untagged row uses the tag
+start and requires a longer nickname. Players can hide their squadron
+independently of their nickname. [Spearhead changelog](https://warthunder.com/en/game/changelog/current/1797)
+
+Whole OCR words win when the same spelling also occurs inside a tag. Short
+edited fragments inside other words are discarded. If the best spelling
+distances tie, a comparison ignoring case can preserve separators seen by
+another pass. Digit names with separators and single CJK glyphs require two
+literal readings in a tagged enemy nickname column. A run of J glyphs read
+as brackets needs the same run length, a corroborated prefix and a single
+matching candidate in the enemy squadron.
+
+On 354 archived screenshots (42 labelled and 312 matched to stored battles),
+correct enemy matches rose from 2,673 to 2,694 and then to 2,712 of 2,743
+known enemies. The follow-up brought unread enemy rows from 126 to 114 and
+wrong enemy matches from 16 to 10. The labelled set kept the same nickname,
+flag, icon and score-cell results.
+
+**Squadron evidence across readings.** A filter on the last stored squadron
+would discard nine correct matches and five wrong ones in the archive.
+Players can transfer between their last stored battle and the screenshot.
+An exact visible tag can resolve a disputed row when a full nickname from
+that squadron matches in the aligned column. Tag evidence stays attached to
+its own position when the same text appears on both sides of a row.
+
+Three exact aligned tags and partial script evidence can trigger one
+single-line OCR pass, capped at two seconds, for a short nickname. For
+nicknames with paired wide ornaments, the matcher can use a core read in
+one pass and the kana read at the same position in another. It requires
+glyphs flanking the nickname and a unique candidate in the squadron.
+
+On the same 354 screenshots, correct enemy matches rose from 2,712 to 2,722,
+unread rows fell from 114 to 108 and wrong matches fell from 10 to 6.
+
+The 312 screenshots matched to battles contained 27 visible enemies with
+no stored battle when posted and 36 displayed anonymiser names. In four
+other enemy rows the replay first linked the displayed nickname to an
+existing player after the post. Remaining OCR misses include dense CJK
+nicknames, Korean text outside the installed models and names whose
+visually identical spellings belong to different accounts.
+
 Candidates take each player's nick from their latest stored battle; a battle
 whose slot the AI drove gives the row's `slot_nick` (the row is named
 `coop/Bot…`), and a bot-named row without one is skipped. Before 5e59d4e such
@@ -275,9 +330,198 @@ process per model of `OCR_PASSES` (the `Dockerfile` installs them: change both
 together), `read-scout-players` loads the recognised players' battles, and
 `render-flag-templates` draws the flag templates once; `read-scout-players`
 also makes the anonymous guess and loads that player. Every image, its
-reading and the prediction (`scoutPredictionRecord`, again after the StatShark
-update, with a hash of the model's constants) stay in
+  reading and the prediction (`scoutPredictionRecord`, again after a prior
+  replay or StatShark update, with a hash of the model's constants) stay in
 `data/scout-images/<day>/`; they hold Discord IDs: never publish them.
+
+Two Discord messages can be processed at once. A slow attachment leaves
+one slot free, and files are archived alongside recognition. Tesseract
+processes use one OpenMP thread each and start before the worker loads the
+candidate index. The candidate query reads nicknames and tags only for the
+latest battle per player, with a fallback for AI-driven slots without a
+player nickname. Bigram postings preserve the matcher's edit limits and
+tie order.
+
+On 2026-11-25 all 162 archived screenshots in the comparison returned
+identical readings, including both teams, flags and columns. The batch took
+69 s, down from 112 s on 28 logical CPUs. On 14 recent screenshots the
+local processing median fell from 2.05 to 1.40 s with a cold candidate
+index, and from 0.98 to 0.81 s with a warm one. The saved predictions and
+Discord embeds matched in all 28 cold and warm runs.
+
+The screenshot reply lists additional vehicle choices from 5% probability.
+The slash command and the minimum probability for a new player's first
+guess both use 10%.
+
+### BR history and replay refresh
+
+The screenshot's posting time fixes the forecast's history cutoff.
+For an unfamiliar first spawn, the model reads each player's first vehicles,
+classes and lineups from the two latest earlier stages at the same BR within
+180 days. It only proposes those older vehicles once they have appeared at
+the current cap, where BR changes may have made them ineligible.
+
+A late replay can also inform the forecast. It must have been listed by the
+post, ended in the previous three minutes, and have at least four recognised
+enemies together on one side. Its commit must arrive within one minute of
+the post. Ingest supplies the replay through its normal queue. The bot edits
+the same reply and keeps the late replay's ID in the saved forecast. A
+StatShark refresh keeps the same report time and replay selection.
+
+On 60 archived posts from 2026-11-21 to 2026-11-24 matched to unique ongoing
+battles, 58 came before the first spawn and none had readable enemy flags.
+Five posts had a qualifying late replay. Across 467 scored players, the first
+vehicle was right in 361 cases after both changes, up from 360. The right
+vehicle was in the first three in 411 cases, up from 408. The simulation
+uses the original screenshot reading and recorded ingest times.
+
+The BR history coefficients were fitted on 2026-11-08 through 2026-11-20.
+The next 15,380 teams provided 122,357 recognised player rows in each
+scenario. The backtest uses recorded ingest times and reconstructs the Tab
+flags from replays.
+
+| Tab evidence | First vehicle, before / after | Among three, before / after | First vehicle with no battles at the cap |
+|---|---|---|---|
+| No flags | 95,328 / 95,378 | 109,528 / 109,647 | 22.6% / 23.5% |
+| 30 s after the first spawn | 104,606 / 104,661 | 115,919 / 116,011 | 45.8% / 46.5% |
+| Everyone in a vehicle | 105,653 / 105,720 | 116,521 / 116,611 | 46.8% / 47.7% |
+
+Without flags, first-vehicle log loss rose from 0.8800 to 0.8806. With
+everyone in a vehicle it fell from 0.4841 to 0.4821. The rolling 24-hour
+BR air correction stays in the backtest. On the 55 archived lineups with
+known classes it raised team air log loss from 0.362 to 0.367.
+
+Reproduce the comparison with a read-only database copy. The November run
+used all 28 logical threads.
+
+```bash
+npm run scout:backtest -- <copy.db> --known-team --fit-context \
+  --fit-from 2026-11-08 --split 2026-11-21 --statshark --unread-live \
+  --threads 28 --variants '^full( \+ (prior BR|BR air|BR context))?, (no flags|30 s|everyone in a vehicle)'
+```
+
+The small-flag classifier widened its template sampling footprint for
+resized flags. It passed 42 of 42 annotated screenshot checks, up from 40.
+
+### Personal vehicle usage across BRs
+
+For a vehicle unseen from the player at the current BR, the model counts
+their earlier first spawns and lineup appearances in stored replays. The
+most useful signal is the player's spawn share among the candidates, which
+come from vehicles already spawned at the current BR. The player counts
+come from the history returned by `read-scout-players`.
+
+`--fit-vehicle-usage` fits these coefficients while holding the earlier fit
+fixed. Training and testing use the same dates and recorded ingest cutoffs
+as the BR history comparison. On Tab without flags, first vehicle hits
+rose from 95,378 to 95,426 of 122,357 and top-three hits from 109,647 to
+109,663. Among 5,362 players with no battles stored at the cap, first vehicle
+accuracy rose from 23.5% to 24.4%. Vehicle log loss fell from 0.8806 to 0.8794.
+With flags reconstructed at 30 s after first spawn, first hits rose from
+104,661 to 104,739. With all players in vehicles, they rose from 105,720 to
+105,792. Vehicle log loss fell from 0.5146 to 0.5132 and from 0.4821 to
+0.4810 in those two scenarios. The 60 archived posts had 14 players without
+battles at the cap. Both models scored 360 first hits and 409 top-three
+hits on the initial replies there.
+
+```bash
+npm run scout:backtest -- <copy.db> --known-team --fit-vehicle-usage \
+  --fit-from 2026-11-08 --split 2026-11-21 --statshark --unread-live --threads 28
+```
+
+### Full first-vehicle refit
+
+The checked snapshot through 2026-11-25 05:55 UTC held 135,988 battles.
+The refit used 135,877, yielding 2,068,750 current-BR choice examples and
+187,665 conditional examples of vehicles unseen from the player at the
+current BR. A first-spawn label also counts when its team is incomplete.
+The other 111 battles preceded the first available history at their cap.
+The training uses event order and the backtest's simulated ingest delay
+for backfilled history. The holdout uses the recorded ingest times.
+
+The control fit used the 127,467 usable battles before 2026-11-21. On the
+next 15,749 complete teams, both models scored 125,297 recognised players.
+The control fit's first-vehicle hits moved from 97,784 to 97,791 without
+flags and from 108,361 to 108,357 with flags reconstructed for all players
+in vehicles. Vehicle log loss moved from 0.8792 to 0.8795 and from 0.4809
+to 0.4814. On 60 archived Tab posts the first hit count moved from 360
+to 361 of 467. The final coefficients then used the entire eligible corpus.
+
+The command defaults to all available logical threads. Training shards
+keep adjacent battles together. The holdout is distributed separately
+over all threads.
+
+```bash
+npm run scout:backtest -- <copy.db> --known-team --fit-first-vehicle \
+  --split 2026-11-21 --statshark --unread-live
+```
+
+### Opening-position forecast
+
+A full Tab screenshot can include the mission name and mode at the top left.
+`read-scoreboard-image` reads that area and matches English and Russian titles
+to stored mission variants. When the title leaves more than one match, the
+local capture layout can identify it. Physical spawn sides come from the
+local map's coloured spawn markers. The reply shows both alternatives while
+the side is uncertain.
+
+The vehicle reply arrives first. `read-scout-positions` reads completed
+archived battles of the exact mission on a read-only connection. Each
+`battle_events` blob is read by session key. The worker caches sampled tracks
+and reads new battles at the next request, up to 10,000 per mission. History is
+bounded by the screenshot time, using the earlier local capture time when
+available. Positions at 60, 90 and 120 seconds are measured from the first
+human deployment. Destroyed and late-spawning units are distinct from missing
+coordinates.
+
+The chart colours six sectors with the greatest historical chance of seeing
+at least one ground vehicle. It also gives the chance of two or more when
+that chance is large enough to display. Joint occupancy comes from complete
+historical teams, with adjustments for supported squadron history and the
+predicted number of ground vehicles. Player cells combine class and likely
+vehicle histories with that player's earlier tracks when available. Air
+estimates are broad directions relative to the departure side and the
+objectives. Named cells and directions are conditional on the type of first
+vehicle shown in that field. A missing mission or a thin replay sample can
+leave the vehicle forecast as the only result.
+
+For the local map on the PC running the game, use the collector while the map
+is loaded. Save the full Tab as PNG or JPEG, then run this within 30 seconds.
+
+```bash
+node tools/scout-feed.mjs Tab.png ru --map-only
+```
+
+Attach the original screenshot and its `.scout-feed.json` in the same
+message. The collector takes one bounded sample of the loopback game API and
+checks that the mission is still running and its map generation stays the
+same. It records geometry, capture zones and spawn markers. The bot validates
+the capture timestamp and the image hash. The game's local API can omit map
+data while loading or on the respawn screen.
+
+### Optional killfeed capture
+
+On the PC running War Thunder, save the full Tab scoreboard as a PNG or JPEG
+and start `node tools/scout-feed.mjs <image> [ru|en]` within a minute. Pick the
+game's language. The collector reads new damage lines from the game's local
+web interface for up to 165 seconds. Press Ctrl+C to save sooner. Attach the
+original image and its `*.scout-feed.json` together within 90 seconds of
+saving the capture. The bot checks the file's age and the image's SHA-256.
+This mode also attaches the same early map evidence when it is available.
+
+Pass `--setup-decision <uuid>` with either mode to attach the report to an
+active setup decision.
+The authenticated setup API can revise that decision once the bot verifies
+the screenshot, all eight selected accounts and the scheduled BR. Use
+`--map-only` for an early mission and side check. Use the killfeed mode when
+confirmed enemy vehicles should also inform the revision. [Setup workflow](platoons.md#confirmed-setups-and-replay-outcomes)
+
+A line can confirm an enemy vehicle when both actors match opposite sides
+of the scoreboard and the enemy's vehicle name resolves to one game unit.
+The reply labels the first confirmed vehicle per opponent and updates the
+team's aircraft estimate. The archive keeps the matched vehicles and their
+count. Rebuild the name catalog from the installed game after a patch with
+`node --import tsx src/analysis/scout-feed-catalog.ts <game-directory>`.
 
 ### Flags above the table
 
@@ -504,8 +748,10 @@ Measured 2026-10-09 on the known-team backtest (20,338 teams of 8 of
   78.9%, the icon column cut off 82.3%. ~3 ms a team.
 - **StatShark for screenshots**: with `STATSHARK_PLAYER_STATS_ENABLED` the reply
   queues a StatShark refresh for each recognised enemy (those without battles
-  at the cap first; the lazy service: 24 h TTL, one at a time, ~5 s each) and
-  is edited when they end or after `STATSHARK_WAIT_MS` (3 min). In the guess
+  at the cap first; the lazy service: 24 h TTL, one at a time, ~5 s each).
+  The first saved refresh can update the reply while other fetches run.
+  The final edit includes all snapshots available when the fetches finish
+  or `STATSHARK_WAIT_MS` expires. In the guess
   log(1 + battles) weighs 0.30 and a vehicle never played outside squadron
   battles −3.82, fitted on the 84 players with a snapshot read up to 3 days
   after the battle (64 refreshed for this on 2026-10-09: cold or new at 8.0 on
@@ -716,6 +962,189 @@ that timing. These archives contain no positive kill cell paired with an
 unread other kill cell, so partial-column handling is covered by regression
 tests, not an observed accuracy gain on that subset.
 
+### Joint team factor graph, warm/cold features and flag-evidence overhaul, 2026-12-01
+
+Analysis of the production model on the checked snapshot through 2026-11-29
+(`wtbot-20261129T174844Z.db`, 287,452 squadron team-battles) and 607 archived
+live screenshots (90.6% sent pre-spawn without enemy flags, 9.4% with flags,
+under 0.2% with kills or captures) identified four main bottlenecks:
+independent per-player setup convolution ignored War Thunder's 4-aircraft cap
+and team coordination, warm/cold vehicle features missed continuous gap decay,
+battle outcomes, opponent-air/rematch interactions and BR eligibility,
+flag-evidence diluted a player's `unseen` fallback equally across 150
+low-chance options, and `/scout squadron` hedged roster mass across parallel
+groups even when a hint pinned the group.
+
+Implemented changes (`KNOWN_TEAM_MODEL_VERSION = 6`):
+
+- **Tempered joint team `(N_air, N_AA)` factor graph** (`src/scout/model.ts`):
+  36-state exact DP (`a = min(5, F+H)`, `d = min(5, AA)`) computing
+  `P_target(a, d) ∝ P_0(a, d)^tau * exp(Φ(a, d; ctx))` over 28 team-context
+  features (`TEAM_POTENTIAL_MODEL`, `tau = 0.7533` without flags, `0.8514`
+  with flags), followed by exact forward-backward I-projection
+  (`applyTeamFactorGraph`) updating every player's vehicle and class marginals
+  and fast integer-packed 5-class setup convolution (`setupFromPlayers`) in
+  both `predictKnownTeam` and `predictScout`.
+- **Warm vehicle choice** (`VEHICLE_FEATURES`, 10 → 48 features): continuous
+  `log(1 + gap/300)` decay on repeat and same-nation picks, multi-scale
+  exponential decays (half-lives 2/8/24 battles), lineup-conditional spawn
+  rate, streak stickiness, orthogonalised recency, previous battle outcome
+  (`won === false`, `diedNoKills`), and rich current-opponent-air,
+  previous-opponent-air and 3-hour rematch interactions (`getScoutSessionRosters`,
+  `summarizeSessionRosters`, `findRecentRematch`). A residual MLP ceiling check
+  (`H = 16`, 297,520 held-out choices) gave 81.74% top-1 / 0.6405 log loss vs
+  81.73% / 0.6427 for the engineered linear conditional logit (>94% of the
+  non-linear ceiling at convex speed).
+- **Cold-start and unfamiliar vehicles** (`NEW_VEHICLE_FEATURES`, 13 → 26
+  features): BR-eligible unlocked-tree signals (`maxBr - 2.0`), BR gap and
+  exact-cap indicator, 30-day recency spawn/lineup deltas, nearby-cap spawns,
+  warm preset-swap nation/class signals, StatShark Realistic-battle counts
+  (`rbVehicles`), and cap-specific class shares (`capClassShares`) replacing
+  fixed BR 8.0 defaults.
+- **Flag evidence & scoreboard columns** (`src/scout/flag-evidence.ts`,
+  `src/scout/report.ts`): chance-weighted `own` flag fallback for `unseen`,
+  empirical `capFlagPrior` for unread rows, viewer operator-flag prior updated
+  from the friendly team's flag line (`inferOperatorPriorFromAllyFlags`),
+  identical-flag grouping and step memoization (~10–12× faster
+  `conditionOnFlags`), `ASSIST_NO_KILL_LIKELIHOOD` in `killLikelihood`, and
+  `deaths > 0` fallback in `enemySeats` when the icon column is absent.
+- **Parallel-group roster separation** (`ROSTER_FEATURES`, 11 → 16 features):
+  separates the anchor group from other active groups while disabling
+  cross-group hedging when `hintUserId` already pins the group (`groupPinned`).
+- **Backtest runtime & memory** (`src/analysis/scout-known-backtest.ts`):
+  defaults to early-battle moments (`no flags`, `everyone in a vehicle`, `30 s`,
+  matching 99.8% of live screenshots; `--full-moments` restores mid/late-battle
+  `10/60/120/180/300 s + kills`), streams compact typed arrays and bounds V8
+  worker heaps so 28-thread runs stay around 10.8 GiB RAM without swapping.
+
+Strict out-of-sample comparison (fitted `< 2026-11-09`, evaluated on
+2026-11-09 – 11-29; final shipped constants then refitted with `--fit-all` on
+all 287,452 teams / 192,695 unfamiliar-vehicle events through 2026-11-29):
+
+| Path & evidence (Nov 9–29 OOS) | First vehicle | Top-3 | Lumped LL / Class | Exact setup | Air MAE | Any air / LL |
+|---|---|---|---|---|---|---|
+| Picture, no flags (86,231 teams): before / guess → full | 77.3% / 78.8% → **79.3%** | 88.3% / 90.0% → **90.1%** | 0.6533 → **0.6045** / **86.0%** | 37.9% / 42.0% → **46.2%** | 0.52 / 0.45 → **0.38** | 92.7% → **93.2%** / **0.1831** |
+| Picture, everyone in a vehicle (operator flags) | 82.8% / 85.7% → **86.2%** | 90.5% / 94.8% → **95.0%** | 0.5091 → **0.4923** / **90.2%** | 47.2% / 52.0% → **56.2%** | 0.43 / 0.35 → **0.28** | **95.3%** / **0.1203** |
+| Picture, 30 s after first spawn (early overlay) | **85.6%** | **94.7%** | **89.7%** class | **54.1%** | **0.29** | **95.1%** / **0.1258** |
+| Picture, nation flags (everyone in a vehicle) | **81.5%** | **92.6%** | 0.1% operator said | **47.5%** | **0.35** | — |
+| Archived live screenshots (371 teams, ≥ Nov 9) | 78.71% → **80.05%** | 90.59% → **91.92%** | 84.83% → **85.88%** class | 36.4% → **43.4%** | 0.536 → **0.380** | 91.4% → **93.5%** / **0.1830** |
+
+Unfamiliar-vehicle predictions (56,101 held-out events) improved from 15.2% to
+16.6% top-1 (17.4% with repeated caps), 28.4% to 29.9% top-3 and 3.7545 to
+3.6693 log loss (cold-player top-1 reached 20.2% without flags, 41.8% with
+operator flags, and 19.4% → 27.0% on the 371 live screenshots). Every any-air
+calibration band stayed within ±1.4 points (60–70% band: predicted 65.0%,
+happened 65.4%) and every setup band within ±1.3 points. On `/scout squadron`
+(81,794 held-out session teams, 668,377 warm choices), session roster log loss
+fell from 0.0828 to 0.0766 (hinted overlapping-group roster 92.0% vs 69.8%
+unhinted across 12,535 teams), warm vehicle log loss fell from 0.6757 to
+0.6441 (top-1 81.0% → 81.3%, top-3 91.9% → 92.1%), expected aircraft error
+fell from 0.47 to 0.38, and class-count error fell from 1.00 to 0.92.
+
+### Cross-option Set-MLPs, 495-state 5-class factor graph and multi-player recovery, 2026-12-01 (v7)
+
+A full empirical audit of v6 on `wtbot-20261129T174844Z.db` (287,452 squadron
+team-battles) and all archived live screenshots revealed six high-impact
+opportunities that v6 left on the table:
+
+1. **Never-spawned lineup ranking & warm regime split**: v6 shared one 48-feature
+   weight vector across in-session and post-break choices and omitted lineup
+   candidate metadata (BR, premium status, squadron cap popularity, slot order),
+   wall-clock vehicle age, Markov transitions, co-play `groupSessionIds`,
+   `hotHand`/`airKill` momentum, and teammate air/AA crowding.
+2. **Cross-option interactions (`Set-MLP` residuals)**: independent per-option
+   linear logits cannot compare a candidate against the best competing vehicle
+   in the player's lineup or shortlist (`mean + max` context).
+3. **Cold vs warm-unseen regime split & Day-1 stage switches**: cold players
+   and warm preset-swappers have sharply different error surfaces, and fresh BR
+   stages (`< 10,000` spawns) suffered sparse cold-start shortlists.
+4. **Full 5-class `(F, H, T, L, AA)` team coupling & `observedVehicles` bug**:
+   v6's 36-state `(N_air, N_AA)` potential missed exact fighter/helicopter and
+   heavy/light tank interactions, context-dependent tempering `tau(won, lost, gap)`,
+   and `observedVehicles` previously applied after the factor graph without
+   re-conditioning unconfirmed teammates.
+5. **Anonymous & OCR-miss recovery**: 99.8% of early live screenshots are in
+   strict lexicographic `userId` tie-break order; combining co-play anchors with
+   `(lo, hi)` `userId` bounds recovers 1-anon, 2+-anon, and 1-unread OCR misses
+   at near-100% precision.
+6. **Zero-copy 28-thread work-stealing trainer**: replacing static splits and
+   cloned JS arrays with compact `SharedArrayBuffer` global indices (~47 MiB
+   for picture path, ~66 MiB for `/scout squadron`) + `Atomics.add` dynamic
+   work-stealing keeps all hybrid P+E logical threads flat at ~98–100% load with
+   zero swap.
+
+Implemented changes (`KNOWN_TEAM_MODEL_VERSION = 7`):
+
+- **91-feature regime-split warm model + `WARM_SET_MLP` (`D=91, H=32`)**
+  (`src/scout/model.ts`, `src/scout/neural-weights.ts`): splits `session` vs
+  `break` linear heads and adds a permutation-equivariant `mean + max`
+  cross-option residual MLP with Group B lineup/BR/premium/squadron-cap/slot
+  features, Group C wall-clock age/nation/Markov/co-play/momentum features, and
+  Group D Stage-1 teammate crowding, substitute vacant anchor role, and
+  anchor-loss/turnover features (dropping the zero-value map feature).
+- **42-feature cold/warm-unseen split + `NEW_VEHICLE_SET_MLP` (`D=42, H=24`) +
+  Day-1 prior-stage blending**: separates `cold` and `warm` heads, adds
+  squadron cap meta and teammate/opponent-air features, adds a cross-option
+  residual MLP, and blends up to 2 prior matching-BR stages (`priorStagePeriods`,
+  `blendPriorCapSpawns`) whenever current `capSpawns < 10,000`.
+- **Exact 495-state 5-class `(N_F, N_H, N_T, N_L, N_AA)` joint team factor graph**
+  (`TEAM_POTENTIAL_5_MODEL`: `noFlags`, `flags`, `squadron`): 52 team-context
+  features (5-class counts, exact match to last battle, win/loss/streak/turnover
+  interactions, squadron air extremes `air0Rate`/`air4Rate`, top-20 flag,
+  rematch air, hard `air5plus` cap) with context-dependent tempering
+  `tau(won, lost, logGap)` and exact 5-class forward-backward I-projection
+  (`applyTeamFactorGraph5`, `setupFromPlayers5`). `observedVehicles` now
+  re-runs `applyTeamFactorGraph5` over pre-joint players so confirmed aircraft
+  immediately reduce unconfirmed teammates' air probabilities.
+- **Multi-anonymous & 1-unread OCR recovery** (`guessTeamPlayers`,
+  `src/scout/anonymous.ts`, `src/workers/entry.ts`, `src/scout/report.ts`):
+  uses co-play anchors (`>= 3` shared within 6 h) + strict lexicographic
+  `userId` bounds for 1-anon and 2+-anon exact row assignment, plus 1-unread
+  OCR-miss recovery (`>= 6` recognised, fresh `<= 30 min` anchor sharing `>= 5`,
+  unique missing player strictly inside `(lo, hi)`).
+- **`/scout squadron` v7 upgrade**: 28-feature roster model (`share24h`,
+  yesterday same-window, same day-of-week, co-play anchor mean, anchor win/loss,
+  consecutive streak, `leftLastBattle`, candidate-pool density), 91-feature
+  regime-split warm vehicles, 495-state `TEAM_POTENTIAL_5_MODEL.squadron`, and
+  monotone isotonic `SQUADRON_AIR_KNOTS`.
+- **Versioned JSON weights & hot reload** (`src/scout/scout-weights.json`,
+  `src/scout/weights-store.ts`): all fitted v7 linear, neural, factor-graph,
+  calibration and knot parameters live in a single schema-validated JSON bundle
+  (~92 KiB) instead of TypeScript literals. At runtime `activeScoutWeights()`
+  checks `data/scout-weights.json` (at most every 30 s) and hot-reloads valid
+  updates produced by `--write-bundle data/scout-weights.json` without
+  rebuilding or restarting the bot, falling back safely to the packaged seed on
+  missing or incompatible files.
+
+Strict out-of-sample comparison (fitted `< 2026-11-09`, evaluated on
+2026-11-09 – 11-29; final shipped constants then refitted with `--fit-all`
+through 2026-11-29 on all 28 logical threads):
+
+| Path & evidence (Nov 9–29 OOS) | First vehicle (v6 → v7) | Top-3 (v6 → v7) | Full LL / Class (v6 → v7) | Exact setup (v6 → v7) | Air MAE (v6 → v7) | Any air / LL (v6 → v7) |
+|---|---|---|---|---|---|---|
+| Picture, no flags (86,229 teams) | 79.3% → **79.6%** | 90.1% → **90.8%** | 0.819 → **0.7888** / 86.0% → **86.4%** | 46.2% → **47.1%** | 0.380 → **0.374** | 93.2% → **93.3%** / 0.1831 → **0.1791** |
+| Picture, everyone in a vehicle (op flags) | 86.2% → **86.6%** | 95.0% → **95.5%** | 0.4923 → **0.4676** / 90.2% → **90.6%** | 56.2% → **57.5%** | 0.280 → **0.272** | 95.3% → **95.5%** / 0.1203 → **0.1165** |
+| Picture, 30 s after first spawn | 85.6% → **86.1%** | 94.7% → **95.2%** | **0.4880** / 89.7% → **90.1%** | 54.1% → **55.3%** | 0.290 → **0.278** | 95.1% → **95.2%** / 0.1258 → **0.1219** |
+| Picture, nation flags (all in vehicle) | 81.5% → **81.9%** | 92.6% → **93.2%** | **0.6479** / **87.4%** | 47.5% → **48.5%** | 0.350 → **0.335** | **94.0%** / **0.1555** |
+| Archived live screenshots (371 OOS teams) | 80.10% → **80.03%** (+40 recovered) | 92.00% → **92.39%** | 0.8005 → **0.7640** / 85.98% → **86.38%** | 36.71% → **43.01%** | 0.495 → **0.391** | 92.05% → **93.15%** / 0.2275 → **0.1952** |
+| `/scout squadron` (80,858 session teams) | 81.3% → **81.4%** (break 58.2% → **59.1%**) | 92.0% → **92.6%** | 0.6466 → **0.6203** (break 1.237 → **1.154**) | 44.4% → **45.1%** | 0.496 → **0.408** | 92.8% → **93.0%** / 0.2212 → **0.2007** |
+
+Key diagnostic slices on the strict Nov 9–29 OOS holdout:
+- **Cold players**: picture no-flags top-1 `20.2% → 21.7%` (op-flags `41.8% → 43.7%`);
+  on 371 live OOS screenshots (63 cold rows) top-1 `26.98% → 31.75%`, top-3
+  `41.27% → 49.21%`, LL `2.6521 → 2.3543`; standalone 42-feature `NEW_VEHICLE_SET_MLP`
+  cut unfamiliar-vehicle OOS LL from `3.6776 → 3.6101` (`-0.0675` on top of split linear).
+- **Never-spawned lineup choices** (20,197 OOS rows): top-3 jumped from `44.4%`
+  (`before`) to `63.0%` (`full, no flags`) and `83.6%` (`full, op flags`), with
+  LL dropping `3.989 → 3.429` (`no flags`) and `2.884 → 2.380` (`op flags`).
+- **Live screenshot player recovery**: on 371 OOS screenshots, 1-anon rose from
+  `7/9` (77.8% prec) to `15/15` (100% prec), 2+-anon from `0/0` to `12/12`
+  (100% prec), and 1-unread OCR misses from `0/0` to `20/20` (100% prec; `45/46`
+  = 97.8% prec across all 578 archived screenshots).
+- **Calibration & latency**: `full, no flags` setup said `47.1%` / happened `47.1%`;
+  `/scout squadron` any-air calibration flattened from `21.3% → 10.4%` (`0.10–0.30`
+  band) to `17.8% → 18.1%`; live `predictKnownTeam` latency stays ~10–15 ms p50.
+
 ## Guessing the enemy from server data
 
 - **Candidates** — squadrons whose battle ended at most 20 min before our
@@ -791,7 +1220,7 @@ The game's built-in browser map; it listens on `0.0.0.0:8111`. The map page
   file follows ~4 s later. The last size before deletion (4,210,688) trailed
   the saved stream's end (4,273,477) by under 64 KiB: the same stream.
 - **Format:** the saved file is a WRPL with `isServer` false (byte 742 is not
-  `0x5a`), so `extractReplayEvents` skips it. Header `e5ac0010`, version
+  `0x5a`), so `extractReplayEventsProfiled` skips it. Header `e5ac0010`, version
   101404, the session ID at offset 732 (e.g. `127b004900818a7a`), a 1,157-byte
   settings BLK, then one zstd stream in 24–32 blocks of ~50–75 KB and the
   results BLK at `resultsBlkOffset`.
