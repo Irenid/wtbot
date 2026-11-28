@@ -106,6 +106,7 @@ export const en: BotText = {
       (mentionOnly ? ' Mention the bot in the message: without that it cannot see the picture.' : ''),
     scoutExists: (channel) => `Screenshots in ${channel} are already read.`,
     scoutRemoved: (channel) => `Screenshots in ${channel} are no longer read.`,
+    scoutSetupChannel: (channel) => `${channel} is reserved for squadron battle setups.`,
     voiceAdded: (channel, hiddenOnBoard, category) =>
       (category
         ? `The board shows the players of every voice channel in ${channel}, rooms created there later included, ` +
@@ -396,6 +397,12 @@ export const en: BotText = {
 
   platoons: {
     title: (cap) => `Recommended setups${cap === null ? '' : ` · BR ${cap.toFixed(1)}`}`,
+    currentSetupTitle: (cap) => `First-spawn vehicles${cap === null ? '' : ` · BR ${cap.toFixed(1)}`}`,
+    spawnNow: 'Spawn immediately',
+    reserveSetup: 'Wait at the start · default vehicles',
+    chooseCounterPlan: 'Choose one option if several apply.',
+    equippedSeats: (count, total) => `Vehicles suggested for ${count}/${total} seats`,
+    setupUnavailable: 'Starting setup unavailable',
     room: (name, players) => `${name} · ${players}/8`,
     short: (missing) => ` · ${missing} missing`,
     newPlatoon: (index) => `New platoon${index === null ? '' : ` ${index}`} · 8/8, needs a room`,
@@ -409,12 +416,30 @@ export const en: BotText = {
       unknown: 'nick not found',
       guessed: (rosterNick) => `taken for ${rosterNick}`,
       noBattles: 'no battles at this BR',
+      confirmSetup: 'check availability',
+      formerVehicleRatingHistory: 'first spawns at this cap were at an earlier vehicle BR',
+      otherModeVehicleHistory: 'used in AB/SB',
+      noSetupVehicle: 'vehicle needed',
+      historicalVehicle: 'usual pick',
+      checkLoadoutBr: 'check BR with your loadout',
+      checkScoutUav: 'check Scout UAV modification',
       reserve: 'reserve',
       from: (channel) => `from ${channel}`,
       to: (where) => `→ ${where}`,
       newPlatoon: 'new platoon',
     },
     classes: { T: 'tank', L: 'light tank', AA: 'SPAA', F: 'aircraft', H: 'helicopter' },
+    setupRoles: { air: 'aircraft', spaa: 'SPAA', drone: 'scout UAV', tank: 'tank' },
+    holdInReserve: 'Waiting',
+    counterSwapsHeading: 'Swaps before spawning',
+    counterTriggers: {
+      noEnemyAir: 'If the enemy has no aircraft',
+      noEnemySpaa: 'If the enemy has no SPAA',
+      heavyEnemySpaa: 'If the enemy has at least 2 SAMs',
+      heavyEnemyAir: 'If the enemy has 3–4 aircraft',
+    },
+    aircraftLoadout: 'Check aircraft and helicopter BR with the equipped loadout.',
+    modificationsIncluded: 'premium',
   },
 
   playerBoard: {

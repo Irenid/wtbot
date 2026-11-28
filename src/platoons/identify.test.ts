@@ -41,6 +41,7 @@ test('rating reads each found account\'s rows and the roster nick\'s PSR', () =>
   const reader: RateReader = {
     roster: () => roster,
     accounts: (keys) => keys.includes('venukbr') ? [account('venukbr', 'WLILY')] : [],
+    accountIds: () => new Map(),
     rows: (userIds) => {
       requested.push([...userIds])
       return [{ userId: '42', startTime: NOW - 600, won: true, kills: 2, deaths: 0, assists: 1, vehicle: 'ussr_t_54_1947', lineup: '["ussr_t_54_1947","bad"' }]
@@ -57,4 +58,34 @@ test('rating reads each found account\'s rows and the roster nick\'s PSR', () =>
   assert.equal(venuk?.vehicle, 'ussr_t_54_1947', 'a broken lineup reads as empty')
   assert.equal(ghost?.identity.standing, 'unknown')
   assert.ok((venuk?.strength ?? 0) > (ghost?.strength ?? 0))
+})
+
+test('voice ratings carry linked and externally resolved account IDs without replay rows', () => {
+  const output = ratePlatoonPlayers({
+    clanCore: 'wlily',
+    members: [
+      { userId: 'd1', wtNick: 'Venukbr', wtUserId: '1001' },
+      { userId: 'd2', wtNick: 'ЮрийГагарин' },
+      { userId: 'd3', wtNick: 'Venukbrr' },
+      { userId: 'd4', wtNick: 'tank_master', wtUserId: '1004' },
+    ],
+    now: NOW,
+    seasonFrom: 0,
+  }, {
+    roster: () => roster,
+    accounts: () => [account('tank_master', 'wlily', NOW - 1, '99')],
+    accountIds: (keys) => {
+      assert.deepEqual(keys, ['юрийгагарин'])
+      return new Map([['юрийгагарин', '1002']])
+    },
+    rows: (userIds) => {
+      assert.deepEqual(userIds, ['1001', '1002', '1004'])
+      return []
+    },
+    stages: () => [],
+    ratings: () => [],
+  })
+  assert.deepEqual(output.members.map(({ identity, battles }) => [identity.wtUserId, identity.standing, battles]), [
+    ['1001', 'member', 0], ['1002', 'member', 0], [null, 'member', 0], ['1004', 'unknown', 0],
+  ])
 })

@@ -46,11 +46,13 @@ function changed(kinds: readonly GuildChannelKind[]): void {
 }
 
 export function guildChannels(kind: GuildChannelKind, guildId?: string): GuildChannel[] {
-  return listGuildChannels().filter((row) => row.kind === kind && (guildId === undefined || row.guildId === guildId))
+  return listGuildChannels().filter((row) => row.kind === kind && (guildId === undefined || row.guildId === guildId)
+    && (kind !== 'scout' || row.channelId !== config.platoonSetupChannelId))
 }
 
 export function isScoutChannel(channelId: string): boolean {
-  return listGuildChannels().some((row) => row.kind === 'scout' && row.channelId === channelId)
+  return channelId !== config.platoonSetupChannelId
+    && listGuildChannels().some((row) => row.kind === 'scout' && row.channelId === channelId)
 }
 
 /**
@@ -67,9 +69,10 @@ export function battleTargets(feeds: readonly GuildChannel[], battleTags: readon
   return [...new Set(feeds.filter((feed) => feed.clan === '' || cores.has(feed.clan)).map((feed) => feed.channelId))]
 }
 
-export type AddResult = 'added' | 'exists' | 'limit'
+export type AddResult = 'added' | 'exists' | 'limit' | 'setup-channel'
 
 export function addSetting(row: GuildChannel): AddResult {
+  if (row.kind === 'scout' && row.channelId === config.platoonSetupChannelId) return 'setup-channel'
   const own = guildChannels(row.kind, row.guildId)
   if (own.some((item) => item.channelId === row.channelId && item.clan === row.clan)) return 'exists'
   if (own.length >= MAX_GUILD_CHANNELS[row.kind]) return 'limit'

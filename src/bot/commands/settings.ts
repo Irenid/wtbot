@@ -244,6 +244,10 @@ export const settings: Command = {
       return
     }
     const result = addSetting({ kind, guildId: interaction.guildId, channelId: channel.id, clan })
+    if (result === 'setup-channel') {
+      await interaction.editReply(t.scoutSetupChannel(mention))
+      return
+    }
     if (result === 'limit') {
       await interaction.editReply(t.limit(guildChannels(kind, interaction.guildId).length))
       return

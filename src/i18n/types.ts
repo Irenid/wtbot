@@ -1,5 +1,6 @@
 import type { PlayerAccountState } from '../player-stats/comparison.js'
 import type { ScoutClass } from '../scout/model.js'
+import type { SetupCounterTrigger, SetupRole } from '../platoons/setup.js'
 import type { BattleMediaKind } from '../wrpl/battle-media-kind.js'
 
 /**
@@ -86,6 +87,7 @@ export interface BotText {
     scoutAdded(channel: string, mentionOnly: boolean): string
     scoutExists(channel: string): string
     scoutRemoved(channel: string): string
+    scoutSetupChannel(channel: string): string
     /**
      * `hiddenOnBoard` — some who see the board cannot see the channel, so the board leaves it out;
      * `category` — a category: every voice channel in it, rooms created there later included.
@@ -375,6 +377,12 @@ export interface BotText {
   platoons: {
     /** `cap` — the max BR now, null when unknown. */
     title(cap: number | null): string
+    currentSetupTitle(cap: number | null): string
+    spawnNow: string
+    reserveSetup: string
+    chooseCounterPlan: string
+    equippedSeats(count: number, total: number): string
+    setupUnavailable: string
     /** A room's field name: the channel's name and the squadron's players in it. */
     room(name: string, players: number): string
     /** After the field name of a room short of players. */
@@ -396,6 +404,13 @@ export interface BotText {
       /** The nick was matched with a typo tolerance. */
       guessed(rosterNick: string): string
       noBattles: string
+      confirmSetup: string
+      formerVehicleRatingHistory: string
+      otherModeVehicleHistory: string
+      noSetupVehicle: string
+      historicalVehicle: string
+      checkLoadoutBr: string
+      checkScoutUav: string
       /** In a room beyond its eight. */
       reserve: string
       /** Called from a channel (a mention). */
@@ -405,6 +420,15 @@ export interface BotText {
       newPlatoon: string
     }
     classes: Record<ScoutClass, string>
+    setupRoles: Record<SetupRole, string>
+    /** Heading above the names of the players waiting before spawning. */
+    holdInReserve: string
+    /** Fallback heading when counter-swaps exist without named reserves. */
+    counterSwapsHeading: string
+    /** Short enemy-opening trigger labels for counter-swap advice. */
+    counterTriggers: Record<SetupCounterTrigger, string>
+    aircraftLoadout: string
+    modificationsIncluded: string
   }
 
   playerBoard: {

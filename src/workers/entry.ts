@@ -1,4 +1,5 @@
 import { existsSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import type { DatabaseSync } from 'node:sqlite'
 import { parentPort } from 'node:worker_threads'
 import { formatBattleChat } from '../wrpl/battle-chat.js'
@@ -28,7 +29,7 @@ import { unpackVromfs } from '../wrpl/vromfs.js'
 import type { SpawnKind, Team } from '../tactical-map/model.js'
 import { pickPerspective } from '../tactical-map/perspective.js'
 import { atlasFlags } from '../wrpl/game-flags-atlas.js'
-import { buildVehicleDict } from '../wrpl/vehicles.js'
+import { buildVehicleDict, type VehicleDict } from '../wrpl/vehicles.js'
 import type {
   AnyWorkerTask,
   HeatmapRenderInput,
@@ -535,6 +536,24 @@ async function readSquadronDayTask(
   }
 }
 
+/** Each setup task uses one read-only database snapshot. */
+async function readSetupSnapshot<T>(dbPath: string,
+  read: (database: DatabaseSync, vehicles: VehicleDict) => T | Promise<T>,
+): Promise<{ value: T; transfer: [] }> {
+  if (!existsSync(dbPath)) throw new Error(`Database not found: ${dbPath}`)
+  const [{ DatabaseSync }, { loadCachedVehicleDict }] = await Promise.all([
+    import('node:sqlite'), import('../wrpl/vehicles.js'),
+  ])
+  const vehicles = await loadCachedVehicleDict()
+  const database = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    database.exec('PRAGMA busy_timeout = 5000; BEGIN;')
+    return { value: await read(database, vehicles), transfer: [] }
+  } finally {
+    database.close()
+  }
+}
+
 /** The site's squadron ranking (web/clan-snapshot.ts) on its own read-only connection. */
 async function buildClanSnapshotTask(
   input: Extract<AnyWorkerTask, { kind: 'build-clan-snapshot' }>['input'],
@@ -850,6 +869,7 @@ async function readPlatoonPlayers(
     const value = ratePlatoonPlayers(rateInput, {
       roster: (clanCore) => db.getPlatoonRoster(clanCore, database),
       accounts: (keys) => db.getPlatoonNickPlayers(keys, database),
+      accountIds: (keys, beforeTs) => db.getPlatoonSetupAccountIds(keys, beforeTs, database),
       rows: (userIds, fromTs, toTs) => db.getPlatoonPlayerRows(userIds, fromTs, toTs, database),
       stages: () => db.getScoutStages(database),
       ratings: (nicks, sinceTs) => db.getPlatoonRatings(nicks, sinceTs, database),
@@ -1417,9 +1437,96 @@ async function execute(task: AnyWorkerTask): Promise<{ value: unknown; transfer:
   switch (task.kind) {
     case 'read-squadron-day':
       return readSquadronDayTask(task.input)
+    case 'read-squadron-setup': {
+      const { readSquadronSetup } = await import('../platoons/setup-data.js')
+      const { dbPath, request, now, vehiclePrior, neuralModel, opponents, scoring } = task.input
+      return readSetupSnapshot(dbPath, (database, vehicles) => readSquadronSetup(request, now, vehicles, database, vehiclePrior, neuralModel, opponents, dbPath, scoring))
+    }
+    case 'read-voice-setup': {
+      const { readVoiceSetup } = await import('../platoons/setup-data.js')
+      const { dbPath, request, now, vehiclePrior, neuralModel, opponents, scoring } = task.input
+      return readSetupSnapshot(dbPath, (database, vehicles) => readVoiceSetup(request, now, vehicles, database, vehiclePrior, neuralModel, opponents, dbPath, scoring))
+    }
+    case 'read-setup-vehicle-prior': {
+      const { readSetupVehiclePrior } = await import('../platoons/setup-meta.js')
+      const { dbPath, startsAt, cap, now } = task.input
+      return readSetupSnapshot(dbPath, (database, vehicles) => readSetupVehiclePrior(startsAt, cap, now, vehicles, database))
+    }
+    case 'read-setup-opponent-history': {
+      const { readSetupOpponentHistory } = await import('../platoons/setup-meta.js')
+      const { dbPath, now } = task.input
+      return readSetupSnapshot(dbPath, (database, vehicles) => readSetupOpponentHistory(now, database, vehicles))
+    }
+    case 'read-setup-match-context': {
+      const { readSetupMatchContext } = await import('../platoons/setup-match-context.js')
+      const { dbPath, now, cap } = task.input
+      return readSetupSnapshot(dbPath, (database, vehicles) => readSetupMatchContext(database, vehicles, now, cap))
+    }
     case 'read-scout-mission-context': {
       const { readScoutMissionContext } = await import('../scout/position-worker.js')
       return { value: await readScoutMissionContext(task.input), transfer: [] }
+    }
+    case 'train-setup-neural': {
+      const { dbPath, clan, now, previous, threads, archivePath, vehicleRatingsPath, benchmark, fullHistory: requestedFullHistory = false,
+        firstSortie = false, firstSortieTargets = false, populationCap, transfer, hybrid = false, publish = false, holdoutDays } = task.input
+      const fullHistory = requestedFullHistory || populationCap !== undefined
+      const brHistory = transfer === 'shared' || transfer === 'shared-withhold-cap'
+      const [{ collectSetupTrainingExamples, readSetupVehicleRatings, setupNeuralArchiveFrom },
+        { buildSetupTrainingFeatures, loadSetupTrainingOpenings }, { trainSetupNeuralParallel }, { trainSetupHybridParallel },
+        { recoverPlatoonNeuralAvailability }] = await Promise.all([
+        import('../platoons/setup-neural-data.js'), import('../platoons/setup-neural-seats.js'),
+        import('../platoons/setup-neural-train.js'), import('../platoons/setup-hybrid-train.js'), import('../db/index.js'),
+      ])
+      const ratings = vehicleRatingsPath ? await readSetupVehicleRatings(vehicleRatingsPath) : undefined
+      const limit = Math.min(threads ?? availableParallelism(), availableParallelism())
+      const prepare = async () => {
+        const readingAt = performance.now()
+        if (threads !== undefined) console.error('[platoons] Reading one chronological SQLite snapshot')
+        // Release the WAL read snapshot before expanding histories into feature rows.
+        const { value: { data, work, openingBatches, recoveredBattles, vehicles } } = await readSetupSnapshot(dbPath, (database, vehicles) => {
+          const recoveredBattles = archivePath ? recoverPlatoonNeuralAvailability(archivePath, setupNeuralArchiveFrom(now, fullHistory), now, database) : 0
+          const openingWorkers = !transfer && (firstSortie || firstSortieTargets) ? limit : 0
+          return { ...collectSetupTrainingExamples(clan, now, vehicles, database, recoveredBattles > 0, fullHistory, ratings, openingWorkers,
+            undefined, { population: populationCap !== undefined, transfer: !!transfer, brHistory }), recoveredBattles, vehicles }
+        })
+        const openingAt = performance.now()
+        if (openingBatches.length) {
+          if (threads !== undefined) console.error(`[platoons] Reading first-sortie evidence with ${limit} threads`)
+          const count = await loadSetupTrainingOpenings(dbPath, work.histories, openingBatches, vehicles, !firstSortie)
+          if (firstSortie) data.openingSeats = count
+          work.includeOpeningInputs = firstSortie
+        }
+        const featuresAt = performance.now()
+        if (threads !== undefined) console.error(`[platoons] Building features for ${data.winner.length} matches with ${Math.min(data.winner.length, limit)} threads`)
+        const featureWorkers = await buildSetupTrainingFeatures(work, limit)
+        return { examples: data, recoveredBattles, featureWorkers, snapshotSec: (openingAt - readingAt) / 1_000,
+          openingSec: (featuresAt - openingAt) / 1_000, featuresSec: (performance.now() - featuresAt) / 1_000 }
+      }
+      const { examples, recoveredBattles, featureWorkers, snapshotSec, openingSec, featuresSec } = await prepare()
+      if (populationCap !== undefined) examples.productionCap = populationCap
+      if ((transfer === 'withhold-cap' || transfer === 'shared-withhold-cap') && examples.transfer) {
+        examples.transfer.withheldCaps = new Set([examples.productionCap])
+      }
+      const coverage = examples.coverage ? {
+        ...examples.coverage, eligibleMatches: examples.startsAt.length,
+        firstEligibleAt: examples.startsAt[0] ?? null, lastEligibleAt: examples.startsAt.at(-1) ?? null,
+        openingSeats: examples.openingSeats ?? 0,
+        openingLabels: examples.openingTargets?.reduce((count, target) => count + Number(target !== 0), 0) ?? 0,
+        ...(examples.withheldClans && examples.matchRoles ? { squadrons: new Set(examples.matchRoles.clans).size,
+          withheldSquadrons: examples.withheldClans.size } : {}),
+      } : null
+      const fittingAt = performance.now()
+      if (threads !== undefined) console.error(`[platoons] Fitting and validating candidates with up to ${limit} threads`)
+      const result = hybrid
+        ? await trainSetupHybridParallel(examples, now, {
+          threads: limit, publish, ...(holdoutDays !== undefined ? { holdoutDays } : {}),
+          transferWithoutBrHistory: transfer === 'pooled' || transfer === 'withhold-cap',
+          ...(benchmark ? { benchmark } : {}),
+          ...(previous ? { previous } : {}),
+        })
+        : await trainSetupNeuralParallel(examples, now, previous, limit, benchmark)
+      const timings = { snapshotSec, openingSec, featuresSec, fittingSec: (performance.now() - fittingAt) / 1_000 }
+      return { value: { ...result, recoveredBattles, coverage, featureWorkers, timings }, transfer: [] }
     }
     case 'parse-results':
       return { value: await parseResults(task.input), transfer: [] }

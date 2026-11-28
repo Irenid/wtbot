@@ -21,7 +21,15 @@ import type { ScoutPositionsDisplay, ScoutPositionsInput } from '../scout/positi
 import type { AnonymousGuess, RecoveredPlayerGuess } from '../scout/anonymous.js'
 import type { ClanSnapshot } from '../web/clan-snapshot.js'
 import type { RateInput, RateOutput } from '../platoons/rate.js'
+import type { SetupScoringContext, SquadronSetupAnalysis } from '../platoons/setup-data.js'
+import type { SetupContext, SetupRequest } from '../platoons/setup.js'
+import type { SetupMatchContextModel } from '../platoons/setup-match-context.js'
 import type { readScoutMissionContext, ScoutMissionContextInput } from '../scout/position-worker.js'
+import type { SetupNeuralModel } from '../platoons/setup-neural-model.js'
+import type { SetupOpponentHistory } from '../platoons/setup-meta.js'
+import type { SetupNeuralExamples } from '../platoons/setup-neural-data.js'
+import type { SetupNeuralTrainingResult } from '../platoons/setup-neural-train.js'
+import type { VoiceSetupPlan, VoiceSetupRequest } from '../platoons/setup-voice.js'
 import type { SquadronDay } from '../web/squadron-day.js'
 
 /** Короткая сводка событий, которую можно вернуть без клонирования траекторий. */
@@ -187,9 +195,53 @@ export interface WorkerTaskMap {
     input: { dbPath: string; clan: string; day: string; now: number }
     output: SquadronDay | null
   }
+  'read-squadron-setup': {
+    input: {
+      dbPath: string; request: SetupRequest; now: number; vehiclePrior?: SetupContext['vehiclePrior']
+      neuralModel?: SetupNeuralModel; opponents?: SetupOpponentHistory; scoring?: SetupScoringContext
+    }
+    output: SquadronSetupAnalysis
+  }
+  'read-voice-setup': {
+    input: {
+      dbPath: string; request: VoiceSetupRequest; now: number; vehiclePrior?: SetupContext['vehiclePrior']
+      neuralModel?: SetupNeuralModel; opponents?: SetupOpponentHistory; scoring?: SetupScoringContext
+    }
+    output: VoiceSetupPlan
+  }
+  'read-setup-vehicle-prior': {
+    input: { dbPath: string; startsAt: number; cap: number; now: number }
+    output: Record<string, number>
+  }
+  'read-setup-opponent-history': {
+    input: { dbPath: string; now: number }
+    output: SetupOpponentHistory
+  }
+  'read-setup-match-context': {
+    input: { dbPath: string; now: number; cap: number }
+    output: SetupMatchContextModel
+  }
   'read-scout-mission-context': {
     input: ScoutMissionContextInput
     output: Awaited<ReturnType<typeof readScoutMissionContext>>
+  }
+  'train-setup-neural': {
+    input: {
+      dbPath: string; clan: string; now: number; previous?: SetupNeuralModel; threads?: number
+      archivePath?: string | readonly string[]; vehicleRatingsPath?: string; benchmark?: SetupNeuralModel; fullHistory?: boolean
+      firstSortie?: boolean; firstSortieTargets?: boolean; populationCap?: number
+      transfer?: 'pooled' | 'withhold-cap' | 'shared' | 'shared-withhold-cap'
+      hybrid?: boolean; publish?: boolean; holdoutDays?: number
+    }
+    output: (SetupNeuralTrainingResult | import('../platoons/setup-hybrid-train.js').SetupHybridTrainResult) & {
+      recoveredBattles: number
+      featureWorkers: number
+      timings: { snapshotSec: number; openingSec: number; featuresSec: number; fittingSec: number }
+      coverage: (NonNullable<SetupNeuralExamples['coverage']> & {
+        eligibleMatches: number; firstEligibleAt: number | null; lastEligibleAt: number | null; openingSeats: number; openingLabels: number
+        squadrons?: number; withheldSquadrons?: number
+      }) | null
+    }
   }
   'parse-results': {
     input: { part: ArrayBuffer; realNames: [string, string][] }

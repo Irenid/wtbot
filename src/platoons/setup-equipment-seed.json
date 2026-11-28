@@ -1,0 +1,173 @@
+{
+  "version": 1,
+  "adaptive": {
+    "trainedThrough": 1796248683,
+    "validatedThrough": 1796248800,
+    "blend": 0.75,
+    "baselineSlope": 1.356598,
+    "maxPairLogit": 0.25,
+    "weights": [
+      0.001466,
+      0.157406,
+      0,
+      0,
+      0,
+      0
+    ],
+    "brWeights": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "synergyWeights": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "cold": {
+      "weights": [
+        0.001466,
+        0.157406,
+        0,
+        0,
+        0,
+        0
+      ],
+      "brWeights": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "synergyWeights": [
+        0,
+        0,
+        0,
+        0
+      ],
+      "maxPairLogit": 0.2
+    }
+  },
+  "shared": {
+    "trainedThrough": 1796248683,
+    "validatedThrough": 1796248799,
+    "blend": 0.75,
+    "baselineSlope": 1.356598,
+    "maxPairLogit": 0.2,
+    "weights": [
+      0.001466,
+      0.157406,
+      0,
+      0,
+      0,
+      0
+    ],
+    "brWeights": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "synergyWeights": [
+      0,
+      0,
+      0,
+      0
+    ]
+  },
+  "transfer": {
+    "trainedThrough": 1796248683,
+    "validatedThrough": 1796248799,
+    "weights": [
+      0.001466,
+      0.157406,
+      0,
+      0,
+      0,
+      0
+    ],
+    "synergyWeights": [
+      0,
+      0,
+      0,
+      0
+    ],
+    "baselineSlope": 1.356598,
+    "blend": 0.75,
+    "maxPairLogit": 0.2
+  },
+  "fits": [
+    {
+      "cap": 9.7,
+      "trainedThrough": 1795397400,
+      "validatedThrough": 1795929900,
+      "weights": [
+        -0.632715,
+        0.773243,
+        -0.226798,
+        0.459527,
+        -1.004819,
+        -0.785137
+      ],
+      "baselineSlope": 1.18005,
+      "blend": 0.5,
+      "maxPairLogit": 0.2
+    },
+    {
+      "cap": 10.7,
+      "trainedThrough": 1794898800,
+      "validatedThrough": 1795478400,
+      "weights": [
+        -0.351728,
+        0.688161,
+        -0.390539,
+        -0.030126,
+        -0.41065,
+        -0.673955
+      ],
+      "baselineSlope": 1.253588,
+      "blend": 0.5,
+      "maxPairLogit": 0.2
+    },
+    {
+      "cap": 12,
+      "trainedThrough": 1794294000,
+      "validatedThrough": 1794873600,
+      "weights": [
+        0.656716,
+        -0.482953,
+        -0.421658,
+        -0.103873,
+        -0.94324,
+        -0.530214
+      ],
+      "baselineSlope": 1.2708,
+      "blend": 0.5,
+      "maxPairLogit": 0.2
+    },
+    {
+      "cap": 14.7,
+      "trainedThrough": 1793689200,
+      "validatedThrough": 1794268800,
+      "weights": [
+        -0.028313,
+        -0.14473,
+        -0.406962,
+        -0.130979,
+        0.29154,
+        -1.102756
+      ],
+      "baselineSlope": 1.172072,
+      "blend": 0.5,
+      "maxPairLogit": 0.2
+    }
+  ]
+}

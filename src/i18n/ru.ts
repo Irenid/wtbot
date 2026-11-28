@@ -106,6 +106,7 @@ export const ru: BotText = {
       (mentionOnly ? ' Упомяните бота в сообщении: иначе он не видит картинку.' : ''),
     scoutExists: (channel) => `Скриншоты в ${channel} уже читаются.`,
     scoutRemoved: (channel) => `Скриншоты в ${channel} больше не читаются.`,
+    scoutSetupChannel: (channel) => `Канал ${channel} отведён под сетапы для полковых боёв.`,
     voiceAdded: (channel, hiddenOnBoard, category) =>
       (category
         ? `Табло показывает игроков всех голосовых каналов ${channel}, в том числе комнат, которые там создадут потом, ` +
@@ -398,6 +399,12 @@ export const ru: BotText = {
 
   platoons: {
     title: (cap) => `Рекомендованные сетапы${cap === null ? '' : ` · БР ${cap.toFixed(1)}`}`,
+    currentSetupTitle: (cap) => `Стартовая техника${cap === null ? '' : ` · БР ${cap.toFixed(1)}`}`,
+    spawnNow: 'Стартуют сразу',
+    reserveSetup: 'Ждут на старте · техника без замен',
+    chooseCounterPlan: 'Если подходят несколько условий, выберите один вариант.',
+    equippedSeats: (count, total) => `Техника подобрана для ${count}/${total} игроков`,
+    setupUnavailable: 'Стартовый сетап пока недоступен',
     room: (name, players) => `${name} · ${players}/8`,
     short: (missing) => ` · не хватает ${missing}`,
     newPlatoon: (index) => `Новый взвод${index === null ? '' : ` ${index}`} · 8/8, нужна комната`,
@@ -411,12 +418,30 @@ export const ru: BotText = {
       unknown: 'ник не найден',
       guessed: (rosterNick) => `похоже, это ${rosterNick}`,
       noBattles: 'нет боёв на этом БР',
+      confirmSetup: 'проверьте доступность',
+      formerVehicleRatingHistory: 'первые выезды при этом лимите были с прежним БР техники',
+      otherModeVehicleHistory: 'выезды в АБ/СБ',
+      noSetupVehicle: 'нужно подобрать технику',
+      historicalVehicle: 'обычный выбор',
+      checkLoadoutBr: 'проверьте БР с выбранным вооружением',
+      checkScoutUav: 'проверьте модификацию «Разведывательный БПЛА»',
       reserve: 'запас',
       from: (channel) => `из ${channel}`,
       to: (where) => `→ ${where}`,
       newPlatoon: 'новый взвод',
     },
     classes: { T: 'танк', L: 'лёгкий танк', AA: 'ЗСУ', F: 'самолёт', H: 'вертолёт' },
+    setupRoles: { air: 'авиация', spaa: 'ЗСУ', drone: 'разведывательный дрон', tank: 'танк' },
+    holdInReserve: 'Ожидают',
+    counterSwapsHeading: 'Замены до выезда',
+    counterTriggers: {
+      noEnemyAir: 'Если у врага нет авиации',
+      noEnemySpaa: 'Если у врага нет ЗСУ',
+      heavyEnemySpaa: 'Если у врага два ЗРК или больше',
+      heavyEnemyAir: 'Если у врага 3–4 единицы авиации',
+    },
+    aircraftLoadout: 'Проверьте БР самолётов и вертолётов с выбранным вооружением.',
+    modificationsIncluded: 'прем',
   },
 
   playerBoard: {

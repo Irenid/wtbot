@@ -20,6 +20,8 @@
     "vehicles:backfill": "tsx src/analysis/backfill-vehicle-ratings.ts",
     "scout:backtest": "tsx src/analysis/scout-backtest.ts",
     "scout:images": "tsx src/analysis/scout-images.ts",
+    "platoons:train": "tsx src/analysis/train-platoon-setup.ts",
+    "platoons:train-equipment": "tsx src/analysis/train-platoon-equipment.ts",
     "scout:outcomes": "tsx src/analysis/scout-outcomes.ts",
     "bench:nick-search": "tsx src/analysis/nick-search-bench.ts",
     "maps:build": "tsx src/analysis/tactical-maps.ts",

@@ -1,12 +1,9 @@
 /**
- * Who a voice member is in War Thunder: the nick of their server name
- * («WTNick (Name)», voice-tracker.ts parseWtNick) found in the squadron's
- * roster (clan_roster, read from its claninfo page), as written or within the
- * player search's typo tolerance (src/nick-search.ts, a whole-nick match, one
- * roster nick only); else the account the nick last played under. A member
- * may play for the squadron; an account last seen in another squadron is a
- * guest, who cannot; a nick nobody knows is unknown and is placed after the
- * members (it may be a member under a nick the bot has not read yet).
+ * A voice member uses their configured WT account or the nick parsed from
+ * their server name. An exact claninfo roster match establishes membership.
+ * Unlinked nicks also allow one whole-nick match within the typo tolerance.
+ * The last replay's squadron determines standing when the roster is missing
+ * the player.
  */
 import { normalizePlayerSearchKey, prepareNickQuery, scoreNick, compareNickScores, type NickScore } from '../nick-search.js'
 import { plainClanTag } from '../wrpl/render-battle.js'
@@ -25,14 +22,14 @@ export interface NickAccount {
 }
 
 export interface Identity {
-  /** The WT nick as the member's server name gives it. */
+  /** The linked account's nick or the nick parsed from the member's server name. */
   wtNick: string
   standing: Standing
   /** The roster's spelling when found there. */
   rosterNick: string | null
   /** Found by the typo tolerance, not as written: the board says so. */
   guessed: boolean
-  /** The account the nick last played under; null — no stored battle. */
+  /** The linked account, or the account a verified nick resolves to. */
   wtUserId: string | null
 }
 
@@ -45,16 +42,19 @@ export function identify(
   roster: readonly RosterNick[],
   accounts: ReadonlyMap<string, NickAccount>,
   now: number,
+  wtUserId?: string,
 ): Identity {
   const key = normalizePlayerSearchKey(wtNick)
-  const exact = roster.find((member) => normalizePlayerSearchKey(member.nick) === key)
-  const close = exact ? null : closestRosterNick(wtNick, roster)
+  const nameAccount = accounts.get(key)
+  const conflict = wtUserId !== undefined && nameAccount !== undefined && nameAccount.userId !== wtUserId
+  const exact = conflict ? undefined : roster.find((member) => normalizePlayerSearchKey(member.nick) === key)
+  const close = exact || wtUserId !== undefined ? null : closestRosterNick(wtNick, roster)
   const rosterNick = exact?.nick ?? close ?? null
-  const account = accounts.get(rosterNick === null ? key : normalizePlayerSearchKey(rosterNick)) ?? null
+  const account = conflict ? null : accounts.get(rosterNick === null ? key : normalizePlayerSearchKey(rosterNick)) ?? null
   if (rosterNick !== null) {
-    return { wtNick, standing: 'member', rosterNick, guessed: exact === undefined, wtUserId: account?.userId ?? null }
+    return { wtNick, standing: 'member', rosterNick, guessed: exact === undefined, wtUserId: wtUserId ?? account?.userId ?? null }
   }
-  if (account === null) return { wtNick, standing: 'unknown', rosterNick: null, guessed: false, wtUserId: null }
+  if (account === null) return { wtNick, standing: 'unknown', rosterNick: null, guessed: false, wtUserId: wtUserId ?? null }
   // Not on the roster (it may lag a new member by minutes): the last battle's squadron decides.
   const ours = plainClanTag(account.clanTag) === clanCore
   const recent = now - account.startTime <= GUEST_RECENT_SEC

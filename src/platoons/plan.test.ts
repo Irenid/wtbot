@@ -118,3 +118,64 @@ test('a room of guests alone is not filled', () => {
   assert.deepEqual(result.rooms[0]!.calls, [])
   assert.equal(result.platoons.length, 1)
 })
+
+test('the team chooser fills the first room, then sees only unplaced players for the next team', () => {
+  const active = players(8, 'active', 'a')
+  const short = players(6, 'short', 's')
+  const lobby = players(11)
+  const calls: string[][] = []
+  const result = planPlatoons(['active', 'short'], [...active, ...short, ...lobby], (required, eligible) => {
+    calls.push([...required])
+    if (required.length) {
+      assert.ok(eligible.every(id => id.startsWith('s') || id.startsWith('p')))
+      return [...required, 'p10', 'p0']
+    }
+    assert.ok(!eligible.includes('p10') && !eligible.includes('p0'))
+    return eligible.slice(1)
+  })
+  assert.deepEqual(calls.map(ids => ids.length), [6, 0])
+  assert.deepEqual(result.rooms[0]!.lineup, active.map(({ userId }) => userId).reverse())
+  assert.deepEqual(ids(result.rooms[1]!.calls), ['p10', 'p0'])
+  assert.deepEqual(sorted(result.platoons[0]!), ['p1', 'p2', 'p3', 'p4', 'p5', 'p6', 'p7', 'p8'])
+})
+
+test('the team chooser can pick among unknowns only after locking every eligible member', () => {
+  const members = players(7)
+  const lobby = [...members, player('unknown-first', 4, null, { standing: 'unknown' }),
+    player('unknown-second', 3, null, { standing: 'unknown' }), player('guest', 6, null, { standing: 'guest' }),
+    player('deaf', 5, null, { deaf: true })]
+  const result = planPlatoons([], lobby, (required, eligible) => {
+    assert.deepEqual([...required].sort(), ids(members))
+    assert.ok(!eligible.includes('guest') && !eligible.includes('deaf'))
+    return [...required, 'unknown-second']
+  })
+  assert.ok(ids(result.platoons[0]!).includes('unknown-second'))
+  assert.deepEqual(ids(result.waiting), ['unknown-first'])
+})
+
+test('incomplete or invalid team picks use the solo plan', () => {
+  const list = [...players(6, 'r1', 'r'), ...players(3)]
+  const fallback = planPlatoons(['r1'], list)
+  for (const choose of [
+    (required: readonly string[]) => [...required, 'p0'],
+    (required: readonly string[]) => [...required, 'p0', 'p0'],
+    (required: readonly string[]) => [...required, 'p0', 'absent'],
+    (required: readonly string[]) => [...required.slice(1), 'p0', 'p1', 'p2'],
+  ]) assert.deepEqual(planPlatoons(['r1'], list, choose), fallback)
+})
+
+test('a rejected swap leaves the idle player available and only eligible swaps are scored', () => {
+  const room = players(8, 'r1', 'r')
+  const result = planPlatoons(['r1'], [...room, player('better', 1)], undefined, (team, incoming, outgoing) => {
+    assert.deepEqual([...team].sort(), ids(room))
+    assert.equal(incoming, 'better')
+    assert.equal(outgoing, 'r0')
+    return false
+  })
+  assert.equal(result.rooms[0]?.swap, null)
+  assert.deepEqual(ids(result.waiting), ['better'])
+
+  const close = player('close', SWAP_MIN_GAIN - 0.01)
+  assert.deepEqual(planPlatoons(['r1'], [...room, close], undefined, () => assert.fail('ineligible swap was scored')),
+    planPlatoons(['r1'], [...room, close]))
+})

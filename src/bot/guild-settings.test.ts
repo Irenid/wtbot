@@ -6,10 +6,27 @@ import type { Client } from 'discord.js'
 process.env['WT_BATTLES_CHANNEL'] = 'battles-1'
 process.env['WT_CLAN_TAG'] = '=WLILY='
 process.env['WT_SCOUT_CHANNEL'] = 'scout-1,scout-gone'
+process.env['WT_PLATOON_SETUP_CHANNEL'] = 'setup-1'
 process.env['WT_VOICE_CHANNELS'] = ''
 
 const db = await import('../db/index.js')
 const settings = await import('./guild-settings.js')
+
+test('the setup channel is excluded from scouting even with a saved scout setting', () => {
+  db.initDb(':memory:', { allowCreate: true })
+  try {
+    const setup = { kind: 'scout' as const, guildId: 'g', channelId: 'setup-1', clan: '' }
+    const scout = { ...setup, channelId: 'scout-1' }
+    assert.equal(db.addGuildChannel(setup), true)
+    assert.equal(settings.addSetting(scout), 'added')
+    assert.equal(settings.addSetting(setup), 'setup-channel')
+    assert.equal(settings.isScoutChannel(setup.channelId), false)
+    assert.equal(settings.isScoutChannel(scout.channelId), true)
+    assert.deepEqual(settings.guildChannels('scout', 'g'), [scout])
+  } finally {
+    db.closeDb()
+  }
+})
 
 test('a battle goes to the every-squadron channels and its squadrons\' channels, once each', () => {
   const feed = (channelId: string, clan: string) => ({ kind: 'battles' as const, guildId: 'g', channelId, clan })

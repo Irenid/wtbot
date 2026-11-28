@@ -2,6 +2,7 @@ import { ApplicationFlagsBitField, Client, DiscordAPIError, Events, GatewayInten
 import { config } from '../config.js'
 import { botText } from '../i18n/index.js'
 import { recordCommandUse } from '../db/index.js'
+import type { SetupAccountRefresh } from '../platoons/setup-data.js'
 import { startCommandSync, stopCommandSync } from './command-sync.js'
 import { commands } from './commands/index.js'
 import { handleBattleButton, stopBattlePostUpdates } from './commands/battle.js'
@@ -49,6 +50,7 @@ async function applicationFlags(): Promise<ApplicationFlagsBitField> {
 export interface BotOptions {
   /** StatShark refreshes /scout pictures queue for the enemies they read; null — StatShark off. */
   scoutStatShark?: ScoutStatSharkSource | null
+  refreshSetupSources?: SetupAccountRefresh
 }
 
 export async function startBot(options: BotOptions = {}): Promise<Client> {
@@ -89,7 +91,7 @@ export async function startBot(options: BotOptions = {}): Promise<Client> {
         // Renames channels on real servers, so it follows the announcements' switch.
         if (config.announceEnabled) startSquadronStats(readyClient)
         // Posts in real servers' channels: the same switch.
-        if (config.announceEnabled) startPlatoons(readyClient)
+        if (config.announceEnabled) startPlatoons(readyClient, options.refreshSetupSources)
       })
   })
   client.on(Events.MessageCreate, (message) => {
@@ -101,7 +103,9 @@ export async function startBot(options: BotOptions = {}): Promise<Client> {
     if (channel.isDMBased()) return
     const removed = forgetGuildChannels({ channelId: channel.id })
     if (removed > 0) console.log(`[settings] channel ${channel.id} was deleted: ${removed} setting(s) removed`)
-    void forgetSquadronStatsChannel(channel.guild, channel.id)
+    void forgetSquadronStatsChannel(channel.guild, channel.id).catch((error: unknown) => {
+      console.warn(`[squadron-stats] server ${channel.guild.id}: failed handling deleted channel ${channel.id}:`, error)
+    })
     forgetPlatoonChannel(channel.guild, channel.id)
   })
   client.on(Events.GuildDelete, (guild) => {

@@ -19,7 +19,7 @@
  * (+8 points of win chance against its real opponents); the lineups squadrons
  * field now are as good as random.
  */
-import { stageAt } from '../clan-season.js'
+import { stageAt, type StageTiming } from '../clan-season.js'
 import { vehicleChances, vehicleChoiceFeatures, type PlayerVehicleHistory } from '../scout/model.js'
 
 export const STRENGTH = {
@@ -51,9 +51,7 @@ export interface StrengthRow {
   lineup: readonly string[]
 }
 
-export interface Stage {
-  startsAt: number
-  endsAt: number
+export interface Stage extends StageTiming {
   maxBr: number
 }
 
