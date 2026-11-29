@@ -32,7 +32,7 @@ import type { SetupOpponentHistory } from '../platoons/setup-meta.js'
 import type { SetupNeuralExamples } from '../platoons/setup-neural-data.js'
 import type { SetupNeuralTrainingResult } from '../platoons/setup-neural-train.js'
 import type { VoiceSetupPlan, VoiceSetupRequest } from '../platoons/setup-voice.js'
-import type { SquadronDay } from '../web/squadron-day.js'
+import type { SquadronDay, SquadronDayPeriod } from '../web/squadron-day.js'
 
 /** Короткая сводка событий, которую можно вернуть без клонирования траекторий. */
 export interface BattleEventSummary {
@@ -194,7 +194,7 @@ export interface RenderedMediaKindResult {
 
 export interface WorkerTaskMap {
   'read-squadron-day': {
-    input: { dbPath: string; clan: string; day: string; now: number }
+    input: { dbPath: string; clan: string; day: string; now: number; period?: SquadronDayPeriod }
     output: SquadronDay | null
   }
   'read-squadron-setup': {

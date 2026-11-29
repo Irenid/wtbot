@@ -530,7 +530,7 @@ async function readSquadronDayTask(
   const database = new DatabaseSync(input.dbPath, { readOnly: true })
   try {
     database.exec('PRAGMA busy_timeout = 5000; PRAGMA cache_size = -65536; BEGIN;')
-    return { value: readSquadronDay(input.clan, input.day, input.now, database), transfer: [] }
+    return { value: readSquadronDay(input.clan, input.day, input.now, database, input.period), transfer: [] }
   } finally {
     database.close()
   }

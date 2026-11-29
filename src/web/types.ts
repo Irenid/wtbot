@@ -153,6 +153,7 @@ export interface RuntimeStats {
 /** Зависимости веб-модуля: сайт не знает про discord.js напрямую, только про этот интерфейс */
 export interface WebDeps {
   getBotStatus(): BotStatus
+  requestSquadronLeaderboardRefresh?(core: string): void
   /** O(1) снимок процесса, worker pool и ingest без чтения SQLite. */
   getRuntimeStats?(): RuntimeStats
   /** Пересканировать голосовые каналы и освежить ПКР — кнопка «Обновить» на дашборде */
