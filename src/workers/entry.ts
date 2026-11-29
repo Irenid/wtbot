@@ -1466,6 +1466,44 @@ async function execute(task: AnyWorkerTask): Promise<{ value: unknown; transfer:
       const { readScoutMissionContext } = await import('../scout/position-worker.js')
       return { value: await readScoutMissionContext(task.input), transfer: [] }
     }
+    case 'record-setup-decision':
+    case 'get-setup-decision':
+    case 'confirm-setup-decision-spawns':
+    case 'link-setup-decision-outcomes':
+    case 'read-setup-decision-report': {
+      const [{ DatabaseSync }, decisions] = await Promise.all([import('node:sqlite'), import('../db/setup-decisions.js')])
+      const input = task.input
+      if (!existsSync(input.dbPath)) throw new Error('Setup decision database is unavailable')
+      const readOnly = task.kind === 'get-setup-decision' || task.kind === 'read-setup-decision-report'
+      using database = new DatabaseSync(input.dbPath, { readOnly })
+      database.exec(
+        readOnly
+          ? 'PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON'
+          : 'PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON; PRAGMA synchronous = NORMAL',
+      )
+      if (task.kind === 'get-setup-decision') return { value: decisions.getSetupDecision(task.input.id, database), transfer: [] }
+      if (task.kind === 'read-setup-decision-report') return { value: decisions.readSetupDecisionReport(task.input.clan, database), transfer: [] }
+      if (task.kind === 'link-setup-decision-outcomes') return { value: decisions.linkSetupDecisionOutcomes(task.input.now, database), transfer: [] }
+      const { loadCachedVehicleDict } = await import('../wrpl/vehicles.js')
+      const vehicles = await loadCachedVehicleDict()
+      try {
+        if (task.kind === 'confirm-setup-decision-spawns') {
+          const { id, spawned, now, observedAt } = task.input
+          return { value: { ok: true, decision: decisions.confirmSetupDecisionSpawns(id, spawned, now, vehicles, database, observedAt) }, transfer: [] }
+        }
+        const { request, now, neuralModel, opponents, vehiclePrior, scoring } = task.input
+        if (request.choice === 'random' && !decisions.getSetupDecision(request.id, database)) {
+          const { checkSetupDecisionNearTie } = await import('../platoons/setup-data.js')
+          if (!checkSetupDecisionNearTie(request, now, vehicles, database, vehiclePrior, neuralModel, opponents, scoring)) {
+            throw new decisions.SetupDecisionError(409, 'SETUP_DECISION_CONFLICT', 'Approved alternatives are outside the setup score gap')
+          }
+        }
+        return { value: { ok: true, receipt: decisions.recordSetupDecision(request, now, vehicles, database) }, transfer: [] }
+      } catch (error) {
+        if (!(error instanceof decisions.SetupDecisionError)) throw error
+        return { value: { ok: false, statusCode: error.statusCode, code: error.code, error: error.message }, transfer: [] }
+      }
+    }
     case 'train-setup-neural': {
       const { dbPath, clan, now, previous, threads, archivePath, vehicleRatingsPath, benchmark, fullHistory: requestedFullHistory = false,
         firstSortie = false, firstSortieTargets = false, populationCap, transfer, hybrid = false, publish = false, holdoutDays } = task.input

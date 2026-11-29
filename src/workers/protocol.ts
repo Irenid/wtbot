@@ -24,6 +24,8 @@ import type { RateInput, RateOutput } from '../platoons/rate.js'
 import type { SetupScoringContext, SquadronSetupAnalysis } from '../platoons/setup-data.js'
 import type { SetupContext, SetupRequest } from '../platoons/setup.js'
 import type { SetupMatchContextModel } from '../platoons/setup-match-context.js'
+import type { SavedSetupDecision, SetupDecisionReport, SetupDecisionRequest, SetupDecisionSeat } from '../db/setup-decisions.js'
+import type { SetupDecisionWriteResult, SetupSpawnWriteResult } from '../platoons/setup-decision-service.js'
 import type { readScoutMissionContext, ScoutMissionContextInput } from '../scout/position-worker.js'
 import type { SetupNeuralModel } from '../platoons/setup-neural-model.js'
 import type { SetupOpponentHistory } from '../platoons/setup-meta.js'
@@ -224,6 +226,27 @@ export interface WorkerTaskMap {
   'read-scout-mission-context': {
     input: ScoutMissionContextInput
     output: Awaited<ReturnType<typeof readScoutMissionContext>>
+  }
+  'record-setup-decision': {
+    input: { dbPath: string; request: SetupDecisionRequest; now: number; scoring?: SetupScoringContext;
+      vehiclePrior?: SetupContext['vehiclePrior']; neuralModel?: SetupNeuralModel; opponents?: SetupOpponentHistory }
+    output: SetupDecisionWriteResult
+  }
+  'get-setup-decision': {
+    input: { dbPath: string; id: string }
+    output: SavedSetupDecision | null
+  }
+  'confirm-setup-decision-spawns': {
+    input: { dbPath: string; id: string; now: number; observedAt: number; spawned: SetupDecisionSeat[] }
+    output: SetupSpawnWriteResult
+  }
+  'link-setup-decision-outcomes': {
+    input: { dbPath: string; now: number }
+    output: { linked: number; expired: number; ambiguous: number }
+  }
+  'read-setup-decision-report': {
+    input: { dbPath: string; clan: string }
+    output: SetupDecisionReport
   }
   'train-setup-neural': {
     input: {

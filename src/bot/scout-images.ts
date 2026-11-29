@@ -14,6 +14,7 @@ import { writeFileAtomic } from '../atomic-file.js'
 import { config } from '../config.js'
 import { readResponseBuffer } from '../http-response.js'
 import { botText, type BotText } from '../i18n/index.js'
+import { captureSetupDecision } from '../platoons/setup-decision-service.js'
 import { MAX_SCOUT_FEED_BYTES, parseScoutFeed, scoutImageHash, type ScoutFeed } from '../scout/feed.js'
 import { formatScoutImageReport, squadronLabel } from '../scout/format.js'
 import { OcrUnavailableError } from '../scout/ocr.js'
@@ -151,6 +152,7 @@ async function processMessage(message: Message, statShark: ScoutStatSharkSource 
     let update: AsyncIterable<ScoutImageReport> | null = null
     let unmatchedFeed = false
     let archived = Promise.resolve()
+    let setupCapture = Promise.resolve()
     try {
       if (attachment.size > MAX_IMAGE_BYTES) throw new UserFacingError(t.tooLarge)
       const response = await fetch(attachment.url, { signal: AbortSignal.timeout(DOWNLOAD_TIMEOUT_MS) })
@@ -168,6 +170,13 @@ async function processMessage(message: Message, statShark: ScoutStatSharkSource 
       const postedAt = Math.floor(message.createdTimestamp / 1000)
       const outcome = await scoutFromImage(bytes, postedAt, statShark, feed, stopUpdates.signal, locale, showPositions || mirror)
       record['read'] = outcome.read
+      if (feed?.setupDecisionId && !stopUpdates.signal.aborted) {
+        setupCapture = captureSetupDecision(feed, outcome.read).then(bound => {
+          record['setupContextBound'] = bound
+        }).catch((error: unknown) => {
+          console.warn('[scout-images] Could not bind the setup context:', error)
+        })
+      }
       reply = replyFor(outcome, text, unmatchedFeed, showPositions)
       if (outcome.kind === 'report') {
         if (mirror) mirroredReply = reportEmbed(outcome.report, text, unmatchedFeed, true)
@@ -185,7 +194,7 @@ async function processMessage(message: Message, statShark: ScoutStatSharkSource 
           : t.unreadable
       if (!(error instanceof UserFacingError)) console.error('[scout-images] reading failed:', error)
     }
-    const saved = archived.then(() => writeFileAtomic(`${base}.json`, JSON.stringify(record, null, 2))).catch((error: unknown) => {
+    const saved = Promise.all([archived, setupCapture]).then(() => writeFileAtomic(`${base}.json`, JSON.stringify(record, null, 2))).catch((error: unknown) => {
       console.warn('[scout-images] could not save the reading:', error)
     })
     const [sent] = await Promise.allSettled([message.reply(replyOptions(reply)), saved])
