@@ -9,6 +9,17 @@ export interface ParseOutput {
    * с дедупликацией: неизменившиеся пропускаются, изменившиеся обновляются.
    */
   items?: ParsedItem[]
+  replayRecovery?: {
+    startedAt: number
+    sinceTs: number
+    nextPage: number
+    lastFullAt: number
+    rangeEndTs?: number
+    rangeWidthSec?: number
+    rangeVerificationPage?: number
+    rangeVerificationRetryAt?: number
+    retryIds: string[]
+  }
 }
 
 export interface ParserSource {
@@ -21,5 +32,6 @@ export interface ParserSource {
    * при ошибке — бросай исключение. signal отменяется при остановке
    * планировщика: длинный обход должен проверять его между запросами.
    */
-  run(signal: AbortSignal): Promise<ParseOutput>
+  /** Publish a completed live batch before continuing with recovery. */
+  run(signal: AbortSignal, publishItems?: (items: ParsedItem[]) => void): Promise<ParseOutput>
 }

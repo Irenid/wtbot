@@ -237,8 +237,6 @@ export const config = {
   workerThreads: workers.workerThreads,
   /** AIMD admission ingest; live A/B подтвердил защиту throughput от CDN 429. */
   ingestAdaptiveAdmissionEnabled: envBoolean('WT_INGEST_ADAPTIVE_ENABLED', true),
-  /** Staged download → ready → parse pipeline; false возвращает legacy runner. */
-  ingestPipelineEnabled: envBoolean('WT_INGEST_PIPELINE_ENABLED', true),
   /** Reservation replay по фактическому размеру; эксперимент, default сохраняет worst-case. */
   replayExactReservationEnabled: envBoolean('WT_REPLAY_EXACT_RESERVATION_ENABLED', false),
   /** Фоновый ingest .wrpl и автоанонс; флаг CLI удобен для облегчённого запуска бота. */

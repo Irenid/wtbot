@@ -38,3 +38,35 @@ test('ready queue aborts blocked producers and drains retained values', async ()
   queue.producerDone()
   assert.equal(await queue.take(controller.signal), null)
 })
+
+test('fresh downloads claim ready queue capacity and reach workers before background work', async () => {
+  const queue = new IngestReadyQueue<string>(1, 2, 1, 100, 50)
+  const signal = new AbortController().signal
+  await queue.enqueue('archive-1', 40, signal)
+  await queue.enqueue('archive-2', 40, signal)
+  const archive = queue.enqueue('archive-3', 40, signal)
+  const fresh = queue.enqueue('fresh', 40, signal, true)
+
+  assert.equal(await queue.take(signal), 'archive-1')
+  assert.equal(await fresh, true)
+  assert.equal(await queue.take(signal), 'fresh')
+  assert.equal(await archive, true)
+  assert.equal(await queue.take(signal), 'archive-2')
+  assert.equal(await queue.take(signal), 'archive-3')
+})
+
+test('smaller archive downloads leave capacity for a waiting fresh download', async () => {
+  const queue = new IngestReadyQueue<string>(2, 3, 1, 100, 50)
+  const signal = new AbortController().signal
+  await queue.enqueue('archive-1', 40, signal)
+  await queue.enqueue('archive-2', 40, signal)
+  const archive = queue.enqueue('archive-3', 35, signal)
+  const fresh = queue.enqueue('fresh', 80, signal, true)
+
+  assert.equal(await queue.take(signal), 'archive-1')
+  assert.equal(await queue.take(signal), 'archive-2')
+  assert.equal(await queue.take(signal), 'fresh')
+  assert.equal(await fresh, true)
+  assert.equal(await archive, true)
+  assert.equal(await queue.take(signal), 'archive-3')
+})

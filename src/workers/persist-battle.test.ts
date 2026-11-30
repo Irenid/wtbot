@@ -5,7 +5,7 @@ import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
 import { gzipSync } from 'node:zlib'
-import { closeDb, initDb, savePlayerStatBoard, type BattleInput } from '../db/index.js'
+import { closeDb, getBattleIngestState, getPendingBattleItems, initDb, markBattleIngest, saveItems, savePlayerStatBoard, type BattleInput } from '../db/index.js'
 import { closeWorkerPool, runWorkerTask, transferableBuffer } from './pool.js'
 
 test('persist-ingested-battle writes battle and ingest state outside the main connection', async () => {
@@ -16,7 +16,6 @@ test('persist-ingested-battle writes battle and ingest state outside the main co
   try {
     initDb(dbPath, { allowCreate: true })
     savePlayerStatBoard('worker-guild', 'worker-channel', 'worker-message-1', 'a'.repeat(64))
-    closeDb()
 
     const compressed = gzipSync(Buffer.from('{"events":[]}'))
     const expectedBlob = Buffer.from(compressed)
@@ -41,19 +40,44 @@ test('persist-ingested-battle writes battle and ingest state outside the main co
       chat: [],
       eventsBlob,
     }
+    const oldListing = { url: 'https://cdn.warthunder.com/replays/', partsCount: 0 }
+    const currentListing = { ...oldListing, partsCount: 1 }
+    saveItems('wt-replays', [{ externalId: battle.sessionId, title: 'Old listing', data: oldListing }])
+    markBattleIngest(battle.sessionId, 'download_error', 'Previous timeout')
+    saveItems('wt-replays', [{ externalId: battle.sessionId, title: 'Current listing', data: currentListing }])
 
-    const timing = await runWorkerTask(
-      {
-        kind: 'persist-ingested-battle',
-        input: { dbPath, sessionId: battle.sessionId, battle },
-      },
-      { priority: 'normal', transferList: [eventsBlob] },
-    )
+    const staleBlob = transferableBuffer(Buffer.from(expectedBlob))
+    const stale = await runWorkerTask({
+      kind: 'persist-ingested-battle',
+      input: { dbPath, sessionId: battle.sessionId, battle: { ...battle, eventsBlob: staleBlob }, listing: oldListing },
+    }, { priority: 'normal', transferList: [staleBlob] })
+    assert.equal(stale.committedAtMs, null)
+    assert.equal(getBattleIngestState(battle.sessionId), null)
+    assert.deepEqual(getPendingBattleItems(3, 1)[0]?.data, currentListing)
+    closeDb()
+
+    await runWorkerTask({ kind: 'checkpoint-ingest-database', input: { dbPath } })
+    const contender = new DatabaseSync(dbPath)
+    contender.exec('BEGIN IMMEDIATE')
+    const release = setTimeout(() => contender.exec('ROLLBACK'), 5_500)
+    let timing
+    try {
+      timing = await runWorkerTask(
+        {
+          kind: 'persist-ingested-battle',
+          input: { dbPath, sessionId: battle.sessionId, battle, listing: currentListing },
+        },
+        { priority: 'normal', transferList: [eventsBlob] },
+      )
+    } finally {
+      clearTimeout(release)
+      contender.close()
+    }
     assert.ok(timing.sqliteMs >= 0)
-    assert.ok(timing.transactionMs >= 0)
+    assert.ok(timing.transactionMs >= 5_000, 'the same write task retries after the first busy timeout')
     assert.ok(timing.checkpointMs >= 0)
     assert.equal(timing.checkpointed, false)
-    assert.ok(timing.committedAtMs > 0)
+    assert.ok(timing.committedAtMs !== null && timing.committedAtMs > 0)
 
     const checkpoint = await runWorkerTask(
       {

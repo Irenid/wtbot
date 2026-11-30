@@ -623,6 +623,8 @@ export class CpuWorkerPool {
       const err = new Error(message.response.error.message)
       err.name = message.response.error.name
       if (message.response.error.stack) err.stack = message.response.error.stack
+      if (message.response.error.errcode !== undefined) Object.assign(err, { errcode: message.response.error.errcode })
+      if (message.response.error.replayPartNumber !== undefined) Object.assign(err, { partNumber: message.response.error.replayPartNumber })
       this.settle(job, err)
     }
     if (slot.renderJobsCompleted >= MAX_RENDER_JOBS_PER_WORKER) {

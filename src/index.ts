@@ -428,7 +428,6 @@ async function startServices(): Promise<void> {
       config.workerResources.ingestConcurrency,
       config.dbPath,
       config.ingestAdaptiveAdmissionEnabled,
-      config.ingestPipelineEnabled,
     )
     startPsrPageReader()
   } else {

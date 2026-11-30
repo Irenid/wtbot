@@ -1,12 +1,14 @@
 interface ReadyQueueEntry<T> {
   value: T
   bytes: number
+  live: boolean
 }
 
 export class IngestReadyQueue<T> {
   private readonly items: ReadyQueueEntry<T>[] = []
   private readonly itemWaiters = new Set<() => void>()
   private readonly capacityWaiters = new Set<() => void>()
+  private waitingLive = 0
   private queuedBytes = 0
   private producersRemaining: number
 
@@ -20,16 +22,31 @@ export class IngestReadyQueue<T> {
     this.producersRemaining = producers
   }
 
-  async enqueue(value: T, bytes: number, signal: AbortSignal): Promise<boolean> {
+  get backpressured(): boolean {
+    return this.items.length >= this.highCount
+      || this.queuedBytes >= this.highBytes
+      || this.capacityWaiters.size > 0
+  }
+
+  async enqueue(value: T, bytes: number, signal: AbortSignal, live = false): Promise<boolean> {
     const normalizedBytes = Math.max(0, Math.floor(bytes))
-    while (!signal.aborted && this.isFull(normalizedBytes)) {
-      await waitForWake(this.capacityWaiters, signal)
+    if (live) this.waitingLive++
+    try {
+      // Let capacity accumulate for a live replay even if smaller archive replays already fit.
+      while (!signal.aborted && (this.isFull(normalizedBytes) || (!live && this.waitingLive > 0))) {
+        await waitForWake(this.capacityWaiters, signal)
+      }
+      if (signal.aborted) return false
+      const entry = { value, bytes: normalizedBytes, live }
+      const firstBackground = live ? this.items.findIndex((item) => !item.live) : -1
+      if (firstBackground < 0) this.items.push(entry)
+      else this.items.splice(firstBackground, 0, entry)
+      this.queuedBytes += normalizedBytes
+      wake(this.itemWaiters)
+      return true
+    } finally {
+      if (live && --this.waitingLive === 0) wake(this.capacityWaiters)
     }
-    if (signal.aborted) return false
-    this.items.push({ value, bytes: normalizedBytes })
-    this.queuedBytes += normalizedBytes
-    wake(this.itemWaiters)
-    return true
   }
 
   async take(signal: AbortSignal): Promise<T | null> {

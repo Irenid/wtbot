@@ -275,9 +275,9 @@ export interface WorkerTaskMap {
     output: ParsedBattleResult
   }
   'persist-ingested-battle': {
-    input: { dbPath: string; sessionId: string; battle: WireBattleInput }
+    input: { dbPath: string; sessionId: string; battle: WireBattleInput; listing?: Record<string, unknown> }
     output: {
-      committedAtMs: number
+      committedAtMs: number | null
       sqliteMs: number
       transactionMs: number
       checkpointMs: number
@@ -513,6 +513,8 @@ export interface SerializedWorkerError {
   name: string
   message: string
   stack?: string | undefined
+  errcode?: number | undefined
+  replayPartNumber?: number | undefined
 }
 
 export interface WorkerTransportTiming {

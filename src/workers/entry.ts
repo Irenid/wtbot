@@ -1,7 +1,9 @@
 import { existsSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import type { DatabaseSync } from 'node:sqlite'
+import { setTimeout as wait } from 'node:timers/promises'
 import { parentPort } from 'node:worker_threads'
+import { isSqliteWriteContention } from '../db/sqlite-errors.js'
 import { formatBattleChat } from '../wrpl/battle-chat.js'
 import { battleEventRows, decodeEventsBlob, decodeEventsBlobProfiled, parseBattleParts, summarizeEvents } from '../wrpl/battle-transform.js'
 import { decodeEventsPayload, encodeEventsJson, isColumnarEventsBlob, isZstdEventsBlob } from '../wrpl/events-codec.js'
@@ -9,6 +11,7 @@ import { fadeCutEdges } from '../wrpl/unit-icon-edges.js'
 import { repairStoredEvents, type EventsRepairCounts } from '../wrpl/events-repair.js'
 import { botSlotOwners, creditBotSlots, derivePlayerEventFacts } from '../wrpl/player-events.js'
 import type { ReplayEvents } from '../wrpl/replay-events.js'
+import { InvalidReplayPartError } from '../wrpl/replay-part-integrity.js'
 import { heatmapSelection, isBattleHeatmapKind } from '../wrpl/battle-media-kind.js'
 import { applyRealNames, fakeNamesFromItem, parseReplayResults, parseWrplHeader } from '../wrpl/replay.js'
 import { buildBattleLogSvg } from '../wrpl/render-battle-log.js'
@@ -403,24 +406,37 @@ async function persistIngestedBattle(
   ])
   const { database, checkpoint, checkpointSchedule } = databaseState
   const transactionStarted = performance.now()
-  saveIngestedBattle(
-    database,
-    { ...input.battle, eventsBlob: Buffer.from(input.battle.eventsBlob) },
-    input.sessionId,
-  )
+  const battle = { ...input.battle, eventsBlob: Buffer.from(input.battle.eventsBlob) }
+  let committedAtMs: number | null = null
+  for (let attempt = 1; ; attempt++) {
+    try {
+      if (saveIngestedBattle(database, battle, input.sessionId, input.listing)) committedAtMs = Date.now()
+      break
+    } catch (error) {
+      if (!isSqliteWriteContention(error) || attempt === 3) throw error
+      // A contending writer may outlast SQLite's busy timeout. Keep the parsed data in this worker.
+      await wait(attempt * 100)
+    }
+  }
   const transactionMs = performance.now() - transactionStarted
   let checkpointMs = 0
   let checkpointed = false
-  if (checkpointSchedule.recordCommit()) {
+  if (committedAtMs !== null && checkpointSchedule.recordCommit()) {
     const checkpointStarted = performance.now()
-    checkpoint.get()
-    checkpointMs = performance.now() - checkpointStarted
-    checkpointed = true
-    checkpointSchedule.markCheckpoint()
+    try {
+      checkpoint.get()
+      checkpointed = true
+      checkpointSchedule.markCheckpoint()
+    } catch (error) {
+      // The battle transaction is already committed. Retrying the checkpoint is safe.
+      console.warn(`[ingest] WAL checkpoint failed: ${error instanceof Error ? error.message : String(error)}`)
+    } finally {
+      checkpointMs = performance.now() - checkpointStarted
+    }
   }
   return {
     value: {
-      committedAtMs: Date.now(),
+      committedAtMs,
       sqliteMs: performance.now() - started,
       transactionMs,
       checkpointMs,
@@ -1637,7 +1653,13 @@ async function execute(task: AnyWorkerTask): Promise<{ value: unknown; transfer:
 }
 
 function serializeError(error: unknown): SerializedWorkerError {
-  if (error instanceof Error) return { name: error.name, message: error.message, stack: error.stack }
+  if (error instanceof Error) {
+    return {
+      name: error.name, message: error.message, stack: error.stack,
+      errcode: 'errcode' in error && typeof error.errcode === 'number' ? error.errcode : undefined,
+      replayPartNumber: error instanceof InvalidReplayPartError ? error.partNumber : undefined,
+    }
+  }
   return { name: 'Error', message: String(error) }
 }
 

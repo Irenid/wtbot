@@ -3,17 +3,25 @@ import { emitBattleLifecycle, subscribeBattleLifecycle } from '../battle-lifecyc
 import {
   BATTLE_INGEST_MAX_ATTEMPTS,
   getIngestStats,
+  getPendingBattleDiscoveries,
   getPendingBattleItems,
-  markBattleIngest,
+  hasBattle,
+  markBattleIngestForItem,
+  queueGroundTrackRepairs,
   type PendingBattleItem,
+  type PendingBattleOrder,
 } from '../db/index.js'
+import { isSqliteWriteContention } from '../db/sqlite-errors.js'
+import { MAX_INGEST_CONCURRENCY } from '../runtime-options.js'
 import {
-  loadBattleData,
   parsePreparedBattleData,
   prepareBattleData,
   type BattleLoadPhaseEvent,
+  type BattleLoadTiming,
+  type LoadedBattle,
   type PreparedBattleData,
 } from './battle-data.js'
+import { refreshEcsHashesJson } from './ecs.js'
 import {
   isWorkerExecutionTimeout,
   isWorkerPoolSchedulingError,
@@ -22,7 +30,14 @@ import {
 } from '../workers/pool.js'
 import { ExecTimeoutBudget } from '../workers/exec-timeout-budget.js'
 import { dropBattleArtifacts } from './battle-media.js'
-import { dropReplayCache, replayFetchAdmissionSnapshot } from './replay-cache.js'
+import {
+  dropReplayCache,
+  invalidateReplayPart,
+  ReplayPartRequestError,
+  replayCdnNotBefore,
+  replayFetchAdmissionSnapshot,
+  replayFetchSlotIdle,
+} from './replay-cache.js'
 import {
   ReplayPartsFetchError,
   isReplayByteBudgetSchedulingError,
@@ -31,14 +46,14 @@ import {
 import {
   fakeNamesFromItem,
   listedUserIdsFromItem,
+  planReplayPartDownloads,
   realNamesFromItem,
   resolveReplayPartUrls,
-  withUnlistedReplayParts,
 } from './replay.js'
 import {
+  IngestWindow,
   ReplayPartWaitList,
   hasFinalReplayResults,
-  shouldContinueIngestImmediately,
   type IngestOutcome,
 } from './ingest-scheduler.js'
 import {
@@ -68,14 +83,14 @@ import { IngestReadyQueue } from './ingest-ready-queue.js'
  * первыми: их части точно ещё живы на CDN.
  */
 
-/** Две волны поддерживают рассчитанную загрузку CPU без вечного захвата backlog. */
-const BATCH_MULTIPLIER = 2
-/** Как часто просыпаться */
-const TICK_MS = 20_000
-/** Сколько раз повторять разбор боя при временных ошибках, прежде чем сдаться */
+const STAGED_INITIAL_DOWNLOADERS = 4
+/** Cadence for queued work and replays waiting for a CDN upload. */
+const TICK_MS = 10_000
+/** Attempt limit for errors outside the replay download retry path. */
 export const INGEST_MAX_ATTEMPTS = BATTLE_INGEST_MAX_ATTEMPTS
 /** Минимальный интервал между стартами загрузки разных боёв — вежливость к CDN. */
 const PAUSE_MS = 500
+const LIVE_REPLAY_MAX_AGE_MS = 10 * 60_000
 const TELEMETRY_LOG_MS = 60_000
 const READY_QUEUE_HIGH_COUNT = 4
 const READY_QUEUE_LOW_COUNT = 2
@@ -91,33 +106,18 @@ const parseExecTimeouts = new ExecTimeoutBudget(PARSE_EXEC_TIMEOUTS_BEFORE_ERROR
 /** Свежие бои, чьи части ещё не выложены на CDN (см. ReplayPartWaitList). */
 const partWaitList = new ReplayPartWaitList()
 
-const sleep = (ms: number, signal: AbortSignal): Promise<void> => new Promise((resolve) => {
-  if (signal.aborted) {
-    resolve()
-    return
-  }
-  const done = (): void => {
-    clearTimeout(timer)
-    signal.removeEventListener('abort', done)
-    resolve()
-  }
-  const timer = setTimeout(done, ms)
-  signal.addEventListener('abort', done, { once: true })
-})
-
 let timer: NodeJS.Timeout | null = null
-let busy = false
 let stopping = false
 let activeTick: Promise<void> | null = null
 let currentAbort: AbortController | null = null
 let ingestConcurrency = 1
 let ingestDbPath: string | null = null
-let stagedPipelineEnabled = true
-/** Логируем размер бэклога один раз, чтобы не спамить в консоль каждый тик */
-let backlogLogged = false
 let lastTelemetryLogAtMs = 0
-let wakeRequested = false
-let ingestSweep = 0
+let activeWindow: {
+  downloads: IngestWindow<PendingBattleItem>
+  ready: IngestReadyQueue<ReadyIngest>
+  refillAfterCommit: boolean
+} | null = null
 const ingestTelemetry = new IngestTelemetryAccumulator()
 let admission: IngestAdmissionController | null = null
 let unsubscribeLifecycle: (() => void) | null = null
@@ -126,6 +126,7 @@ let unsubscribeLifecycle: (() => void) | null = null
  * task в полёте, а сам fsync/checkpoint выполняет CPU worker вне event loop.
  */
 let sqliteCommitTail: Promise<void> = Promise.resolve()
+let sqliteCommitActive = false
 
 async function runSerializedSqliteCommit<T>(work: () => T | Promise<T>): Promise<T> {
   const previous = sqliteCommitTail
@@ -136,16 +137,16 @@ async function runSerializedSqliteCommit<T>(work: () => T | Promise<T>): Promise
   try {
     await previous
     await new Promise<void>((resolve) => setImmediate(resolve))
+    sqliteCommitActive = true
     return await work()
   } finally {
+    sqliteCommitActive = false
     release()
+    if (activeWindow?.refillAfterCommit) {
+      activeWindow.refillAfterCommit = false
+      activeWindow.downloads.refresh()
+    }
   }
-}
-
-/** HTTP 404/410 от CDN: части ещё не выложены (свежий бой) или уже ушли */
-function isMissingReplayPart(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err)
-  return /HTTP (404|410)\b/.test(msg)
 }
 
 /** The parse found a results-BLK in no part (parseBattleParts): the replay is not fully uploaded yet. */
@@ -170,17 +171,13 @@ function listedDurationSec(item: PendingBattleItem): number | null {
     : null
 }
 
-/** Бой, найденный меньше 10 минут назад, качается вне очереди: его ждёт анонс. */
-function replayFetchPriority(item: PendingBattleItem): 'live' | 'background' {
-  return Date.now() - item.firstSeenAt * 1_000 < 10 * 60_000 ? 'live' : 'background'
+/** Catch-up can discover an old replay today. Only recent battles get live CDN priority. */
+function replayFetchPriority(item: PendingBattleItem, now = Date.now()): 'live' | 'background' {
+  const seen = item.firstSeenAt * 1_000
+  return now - Math.min(seen, battleEndMs(item) ?? seen) < LIVE_REPLAY_MAX_AGE_MS ? 'live' : 'background'
 }
 
-/**
- * Свежий бой ждёт повтора в памяти, попытка не расходуется: 404/410 части —
- * она ещё не выложена на CDN; нет итогов боя — реплей ещё не дописан, и его
- * хвост найдёт withUnlistedReplayParts при повторе. Бой старше окна выкладки
- * помечается expired — повторять бесполезно.
- */
+/** Missing parts or results wait for the upload window without spending an attempt. */
 function deferOrExpire(
   item: PendingBattleItem,
   message: string,
@@ -189,25 +186,52 @@ function deferOrExpire(
   const delayMs = partWaitList.defer(item.externalId, battleEndMs(item), item.firstSeenAt * 1_000, Date.now())
   if (delayMs !== null) {
     console.warn(
-      `[ingest] бой ${item.externalId}: ` +
-        `${reason === 'incomplete' ? 'реплей ещё не дописан' : 'часть ещё не выложена на CDN'} (${message}); ` +
-        `повтор через ${Math.round(delayMs / 1_000)} с`,
+      `[ingest] Battle ${item.externalId}: ` +
+        `${reason === 'incomplete' ? 'replay upload incomplete' : 'CDN part unavailable'} (${message}); ` +
+        `retry in ${Math.round(delayMs / 1_000)} s`,
     )
     return 'deferred'
   }
-  markBattleIngest(item.externalId, 'expired', message)
+  if (!markBattleIngestForItem(item, 'expired', message)) return 'deferred'
   console.warn(
-    `[ingest] бой ${item.externalId}: ` +
-      `${reason === 'incomplete' ? 'реплей так и не дописан' : 'части ушли с CDN'} — пропускаю`,
+    `[ingest] Battle ${item.externalId}: ` +
+      `${reason === 'incomplete' ? 'replay is still incomplete after the upload window' : 'CDN part unavailable after the upload window'}`,
   )
   return 'expired'
 }
+
+function handleReplayRequestFailure(item: PendingBattleItem, error: unknown): IngestOutcome | null {
+  const cause = error instanceof ReplayPartsFetchError ? error.originalError : error
+  if (!(cause instanceof ReplayPartRequestError)) return null
+  const { status, message } = cause
+  if (status === 404 || status === 410) return deferOrExpire(item, message)
+  if (status === null || status === 408 || status === 429 || (status >= 500 && status < 600)) {
+    if (!markBattleIngestForItem(item, 'download_error', message)) return 'deferred'
+    console.warn(`[ingest] battle ${item.externalId}: ${message}. Download retry scheduled.`)
+    return 'error'
+  }
+  return null
+}
+
+function deferForEcsDictionary(item: PendingBattleItem, error: Error): 'error' | 'deferred' {
+  if (!markBattleIngestForItem(item, 'download_error', error.message)) return 'deferred'
+  console.warn(`[ingest] Battle ${item.externalId} is waiting for usable ECS component hashes`)
+  return 'error'
+}
+
+interface PreparedIngest {
+  prepared: PreparedBattleData
+  tailProbeError?: ReplayPartRequestError
+  listedOnly?: boolean
+}
+
+type ReadyIngest = PreparedIngest & { item: PendingBattleItem; telemetry: IngestBattleTelemetry }
 
 async function ingestOne(
   item: PendingBattleItem,
   signal: AbortSignal,
   telemetry: IngestBattleTelemetry,
-  prepared: PreparedBattleData | undefined = undefined,
+  input: PreparedIngest | undefined = undefined,
 ): Promise<IngestOutcome> {
   let outcome: IngestOutcome = 'error'
   let terminalAtMs: number | undefined
@@ -222,16 +246,17 @@ async function ingestOne(
   }
   const { urls: parts, problem: partsProblem } = resolveReplayPartUrls(data)
   if (parts.length === 0) {
-    markBattleIngest(item.externalId, 'no_parts', partsProblem ?? 'нет ссылок на части реплея')
-    outcome = 'no_parts'
+    outcome = markBattleIngestForItem(item, 'no_parts', partsProblem ?? 'No replay part links') ? 'no_parts' : 'deferred'
     telemetry.finish(outcome)
     return outcome
   }
 
-  // true, пока ошибка может прийти из разбора (parse-battle), а не из записи в SQLite.
+  // Distinguish a parse failure from a failed SQLite write.
   let parsing = true
+  let ecsHashesUsed: string | undefined
+  let tailProbeError = input?.tailProbeError
   try {
-    if (!prepared) telemetry.startDownload()
+    if (!input) telemetry.startDownload()
     const onPhase = (event: BattleLoadPhaseEvent): void => {
       if (event.phase === 'replay-ready') {
         telemetry.replayReady(event.replay, event.atMs)
@@ -241,57 +266,63 @@ async function ingestOne(
         telemetry.parseFinished(event.worker, event.atMs)
       }
     }
-    const loaded = prepared
-      ? await parsePreparedBattleData(
-          prepared,
-          realNamesFromItem(data),
-          {
-            missionName: data.missionName,
-            gameMode: data.gameMode,
-            gameVersion: data.gameVersion,
-            listedUserIds: listedUserIdsFromItem(data),
-            fakeNames: fakeNamesFromItem(data),
-          },
-          'background',
-          signal,
-          undefined,
-          onPhase,
-        )
-      : await loadBattleData(
-          await withUnlistedReplayParts(parts, { signal, priority: 'background' }),
-          realNamesFromItem(data),
-          {
-            missionName: data.missionName,
-            gameMode: data.gameMode,
-            gameVersion: data.gameVersion,
-            listedUserIds: listedUserIdsFromItem(data),
-            fakeNames: fakeNamesFromItem(data),
-          },
-          'background',
-          signal,
-          undefined,
-          onPhase,
-        )
+    let prepared = input?.prepared
+    const priority = replayFetchPriority(item)
+    if (!prepared) {
+      const plan = await planReplayPartDownloads(parts, { signal, priority })
+      tailProbeError = plan.tailProbeError
+      prepared = await prepareBattleData(plan.urls, signal, onPhase, priority)
+    }
+    const realNames = realNamesFromItem(data)
+    const meta = {
+      missionName: data.missionName,
+      gameMode: data.gameMode,
+      gameVersion: data.gameVersion,
+      listedUserIds: listedUserIdsFromItem(data),
+      fakeNames: fakeNamesFromItem(data),
+    }
+    const parse = (replay: PreparedBattleData): Promise<LoadedBattle> => {
+      ecsHashesUsed = replay.ecsHashesJson
+      return parsePreparedBattleData(replay, realNames, meta, 'background', signal, undefined, onPhase)
+    }
+    const listedSec = listedDurationSec(item)
+    const isFinal = (battle: LoadedBattle): boolean => (
+      hasFinalReplayResults(battle.results, listedSec, battle.summary.finalPacket === true)
+    )
+    let loaded = await parse(prepared).catch((error: unknown) => {
+      if (input?.listedOnly && isIncompleteReplayParse(error)) return null
+      throw error
+    })
+    if (input?.listedOnly && (loaded === null || !isFinal(loaded))) {
+      const plan = await planReplayPartDownloads(parts, { signal, priority, retryRateLimited: false })
+      tailProbeError = plan.tailProbeError
+      if (plan.urls.length > parts.length) {
+        telemetry.startDownload()
+        loaded = await parse(await prepareBattleData(plan.urls, signal, onPhase, priority, { retryRateLimited: false }))
+      }
+    }
     parsing = false
     parseExecTimeouts.clear(item.externalId)
     if (signal.aborted) {
       outcome = 'cancelled'
       return outcome
     }
-    // С промежуточными итогами длительность и победитель обрезаны: такой бой
-    // не записываем, а ждём остальные части.
-    const listedSec = listedDurationSec(item)
-    if (!hasFinalReplayResults(loaded.results, listedSec)) {
-      outcome = deferOrExpire(
-        item,
-        `в частях реплея только промежуточные итоги боя (${Math.round(loaded.results.timePlayed)} с` +
-          `${listedSec === null ? '' : ` из ${listedSec} с по записи`})`,
-        'incomplete',
+    if (loaded && loaded.battle.sessionId !== item.externalId) {
+      throw new Error('The downloaded replay belongs to a different session')
+    }
+    // Wait for the results from the final packet segment before committing and removing the cache.
+    if (!loaded || !isFinal(loaded)) {
+      const message = loaded
+        ? `Only intermediate results are available (${Math.round(loaded.results.timePlayed)} s`
+          + `${listedSec === null ? '' : ` of ${listedSec} s listed`})`
+        : 'No replay part holds a results-BLK'
+      outcome = handleReplayRequestFailure(item, tailProbeError) ?? deferOrExpire(
+        item, message, 'incomplete',
       )
       return outcome
     }
     const dbPath = ingestDbPath
-    if (!dbPath) throw new Error('не задан путь SQLite для ingest worker')
+    if (!dbPath) throw new Error('Missing SQLite path for ingest')
     const sqliteQueuedAt = performance.now()
     const eventsBlob = transferableBuffer(loaded.battle.eventsBlob)
     telemetry.persistQueued(eventsBlob.byteLength)
@@ -304,6 +335,7 @@ async function ingestOne(
           input: {
             dbPath,
             sessionId: item.externalId,
+              listing: data,
             battle: { ...loaded.battle, eventsBlob },
           },
         },
@@ -319,26 +351,31 @@ async function ingestOne(
       return outcome
     }
     const { committedAtMs, sqliteMs, transactionMs, checkpointMs } = persisted
+    if (committedAtMs === null) {
+      outcome = 'deferred'
+      return outcome
+    }
     terminalAtMs = committedAtMs
     telemetry.persistFinished(committedAtMs, sqliteMs)
     const sqliteQueueMs = Math.max(0, performance.now() - sqliteQueuedAt - sqliteMs)
     telemetry.persistTiming(sqliteQueueMs, transactionMs, checkpointMs)
     admission?.observePersist(sqliteQueueMs)
-    // До события committed: анонс и сайт после него должны строить media по
-    // новым строкам, а не отдать кэш прежнего разбора этой же сессии.
-    await dropBattleArtifacts(loaded.header.sessionIdHex).catch((error: unknown) => {
+    // Invalidate stale media before announcing the new rows.
+    try {
+      await dropBattleArtifacts(loaded.header.sessionIdHex, true)
+    } catch (error) {
       console.warn(
-        `[ingest] бой ${item.externalId}: не удалось очистить кэш media: ` +
+        `[ingest] Battle ${item.externalId}: Could not invalidate cached media: ` +
           `${error instanceof Error ? error.message : String(error)}`,
       )
-    })
+    }
     emitBattleLifecycle({ kind: 'committed', sessionId: item.externalId })
     await dropReplayCache(loaded.header.sessionIdHex)
     const events = loaded.summary
     console.log(
-      `[ingest] бой ${item.externalId} (${item.title.trim()}): ` +
-        `игроков ${loaded.results.players.length}, убийств ${events.kills}, ` +
-        `победитель ${events.teamWon > 0 ? `команда ${events.teamWon}` : '?'}`,
+      `[ingest] Battle ${item.externalId} (${item.title.trim()}): ` +
+        `players ${loaded.results.players.length}, kills ${events.kills}, ` +
+        `winner ${events.teamWon > 0 ? `team ${events.teamWon}` : '?'}`,
     )
     logIngestTiming(
       item,
@@ -361,47 +398,73 @@ async function ingestOne(
       return outcome
     }
     const message = err instanceof Error ? err.message : String(err)
+    if (!parsing && isSqliteWriteContention(err)) {
+      console.warn('[ingest] SQLite writer is busy; persistence deferred')
+      outcome = 'deferred'
+      return outcome
+    }
     if (isReplayByteBudgetSchedulingError(err)) {
-      console.warn(`[ingest] бой ${item.externalId}: memory budget занят (${message}); попытка не расходуется`)
+      console.warn(`[ingest] Battle ${item.externalId}: Deferred at the replay memory limit (${message})`)
       outcome = 'deferred'
       return outcome
     }
     if (parsing && isWorkerExecutionTimeout(err)) {
       if (parseExecTimeouts.register(item.externalId)) {
-        markBattleIngest(
-          item.externalId,
+        const recorded = markBattleIngestForItem(
+          item,
           'error',
-          `${message} (разбор ${PARSE_EXEC_TIMEOUTS_BEFORE_ERROR} раза подряд не уложился в таймаут)`,
+          `${message} (${PARSE_EXEC_TIMEOUTS_BEFORE_ERROR} consecutive parse timeouts)`,
         )
-        console.warn(
-          `[ingest] бой ${item.externalId}: разбор ${PARSE_EXEC_TIMEOUTS_BEFORE_ERROR} раза подряд превысил таймаут — считаю попыткой`,
-        )
-        outcome = 'error'
+        if (recorded) console.warn(`[ingest] Battle ${item.externalId}: ${PARSE_EXEC_TIMEOUTS_BEFORE_ERROR} consecutive parse timeouts counted as one attempt`)
+        outcome = recorded ? 'error' : 'deferred'
         return outcome
       }
       console.warn(
-        `[ingest] бой ${item.externalId}: таймаут разбора ` +
-          `${parseExecTimeouts.count(item.externalId)}/${PARSE_EXEC_TIMEOUTS_BEFORE_ERROR}; попытка не расходуется`,
+        `[ingest] Battle ${item.externalId}: Deferred after parse timeout ` +
+          `${parseExecTimeouts.count(item.externalId)}/${PARSE_EXEC_TIMEOUTS_BEFORE_ERROR}`,
       )
       outcome = 'deferred'
       return outcome
     }
     if (isWorkerPoolSchedulingError(err)) {
-      console.warn(`[ingest] бой ${item.externalId}: CPU scheduler занят (${message}); попытка не расходуется`)
+      console.warn(`[ingest] Battle ${item.externalId}: Deferred by the worker pool (${message})`)
       outcome = 'deferred'
       return outcome
     }
-    if (isMissingReplayPart(err)) {
-      outcome = deferOrExpire(item, message)
+    const requestOutcome = handleReplayRequestFailure(item, err)
+    if (requestOutcome !== null) {
+      outcome = requestOutcome
       return outcome
     }
     if (parsing && isIncompleteReplayParse(err)) {
-      outcome = deferOrExpire(item, message, 'incomplete')
+      outcome = handleReplayRequestFailure(item, tailProbeError) ?? deferOrExpire(item, message, 'incomplete')
       return outcome
     }
-    markBattleIngest(item.externalId, 'error', message)
-    console.warn(`[ingest] бой ${item.externalId}: ${message}`)
-    outcome = 'error'
+    if (parsing && err instanceof Error && err.name === 'EcsDictionaryError') {
+      // The next attempt can reuse the cached WRPL parts with the refreshed dictionary.
+      const refreshed = ecsHashesUsed === undefined ? undefined : await refreshEcsHashesJson().catch(() => undefined)
+      if (signal.aborted) {
+        outcome = 'cancelled'
+      } else if (refreshed !== undefined && refreshed !== ecsHashesUsed) {
+        wakeIngestWorker()
+        outcome = 'deferred'
+      } else {
+        outcome = deferForEcsDictionary(item, err)
+      }
+      return outcome
+    }
+    if (parsing && err instanceof Error && err.name === 'InvalidReplayPartError' && 'partNumber' in err
+      && typeof err.partNumber === 'number' && /^\d{1,20}$/.test(item.externalId)) {
+      const sessionHex = BigInt(item.externalId).toString(16).padStart(16, '0')
+      await invalidateReplayPart(sessionHex, err.partNumber).catch(() => undefined)
+      const recorded = markBattleIngestForItem(item, 'download_error', message)
+      if (recorded) console.warn(`[ingest] Invalid replay part ${err.partNumber} for battle ${item.externalId}; download retry scheduled`)
+      outcome = recorded ? 'error' : 'deferred'
+      return outcome
+    }
+    const recorded = markBattleIngestForItem(item, 'error', message)
+    if (recorded) console.warn(`[ingest] Battle ${item.externalId}: ${message}`)
+    outcome = recorded ? 'error' : 'deferred'
     return outcome
   } finally {
     telemetry.finish(outcome, terminalAtMs)
@@ -409,7 +472,7 @@ async function ingestOne(
 }
 
 type PreparedIngestResult =
-  | { prepared: PreparedBattleData }
+  | PreparedIngest
   | { outcome: IngestOutcome }
 
 async function prepareIngest(
@@ -424,17 +487,24 @@ async function prepareIngest(
   }
   const { urls: parts, problem: partsProblem } = resolveReplayPartUrls(data)
   if (parts.length === 0) {
-    markBattleIngest(item.externalId, 'no_parts', partsProblem ?? 'нет ссылок на части реплея')
-    telemetry.finish('no_parts')
-    return { outcome: 'no_parts' }
+    const outcome = markBattleIngestForItem(item, 'no_parts', partsProblem ?? 'No replay part links') ? 'no_parts' : 'deferred'
+    telemetry.finish(outcome)
+    return { outcome }
   }
   telemetry.startDownload()
   try {
     const priority = replayFetchPriority(item)
+    // Stored archive replays can prove finality without asking the CDN for a missing part.
+    const listedOnly = priority === 'background' && hasBattle(item.externalId)
+    const plan = listedOnly ? { urls: parts } : await planReplayPartDownloads(parts, {
+      signal, priority, retryRateLimited: false,
+    })
     return {
-      prepared: await prepareBattleData(await withUnlistedReplayParts(parts, { signal, priority }), signal, (event) => {
+      prepared: await prepareBattleData(plan.urls, signal, (event) => {
         if (event.phase === 'replay-ready') telemetry.replayReady(event.replay, event.atMs)
-      }, priority),
+      }, priority, { retryRateLimited: false, reusePartRedirect: listedOnly }),
+      listedOnly,
+      ...(plan.tailProbeError ? { tailProbeError: plan.tailProbeError } : {}),
     }
   } catch (err) {
     if (err instanceof ReplayPartsFetchError) {
@@ -450,84 +520,89 @@ async function prepareIngest(
       telemetry.finish('deferred')
       return { outcome: 'deferred' }
     }
-    if (isMissingReplayPart(err)) {
-      const outcome = deferOrExpire(item, message)
+    if (err instanceof Error && err.name === 'EcsDictionaryError') {
+      const outcome = deferForEcsDictionary(item, err)
       telemetry.finish(outcome)
       return { outcome }
     }
-    markBattleIngest(item.externalId, 'error', message)
-    telemetry.finish('error')
-    return { outcome: 'error' }
+    const requestOutcome = handleReplayRequestFailure(item, err)
+    const outcome = requestOutcome ?? (markBattleIngestForItem(item, 'error', message) ? 'error' : 'deferred')
+    telemetry.finish(outcome)
+    return { outcome }
   }
 }
 
-/**
- * Загружает независимые бои параллельно, но разносит старты CDN-запросов.
- * SQLite commit остаётся последовательным вне main thread, а тяжёлый WRPL-
- * разбор ограничивает общий CPU pool.
- */
-async function ingestBatch(
-  items: PendingBattleItem[],
-  concurrency: number,
-  signal: AbortSignal,
-): Promise<IngestOutcome[]> {
-  return stagedPipelineEnabled
-    ? ingestBatchStaged(items, concurrency, signal)
-    : ingestBatchLegacy(items, concurrency, signal)
+/** A failed runner releases its claims before another ingest sweep starts. */
+async function runIngestRunners(runners: Promise<void>[], controller: AbortController): Promise<void> {
+  const results = await Promise.allSettled(runners.map((runner) => runner.catch((error: unknown) => {
+    controller.abort()
+    throw error
+  })))
+  const failure = results.find((result) => result.status === 'rejected')
+  if (failure) throw failure.reason
 }
 
-async function ingestBatchStaged(
-  items: PendingBattleItem[],
-  concurrency: number,
-  signal: AbortSignal,
-): Promise<IngestOutcome[]> {
-  let nextIndex = 0
-  const producerCount = Math.min(concurrency, items.length)
-  const readyQueue = new IngestReadyQueue<{
-    index: number
-    item: PendingBattleItem
-    prepared: PreparedBattleData
-  }>(
-    producerCount,
+async function ingestRollingWindow(controller: AbortController): Promise<void> {
+  const { signal } = controller
+  const downloads = new IngestWindow<PendingBattleItem>({
+    concurrency: () => admission?.concurrency() ?? ingestConcurrency,
+    select: selectRollingBattles,
+    isLive: (item) => replayFetchPriority(item) === 'live',
+    cdnNotBefore: replayCdnNotBefore,
+    startSpacingMs: PAUSE_MS,
+    pollMs: TICK_MS,
+  })
+  const readyQueue = new IngestReadyQueue<ReadyIngest>(
+    ingestConcurrency,
     READY_QUEUE_HIGH_COUNT,
     READY_QUEUE_LOW_COUNT,
     READY_QUEUE_HIGH_BYTES,
     READY_QUEUE_LOW_BYTES,
   )
-  const wakeQueue = (): void => readyQueue.abortWaiters()
-  signal.addEventListener('abort', wakeQueue, { once: true })
-  let nextStartAt = Date.now()
-  const outcomes = new Array<IngestOutcome | undefined>(items.length)
-  const telemetry = items.map((item) => ingestTelemetry.beginBattle(item.firstSeenAt * 1_000))
-  const waitForStartSlot = async (): Promise<void> => {
-    const now = Date.now()
-    const startAt = Math.max(now, nextStartAt)
-    nextStartAt = startAt + PAUSE_MS
-    const delay = startAt - now
-    if (delay > 0) await sleep(delay, signal)
+  activeWindow = { downloads, ready: readyQueue, refillAfterCommit: false }
+  const wakeQueue = (): void => {
+    downloads.wake()
+    readyQueue.abortWaiters()
   }
+  signal.addEventListener('abort', wakeQueue, { once: true })
   const downloadRunner = async (): Promise<void> => {
     try {
-      while (!signal.aborted && !stopping) {
-        const index = nextIndex++
-        const item = items[index]
+      for (;;) {
+        const item = await downloads.take(signal)
         if (!item) return
-        await waitForStartSlot()
-        if (signal.aborted || stopping) return
-        const result = await prepareIngest(item, signal, telemetry[index]!)
-        if ('outcome' in result) {
-          outcomes[index] = result.outcome
-          continue
-        }
-        const queued = await readyQueue.enqueue(
-          { index, item, prepared: result.prepared },
-          result.prepared.inputBytes,
-          signal,
-        )
-        if (!queued) {
-          result.prepared.release()
-          outcomes[index] = 'cancelled'
-          telemetry[index]!.finish('cancelled')
+        const telemetry = ingestTelemetry.beginBattle(item.firstSeenAt * 1_000)
+        let outcome: IngestOutcome | undefined = 'cancelled'
+        try {
+          if (signal.aborted) {
+            telemetry.finish(outcome)
+            return
+          }
+          const result = await prepareIngest(item, signal, telemetry)
+          if ('outcome' in result) {
+            outcome = result.outcome
+            continue
+          }
+          let queued = false
+          try {
+            queued = await readyQueue.enqueue(
+              { item, telemetry, ...result },
+              result.prepared.inputBytes,
+              signal,
+              replayFetchPriority(item) === 'live',
+            )
+            if (queued) outcome = undefined
+          } finally {
+            if (!queued) {
+              result.prepared.release()
+              telemetry.finish('cancelled')
+            }
+          }
+        } catch (error) {
+          outcome = 'error'
+          telemetry.finish(outcome)
+          throw error
+        } finally {
+          downloads.downloadFinished(item.externalId, outcome)
         }
       }
     } finally {
@@ -535,70 +610,41 @@ async function ingestBatchStaged(
     }
   }
   const parseRunner = async (): Promise<void> => {
-    while (!signal.aborted && !stopping) {
+    while (!signal.aborted) {
       const next = await readyQueue.take(signal)
       if (!next) return
-      outcomes[next.index] = await ingestOne(next.item, signal, telemetry[next.index]!, next.prepared)
+      let outcome: IngestOutcome = 'cancelled'
+      try {
+        if (signal.aborted) {
+          next.prepared.release()
+          next.telemetry.finish(outcome)
+          return
+        }
+        outcome = await ingestOne(next.item, signal, next.telemetry, next)
+      } finally {
+        downloads.complete(next.item.externalId, outcome)
+      }
     }
   }
-  const consumerCount = Math.min(Math.max(1, Math.min(concurrency, 4)), items.length)
   try {
-    await Promise.all([
-      ...Array.from({ length: producerCount }, () => downloadRunner()),
-      ...Array.from({ length: consumerCount }, () => parseRunner()),
-    ])
+    await runIngestRunners([
+      ...Array.from({ length: ingestConcurrency }, () => downloadRunner()),
+      ...Array.from({ length: Math.min(ingestConcurrency, 4) }, () => parseRunner()),
+    ], controller)
   } finally {
     signal.removeEventListener('abort', wakeQueue)
+    activeWindow = null
     for (const queued of readyQueue.drain()) {
       queued.prepared.release()
-      telemetry[queued.index]!.finish('cancelled')
-      outcomes[queued.index] = 'cancelled'
+      queued.telemetry.finish('cancelled')
+      downloads.complete(queued.item.externalId, 'cancelled')
     }
   }
-  for (let index = 0; index < outcomes.length; index += 1) {
-    if (outcomes[index] === undefined) telemetry[index]!.finish('cancelled')
-  }
-  return outcomes.filter((outcome): outcome is IngestOutcome => outcome !== undefined)
-}
-
-async function ingestBatchLegacy(
-  items: PendingBattleItem[],
-  concurrency: number,
-  signal: AbortSignal,
-): Promise<IngestOutcome[]> {
-  let nextIndex = 0
-  const outcomes = new Array<IngestOutcome | undefined>(items.length)
-  const telemetry = items.map((item) => ingestTelemetry.beginBattle(item.firstSeenAt * 1_000))
-  let nextStartAt = Date.now()
-  const waitForStartSlot = async (): Promise<void> => {
-    const now = Date.now()
-    const startAt = Math.max(now, nextStartAt)
-    nextStartAt = startAt + PAUSE_MS
-    const delay = startAt - now
-    if (delay > 0) await sleep(delay, signal)
-  }
-  const runner = async (): Promise<void> => {
-    while (!signal.aborted && !stopping) {
-      const index = nextIndex++
-      const item = items[index]
-      if (!item) return
-      await waitForStartSlot()
-      if (signal.aborted || stopping) return
-      outcomes[index] = await ingestOne(item, signal, telemetry[index]!)
-    }
-  }
-  await Promise.all(
-    Array.from({ length: Math.min(concurrency, items.length) }, () => runner()),
-  )
-  for (let index = 0; index < outcomes.length; index += 1) {
-    if (outcomes[index] === undefined) telemetry[index]!.finish('cancelled')
-  }
-  return outcomes.filter((outcome): outcome is IngestOutcome => outcome !== undefined)
 }
 
 function logIngestTiming(
   item: PendingBattleItem,
-  timing: Awaited<ReturnType<typeof loadBattleData>>['timing'],
+  timing: BattleLoadTiming,
   committedAtMs: number,
   sqliteQueueMs: number,
   sqliteMs: number,
@@ -665,24 +711,37 @@ function logIngestTelemetry(force = false): void {
   if (!force && now - lastTelemetryLogAtMs < TELEMETRY_LOG_MS) return
   const snapshot = ingestTelemetry.snapshot(now)
   const byteBudget = replayProcessByteBudgetSnapshot()
+  const fetchAdmission = replayFetchAdmissionSnapshot()
+  const tunnelCounts = fetchAdmission.tunnelRequestsStarted
+  const window = activeWindow?.downloads.snapshot()
   const admissionSnapshot = admission?.snapshot()
   const oldest = snapshot.backlog.oldestAgeMs ?? snapshot.backlog.oldestAgeLowerBoundMs
   const lowerBound = snapshot.backlog.oldestAgeMs === null ? '≥' : ''
   console.log(
-    `[ingest:metrics] ${snapshot.battlesPerMinute} боёв/мин, ` +
-      `очередь ${snapshot.backlog.pendingCount ?? '?'}, ` +
-      `выбрано ${snapshot.backlog.selectedCount}/${snapshot.backlog.selectionLimit}, ` +
+    `[ingest:metrics] ${snapshot.battlesPerMinute} battles/min, ` +
+      `pending ${snapshot.backlog.pendingCount ?? '?'}, ` +
+      `selected ${snapshot.backlog.selectedCount}/${snapshot.backlog.selectionLimit}, ` +
       `oldest ${lowerBound}${formatMs(oldest)}, ` +
       `active download/parse/persist ` +
       `${snapshot.stages.download.currentActive}/${snapshot.stages.parse.currentActive}/` +
       `${snapshot.stages.persist.currentActive}, ` +
       `persist queue ${snapshot.stages.persist.currentQueued}, ` +
       `memory ${(byteBudget.usedBytes / 1024 / 1024).toFixed(0)}/` +
-      `${(byteBudget.limitBytes / 1024 / 1024).toFixed(0)} МиБ ` +
+      `${(byteBudget.limitBytes / 1024 / 1024).toFixed(0)} MiB ` +
       `(wait ${byteBudget.queuedCount}), ` +
       `replay ${formatMiB(snapshot.replay.bytes)}, retry ${snapshot.replay.retries}, ` +
-      `429 ${snapshot.replay.status.rateLimited429}, 5xx ${snapshot.replay.status.server5xx}, ` +
+      `CDN attempts ${fetchAdmission.requestsStarted}` +
+      (tunnelCounts.length ? ` (tunnels ${tunnelCounts.join('/')})` : '') + `, ` +
+    (tunnelCounts.length
+      ? `route failures ${fetchAdmission.routeTransportFailures.join('/')}, route fallbacks ${fetchAdmission.routeFallbacks}, `
+        + `route 429 ${fetchAdmission.routeRateLimits.join('/')}, `
+      : '') +
+    `redirect hints ${fetchAdmission.redirectHintsUsed}/${fetchAdmission.redirectHintFallbacks} fallback, ` +
+      `429 ${fetchAdmission.rateLimitEvents}, ` +
+      `5xx ${snapshot.replay.status.server5xx}, ` +
+      `CDN interval ${formatMs(fetchAdmission.currentIntervalMs)}, cooldown ${formatMs(fetchAdmission.cooldownRemainingMs)}, ` +
       `TTFB p95 ${formatMs(snapshot.replay.ttfbMs.p95Ms ?? 0)}, ` +
+      (window ? `window ${window.buffered} buffered/${window.downloading} downloading/${window.claimed} claimed, ` : '') +
       `admission ${admissionSnapshot?.currentConcurrency ?? ingestConcurrency}/` +
       `${admissionSnapshot?.maxConcurrency ?? ingestConcurrency} ` +
       `(${admissionSnapshot?.reason ?? 'disabled'})`,
@@ -690,108 +749,126 @@ function logIngestTelemetry(force = false): void {
   lastTelemetryLogAtMs = now
 }
 
-async function tick(): Promise<boolean> {
-  if (busy || stopping) return false
-  busy = true
-  const controller = new AbortController()
-  currentAbort = controller
+function selectRollingBattles(limit: number, excluded: ReadonlySet<string>, retained: number): PendingBattleItem[] {
   try {
-    const concurrency = admission?.concurrency() ?? ingestConcurrency
-    const selectionLimit = concurrency * BATCH_MULTIPLIER
-    const stats = getIngestStats()
-    ingestSweep += 1
-    const order = ingestSweep % 8 === 0 ? 'oldest' : 'newest'
-    // Бои, ждущие выкладки частей на CDN, пропускаются до своего повтора;
-    // выборка берёт столько же строк сверх лимита, чтобы они не вытесняли очередь.
     const now = Date.now()
-    const pending = getPendingBattleItems(
-      INGEST_MAX_ATTEMPTS,
-      selectionLimit + partWaitList.waitingCount(now),
-      order,
-    )
-      .filter((item) => !partWaitList.isWaiting(item.externalId, now))
-      .slice(0, selectionLimit)
-    ingestTelemetry.recordSelection(
-      pending.map((item) => item.firstSeenAt),
-      selectionLimit,
-      Date.now(),
-      {
-        pendingCount: stats.pending,
-      },
-    )
-    if (pending.length === 0) return false
-
-    if (!backlogLogged) {
-      backlogLogged = true
-      if (stats.pending > 0) {
-        console.log(
-          `[ingest] в очереди на разбор: ${stats.pending} боёв ` +
-            `(уже разобрано ${stats.ingested})`,
-        )
-      }
+    const nowSec = Math.floor(now / 1_000)
+    const stats = getIngestStats(nowSec)
+    const archiveCapacity = limit + retained - stats.pending
+    let pendingCount = stats.pending
+    if (archiveCapacity > 0) {
+      // A main-thread archive transaction must not wait for our worker's write lock.
+      if (sqliteCommitActive && activeWindow) activeWindow.refillAfterCommit = true
+      else pendingCount += queueGroundTrackRepairs(archiveCapacity)
     }
-
-    const outcomes = await ingestBatch(pending, concurrency, controller.signal)
-    const snapshot = ingestTelemetry.snapshot()
-    const processBudget = replayProcessByteBudgetSnapshot()
-    admission?.observeReplay({
-      retries: snapshot.replay.retries,
-      rateLimited429: snapshot.replay.status.rateLimited429,
-      server5xx: snapshot.replay.status.server5xx,
-      processBudgetWaitMs: processBudget.waitMs.total,
-      processBudgetQueuedCount: processBudget.queuedCount,
-      processBudgetUsedBytes: processBudget.usedBytes,
-      processBudgetLimitBytes: processBudget.limitBytes,
-    })
-    logIngestTelemetry()
-    return shouldContinueIngestImmediately(
-      pending.length,
-      selectionLimit,
-      outcomes,
-      stopping || controller.signal.aborted,
+    if (pendingCount === 0) {
+      ingestTelemetry.recordSelection([], limit, now, { pendingCount })
+      return []
+    }
+    const skip = excluded.size + partWaitList.waitingCount(now)
+    const lookup = (count: number, order: PendingBattleOrder): PendingBattleItem[] => (
+      getPendingBattleItems(INGEST_MAX_ATTEMPTS, count + skip, order, nowSec)
+        .filter((item) => !excluded.has(item.externalId) && !partWaitList.isWaiting(item.externalId, now))
     )
-  } catch (err) {
-    console.error(`[ingest] сбой тика: ${(err as Error).message}`)
-    return false
-  } finally {
-    if (currentAbort === controller) currentAbort = null
-    busy = false
+    const liveLimit = limit - Math.max(1, Math.floor(limit / 8))
+    const live = lookup(liveLimit, 'newest')
+      .filter((item) => replayFetchPriority(item, now) === 'live')
+      .slice(0, liveLimit)
+    const liveIds = new Set(live.map((item) => item.externalId))
+    const pending = [
+      ...live,
+      ...lookup(limit, 'oldest').filter((item) => !liveIds.has(item.externalId)).slice(0, limit - live.length),
+    ]
+    ingestTelemetry.recordSelection(pending.map((item) => item.firstSeenAt), limit, Date.now(), { pendingCount })
+    return pending
+  } catch (error) {
+    console.warn(`[ingest] Could not refill the download window: ${error instanceof Error ? error.message : String(error)}`)
+    return []
   }
+}
+
+function observeIngestPressure(): void {
+  const snapshot = ingestTelemetry.snapshot()
+  const processBudget = replayProcessByteBudgetSnapshot()
+  const fetchAdmission = replayFetchAdmissionSnapshot()
+  const downloadStarved = activeWindow === null || (
+    activeWindow.downloads.hasDownloadDemand
+    && replayFetchSlotIdle(2 * TICK_MS)
+    && !activeWindow.ready.backpressured
+    && snapshot.stages.persist.currentQueued === 0
+    && processBudget.queuedCount === 0
+    && processBudget.usedBytes < processBudget.limitBytes * 0.9
+  )
+  admission?.observeReplay({
+    retries: snapshot.replay.retries,
+    rateLimited429: fetchAdmission.rateLimitEvents,
+    sustainedRateLimit: fetchAdmission.sustainedRateLimit,
+    server5xx: snapshot.replay.status.server5xx,
+    processBudgetWaitMs: processBudget.waitMs.total,
+    processBudgetQueuedCount: processBudget.queuedCount,
+    processBudgetUsedBytes: processBudget.usedBytes,
+    processBudgetLimitBytes: processBudget.limitBytes,
+  }, Date.now(), downloadStarved)
 }
 
 export function startIngestWorker(
   concurrency = 1,
   dbPath = './data/wtbot.db',
   adaptiveAdmissionEnabled = false,
-  pipelineEnabled = true,
 ): void {
+  if (ingestDbPath !== null) return
   stopping = false
-  stagedPipelineEnabled = pipelineEnabled
-  ingestConcurrency = Number.isFinite(concurrency) ? Math.max(1, Math.floor(concurrency)) : 1
-  admission = new IngestAdmissionController(ingestConcurrency, adaptiveAdmissionEnabled)
+  ingestConcurrency = Number.isFinite(concurrency)
+    ? Math.min(MAX_INGEST_CONCURRENCY, Math.max(1, Math.floor(concurrency)))
+    : 1
+  admission = new IngestAdmissionController(
+    ingestConcurrency,
+    adaptiveAdmissionEnabled,
+    Date.now(),
+    STAGED_INITIAL_DOWNLOADERS,
+  )
   ingestDbPath = path.resolve(dbPath)
-  backlogLogged = false
   lastTelemetryLogAtMs = 0
-  wakeRequested = false
-  ingestSweep = 0
   unsubscribeLifecycle?.()
   unsubscribeLifecycle = subscribeBattleLifecycle((event) => {
-    if (event.kind === 'discovered') wakeIngestWorker()
+    if (event.kind !== 'discovered') return
+    try {
+      const now = Date.now()
+      const candidates = getPendingBattleDiscoveries(
+        event.sessionIds,
+        Math.floor((now - LIVE_REPLAY_MAX_AGE_MS) / 1_000),
+        Math.floor(now / 1_000),
+      ).filter((item) => (
+        replayFetchPriority(item, now) === 'live' && !partWaitList.isWaiting(item.externalId, now)
+      ))
+      if (candidates.length === 0) return
+      activeWindow?.downloads.prioritize(candidates)
+    } finally {
+      wakeIngestWorker()
+    }
   })
   const s = getIngestStats()
   console.log(
-    `[ingest] воркер запущен · разобрано боёв: ${s.ingested}, в очереди: ${s.pending}` +
-      ` · параллельность ${ingestConcurrency}`,
+    `[ingest] started with ${s.ingested} ingested and ${s.pending} pending battles, ` +
+      `concurrency ${admission.concurrency()}/${ingestConcurrency}`,
   )
   scheduleTick()
-  timer = setInterval(scheduleTick, TICK_MS)
+  timer = setInterval(() => {
+    if (!activeWindow) {
+      scheduleTick()
+      return
+    }
+    observeIngestPressure()
+    logIngestTelemetry()
+    activeWindow.downloads.wake()
+  }, TICK_MS)
   timer.unref()
 }
 
 export function wakeIngestWorker(): void {
   if (stopping || ingestDbPath === null) return
-  if (activeTick) {
-    wakeRequested = true
+  if (activeWindow) {
+    activeWindow.downloads.refresh()
     return
   }
   scheduleTick()
@@ -799,11 +876,13 @@ export function wakeIngestWorker(): void {
 
 function scheduleTick(): void {
   if (activeTick || stopping) return
-  activeTick = tick().then((continueImmediately) => {
+  const controller = new AbortController()
+  currentAbort = controller
+  activeTick = ingestRollingWindow(controller).catch((error: unknown) => {
+    console.error(`[ingest] download window failed: ${error instanceof Error ? error.message : String(error)}`)
+  }).finally(() => {
+    if (currentAbort === controller) currentAbort = null
     activeTick = null
-    const shouldContinue = continueImmediately || wakeRequested
-    wakeRequested = false
-    if (shouldContinue && !stopping) setImmediate(scheduleTick)
   })
 }
 
@@ -830,10 +909,11 @@ export async function stopIngestWorker(): Promise<void> {
       console.log(`[ingest] shutdown WAL checkpoint ${formatMs(checkpoint.checkpointMs)}`)
     } catch (error) {
       console.warn(
-        `[ingest] shutdown WAL checkpoint не выполнен: ` +
+        `[ingest] Shutdown WAL checkpoint failed: ` +
           `${error instanceof Error ? error.message : String(error)}`,
       )
     }
   }
   if (ingestTelemetry.snapshot().discoveredToTerminalMs.count > 0) logIngestTelemetry(true)
+  ingestDbPath = null
 }

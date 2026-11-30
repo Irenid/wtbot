@@ -9,6 +9,7 @@ export type IngestAdmissionReason =
 export interface IngestReplayPressure {
   retries: number
   rateLimited429: number
+  sustainedRateLimit: boolean
   server5xx: number
   processBudgetWaitMs: number
   processBudgetQueuedCount: number
@@ -52,6 +53,7 @@ export class IngestAdmissionController {
   private previousPressure: IngestReplayPressure = {
     retries: 0,
     rateLimited429: 0,
+    sustainedRateLimit: false,
     server5xx: 0,
     processBudgetWaitMs: 0,
     processBudgetQueuedCount: 0,
@@ -63,13 +65,16 @@ export class IngestAdmissionController {
     maxConcurrency: number,
     enabled: boolean,
     nowMs = Date.now(),
+    initialConcurrency?: number,
   ) {
     this.maxConcurrency = Number.isFinite(maxConcurrency)
       ? Math.max(1, Math.floor(maxConcurrency))
       : 1
     this.enabled = enabled
     this.minConcurrency = Math.min(this.maxConcurrency, 2)
-    this.currentConcurrency = this.maxConcurrency
+    this.currentConcurrency = enabled && initialConcurrency !== undefined
+      ? Math.min(this.maxConcurrency, Math.max(this.minConcurrency, initialConcurrency))
+      : this.maxConcurrency
     this.reason = enabled ? 'startup' : 'disabled'
     this.lastChangedAtMs = nowMs
     this.lastDecreaseAtMs = nowMs - DECREASE_COOLDOWN_MS
@@ -81,7 +86,7 @@ export class IngestAdmissionController {
     return this.currentConcurrency
   }
 
-  observeReplay(pressure: IngestReplayPressure, nowMs = Date.now()): void {
+  observeReplay(pressure: IngestReplayPressure, nowMs = Date.now(), downloadStarved = true): void {
     if (!this.enabled) return
     const deltaRetries = positiveDelta(pressure.retries, this.previousPressure.retries)
     const delta429 = positiveDelta(pressure.rateLimited429, this.previousPressure.rateLimited429)
@@ -91,10 +96,12 @@ export class IngestAdmissionController {
       this.previousPressure.processBudgetWaitMs,
     )
     this.previousPressure = { ...pressure }
+    // Keep enough requests in flight to cover CDN latency while the request queue probes its limit.
+    // Shrink the replay pool only when repeated throttling escalates the shared backoff.
     const networkPressure = (
-      delta429 > 0
+      (delta429 > 0 && pressure.sustainedRateLimit)
       || delta5xx > 0
-      || deltaRetries >= Math.max(2, Math.ceil(this.currentConcurrency / 2))
+      || deltaRetries - delta429 >= Math.max(2, Math.ceil(this.currentConcurrency / 2))
     )
     const usedRatio = pressure.processBudgetLimitBytes > 0
       ? pressure.processBudgetUsedBytes / pressure.processBudgetLimitBytes
@@ -112,6 +119,10 @@ export class IngestAdmissionController {
 
     if (nowMs - this.lastPressureAtMs >= DECREASE_COOLDOWN_MS) {
       this.reason = 'stable'
+    }
+    if (!downloadStarved) {
+      this.stableSamples = Math.max(0, this.stableSamples - 1)
+      return
     }
     this.stableSamples += 1
     if (
