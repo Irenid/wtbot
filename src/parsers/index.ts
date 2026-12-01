@@ -3,10 +3,12 @@ import {
   primeKnownItemExternalIds,
   recordParseResult,
   saveItems,
+  type ParsedItem,
 } from '../db/index.js'
 import { emitBattleLifecycle } from '../battle-lifecycle.js'
 import { runWorkerTask } from '../workers/pool.js'
 import { sources } from './sources/index.js'
+import { commitReplayRecovery } from './sources/wt-replays.js'
 import type { ParserSource } from './types.js'
 
 // Планировщик: каждый источник запускается сразу при старте,
@@ -50,28 +52,40 @@ async function persistParseResult(
 
 async function runOnce(source: ParserSource, runGeneration: number, signal: AbortSignal): Promise<boolean> {
   try {
-    const output = await source.run(signal)
+    let changed = 0
+    let unchanged = 0
+    const storeItems = (items: ParsedItem[]): number => {
+      if (items.length === 0) return 0
+      const saved = saveItems(source.name, items)
+      changed += saved.changed
+      unchanged += saved.unchanged
+      return saved.changed
+    }
+    const notifyReplayIngest = (items: ParsedItem[]) => emitBattleLifecycle({
+      kind: 'discovered',
+      sessionIds: items.map((item) => item.externalId),
+      bulk: items.length > 20,
+    })
+    const output = await source.run(signal, (items) => {
+      signal.throwIfAborted()
+      if (isCurrent(runGeneration) && storeItems(items) > 0 && source.name === 'wt-replays') notifyReplayIngest(items)
+    })
     // After stop or restart nothing is saved: the database and the worker pool
     // may be closing, and the source collects the unsaved items again.
     if (!isCurrent(runGeneration)) return true
     let summary = output.summary
-    const gotItems = output.items !== undefined && output.items.length > 0
-    if (gotItems) {
-      const saved = saveItems(source.name, output.items!)
-      summary += ` · saved: ${saved.changed}, unchanged: ${saved.unchanged}`
-      if (source.name === 'wt-replays' && saved.changed > 0) {
-        emitBattleLifecycle({
-          kind: 'discovered',
-          sessionIds: output.items!.map((item) => item.externalId),
-          bulk: output.items!.length > 20,
-        })
-      }
-    } else if (source.name === 'wt-replays') {
-      summary += ' · saved: 0'
+    const items = output.items ?? []
+    const changedAtEnd = storeItems(items)
+    if (changed + unchanged > 0) summary += ` · saved: ${changed}, unchanged: ${unchanged}`
+    else if (source.name === 'wt-replays') summary += ' · saved: 0'
+    if (source.name === 'wt-replays') {
+      const requeued = output.replayRecovery ? commitReplayRecovery(output.replayRecovery) : 0
+      if (requeued > 0) summary += ` · requeued: ${requeued}`
+      if (changedAtEnd > 0 || requeued > 0) notifyReplayIngest(items)
     }
     await persistParseResult(source.name, true, summary, null)
     // wt-replays logs empty runs too: they show the frequent poll is alive.
-    if (gotItems || source.name === 'wt-replays') console.log(`[parser:${source.name}] OK — ${summary}`)
+    if (items.length > 0 || source.name === 'wt-replays') console.log(`[parser:${source.name}] OK — ${summary}`)
     return true
   } catch (err) {
     // A cancel on stop is neither a source error nor a reason to back off.
@@ -172,8 +186,12 @@ export function startParsers(sourceList: readonly ParserSource[] = sources): voi
     }
     names.add(source.name)
   }
-  // Старые запуски дорабатывают в фоне, но их результаты уже не сохраняются.
-  if (parsersRunning) void stopParsers()
+  // Previous runs finish in the background, but their results are no longer saved.
+  if (parsersRunning) {
+    void stopParsers().catch((error: unknown) => {
+      console.warn('[parsers] Failed stopping previous parser runs:', error)
+    })
+  }
   parsersRunning = true
   stopController = new AbortController()
   const runGeneration = generation

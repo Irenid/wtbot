@@ -129,6 +129,8 @@ export const config = {
   allowNewDb: envBoolean('WTBOT_ALLOW_NEW_DB', false),
   /** Путь к файлу SQLite */
   dbPath: process.env['DB_PATH'] ?? './data/wtbot.db',
+  /** Private socket for the separately managed parser service. */
+  parserSocket: process.env['WTBOT_PARSER_SOCKET']?.trim() || null,
   /** Ленивое получение account-статистики известных игроков с профиля warthunder.com. */
   playerStatsEnabled: envBoolean('WT_PLAYER_STATS_ENABLED', true),
   /** Primary account source: Gaijin's companion API (no Cloudflare); runs only with WT_COMPANION_COOKIE. */

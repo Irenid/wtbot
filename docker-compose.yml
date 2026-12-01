@@ -6,8 +6,7 @@ services:
     build: .
     image: wtbot:latest
     init: true
-    # Стабильное имя хоста: Chromium хранит его в SingletonLock профиля.
-    hostname: wtbot
+    hostname: wtbot-bot
     restart: unless-stopped
     logging:
       driver: json-file
@@ -20,7 +19,8 @@ services:
       PORT: "3000"
       WEB_HOST: 0.0.0.0
       DB_PATH: /app/data/wtbot.db
-      WT_BROWSER_PROFILE_DIR: /app/data/wt-browser-profile
+      WTBOT_PARSER_SOCKET: /app/data/.wtbot-parsers.sock
+      WT_BROWSER_PROFILE_DIR: /app/data/wt-browser-bot-profile
       WT_BROWSER_EXECUTABLE: /usr/bin/chromium
       WT_BROWSER_NO_SANDBOX: "true"
       # The War Thunder client, mounted read-only below: tactical maps, nation
@@ -31,8 +31,8 @@ services:
       # Только на loopback хоста. Для доступа из сети поставьте перед ботом
       # reverse proxy с TLS (и WEB_TRUST_PROXY) или замените на "3000:3000".
       - "127.0.0.1:3000:3000"
-      # VNC к виртуальному дисплею браузера (нужен WT_VNC_PASSWORD в .env):
-      - "127.0.0.1:5900:5900"
+      # VNC for the bot-side browser (StatShark).
+      - "127.0.0.1:5901:5900"
     volumes:
       - ./data:/app/data
       # ./data/wt-game: copies of the game files the bot reads, at the game's
@@ -44,6 +44,54 @@ services:
       - ${WT_GAME_HOST_DIR:-./data/wt-game}:/opt/war-thunder:ro
     # Shutdown: до 10 с на producers, затем Edge, Discord, worker pool и SQLite.
     stop_grace_period: 45s
+
+  parsers:
+    image: wtbot:latest
+    command: ["node", "dist/parsers/service.js"]
+    init: true
+    # Chromium's existing WT profile records this hostname in SingletonLock.
+    hostname: wtbot
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    depends_on:
+      wtbot:
+        condition: service_healthy
+    env_file: .env
+    extra_hosts:
+      - "replay-relays.host:host-gateway"
+    environment:
+      TOKEN: ""
+      WEB_TOKEN: ""
+      WT_COMPANION_COOKIE: ""
+      DB_PATH: /app/data/wtbot.db
+      WTBOT_PARSER_SOCKET: /app/data/.wtbot-parsers.sock
+      WT_BROWSER_PROFILE_DIR: /app/data/wt-browser-profile
+      WT_BROWSER_EXECUTABLE: /usr/bin/chromium
+      WT_BROWSER_NO_SANDBOX: "true"
+      WT_GAME_DIR: /opt/war-thunder
+      TZ: ${TZ:-UTC}
+    ports:
+      # VNC for the War Thunder sign-in (requires WT_VNC_PASSWORD).
+      - "127.0.0.1:5900:5900"
+    volumes:
+      - ./data:/app/data
+      - ${WT_GAME_HOST_DIR:-./data/wt-game}:/opt/war-thunder:ro
+    stop_grace_period: 45s
+    healthcheck:
+      test:
+        - CMD
+        - node
+        - --input-type=module
+        - -e
+        - "import { callParserRpc } from './dist/parsers/service-rpc.js'; await (await callParserRpc(process.env.WTBOT_PARSER_SOCKET, 'status', null, { timeoutMs: 2000 })).arrayBuffer()"
+      interval: 15s
+      timeout: 4s
+      start_period: 30s
+      retries: 3
 
   backup:
     image: wtbot:latest
@@ -61,7 +109,7 @@ services:
       DB_PATH: /app/data/wtbot.db
       WT_BROWSER_ENABLED: "false"
       WTBOT_BACKUP_DIR: /backups
-      WTBOT_BACKUP_TIME: ${WTBOT_BACKUP_TIME:-04:30}
+      WTBOT_BACKUP_TIME: ${WTBOT_BACKUP_TIME:-01:30}
       WTBOT_BACKUP_KEEP: ${WTBOT_BACKUP_KEEP:-3}
       TZ: ${TZ:-UTC}
     command: ["node", "dist/analysis/db-backup-schedule.js"]
@@ -72,6 +120,26 @@ services:
       # Держите копии на другом диске хоста, если он есть.
       - ./backups:/backups
     stop_grace_period: 10m
+
+  replay-relays:
+    image: ghcr.io/fatedier/frpc:v0.71.0
+    profiles: [replay-relays]
+    init: true
+    restart: unless-stopped
+    # The existing FRP transport listens on the host's loopback address.
+    network_mode: host
+    user: "${WT_REPLAY_FRP_UID:-1000}:${WT_REPLAY_FRP_GID:-1000}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    command: ["-c", "/config/visitor.toml"]
+    volumes:
+      - ${WT_REPLAY_FRP_DIR:-${HOME}/.config/wtbot/replay-relays}:/config:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
   # Offsite backup (offsite/offsite.sh): encrypted restic snapshots of this project on Google Drive,
   # nightly. On with COMPOSE_PROFILES=offsite in .env; settings in .env.offsite (offsite/env.example).

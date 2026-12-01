@@ -48,4 +48,12 @@ if [ -n "${DISPLAY:-}" ] && [ "${WT_BROWSER_ENABLED:-true}" != "false" ]; then
   fi
 fi
 
+if [ "${1:-}" = node ] && {
+  [ "${2:-}" = dist/parsers/service.js ] ||
+  { [ "${2:-}" = dist/index.js ] && [ -z "${WTBOT_PARSER_SOCKET:-}" ]; }
+}; then
+  # A kernel lock works across containers even when their process IDs coincide.
+  set -- flock --nonblock --no-fork "${DB_PATH:-/app/data/wtbot.db}.parsers.lock" "$@"
+fi
+
 exec $AS_NODE "$@"

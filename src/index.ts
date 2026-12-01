@@ -3,24 +3,31 @@ import path from 'node:path'
 import {
   closeDb,
   DB_BACKGROUND_WARMUP_SQL,
+  getPlayerIdentityByWtUserId,
   initDb,
 } from './db/index.js'
 import { startBot, stopBotWork } from './bot/index.js'
+import { getLinkedDiscordPlayer, getLinkedPlayerByReportAlias } from './bot/discord-player-link.js'
 import type { ScoutStatSharkSource } from './scout/report.js'
 import { startVoiceTracker } from './bot/voice-tracker.js'
 import { requestPlayerBoardRefresh, startPlayerBoardPublisher } from './bot/player-board.js'
-import { startFollowedRosters, stopFollowedRosters } from './bot/followed-rosters.js'
 import { buildServer } from './web/index.js'
 import { DASHBOARD_PATH } from './web/routes/pages.js'
 import type { RuntimeStats } from './web/types.js'
-import { runParserNow, startParsers, stopParsers } from './parsers/index.js'
-import { requestFullClanCrawl } from './parsers/sources/wt-clans.js'
-import { setClanTagLookup } from './wrpl/clan-info.js'
-import { getIngestTelemetrySnapshot, startIngestWorker, stopIngestWorker } from './wrpl/ingest.js'
-import { startPsrPageReader, stopPsrPageReader } from './wrpl/psr-page-reader.js'
-import { configureReplayFetchAdmission } from './wrpl/replay-cache.js'
-import { configureReplayProcessBudget } from './wrpl/replay-events.js'
-import { configureReplayUrlPolicy } from './wrpl/replay-url-policy.js'
+import { startParserBackground, stopParserBackground } from './parsers/background.js'
+import { runParserNow } from './parsers/index.js'
+import { ParserServiceClient } from './parsers/service-client.js'
+import { requestFullClanCrawl, requestSquadronLeaderboardRefresh } from './parsers/sources/wt-clans.js'
+import { setWtPlayerService } from './parsers/sources/wt-player.js'
+import { setClanRatingsService, setClanTagLookup } from './wrpl/clan-info.js'
+import { getIngestRuntime } from './wrpl/ingest-runtime.js'
+import { setReplayPartService } from './wrpl/replay-cache.js'
+import { BOT_REPLAY_BUDGET_CAP_MB, configureReplayRuntime } from './wrpl/replay-runtime.js'
+import { ensureUpdatedVehicleDict, startVehicleDictRefresh } from './wrpl/vehicles.js'
+import { requestSquadronSetup, type SetupAccountRefresh } from './platoons/setup-data.js'
+import {
+  reviseSetupDecision, setupDecisionReceipt, setupDecisionReport, startSetupDecisionLinker, stopSetupDecisionLinker, writeSetupDecision,
+} from './platoons/setup-decision-service.js'
 import { closeWorkerPool, runWorkerTask, workerPoolSnapshot } from './workers/pool.js'
 import {
   OFFICIAL_PROFILE_PARSER_VERSION,
@@ -41,8 +48,6 @@ import { PlayerStatsService } from './player-stats/service.js'
 import { PlayerStatsCoordinator, resolveKnownPlayer } from './player-stats/comparison.js'
 import { defaultWtUserIdLookupSteps, WtUserIdResolver } from './player-stats/id-lookup.js'
 import { closeWtBrowser } from './parsers/sources/wt-browser.js'
-import { startWtCookieRefresh, stopWtCookieRefresh } from './parsers/sources/wt-request.js'
-import { startDbMaintenance, stopDbMaintenance } from './db/maintenance.js'
 import {
   acquireRecoverableFileLock,
   FileLockTimeoutError,
@@ -58,6 +63,7 @@ let voiceTracker: ReturnType<typeof startVoiceTracker> | null = null
 let playerStats: PlayerStatsCoordinator | null = null
 let playerIdLookup: WtUserIdResolver | null = null
 let shuttingDown = false
+let stopVehicleDictRefresh: (() => void) | undefined
 let requestedExitCode = 0
 let eventLoopCurrentLagMs = 0
 let eventLoopMaxLagMs = 0
@@ -68,6 +74,13 @@ const PRODUCER_DRAIN_MS = 10_000
 
 // Без Discord-токена основной процесс бесполезен: проверяем до lock, SQLite и сети.
 requireDiscordToken()
+const parserService = config.parserSocket ? new ParserServiceClient(config.parserSocket) : null
+const stopWatchingReplayTunnels = configureReplayRuntime(parserService === null)
+if (parserService) {
+  setWtPlayerService(parserService)
+  setClanRatingsService((tags, opts) => parserService.fetchRatings(tags, opts ?? {}))
+  setReplayPartService(parserService)
+}
 
 try {
   instanceLock = await acquireRecoverableFileLock({
@@ -89,12 +102,6 @@ try {
   console.error('[core] Не удалось захватить process lock SQLite:', error)
   process.exit(1)
 }
-
-configureReplayProcessBudget({
-  exactReservations: config.replayExactReservationEnabled,
-})
-configureReplayFetchAdmission(config.ingestAdaptiveAdmissionEnabled)
-configureReplayUrlPolicy({ allowedHosts: config.replayHosts })
 
 process.once('SIGINT', () => requestShutdown('SIGINT'))
 process.once('SIGTERM', () => requestShutdown('SIGTERM'))
@@ -136,27 +143,90 @@ const officialPlayerStatsService = config.playerStatsEnabled
       parserVersion: OFFICIAL_PROFILE_PARSER_VERSION,
     })
   : null
+function refreshOfficialNickname(identityId: number): void {
+  const service = officialPlayerStatsService
+  if (service === null || shuttingDown) return
+  // An in-flight check gets the first chance to use the new nickname.
+  void Promise.resolve(service.pending(identityId)).catch(() => undefined).then(() => {
+    if (!shuttingDown) service.request(identityId)
+  }).catch((error: unknown) => console.warn('[player-stats] official nickname refresh unavailable:', error))
+}
+
 // Gaijin's companion API answers a profile only to a logged-in session.
 const companionCookieSet = config.companionCookie.trim() !== ''
 const companionProfilePlayerStatsService = config.companionProfilePlayerStatsEnabled && companionCookieSet
   ? new PlayerStatsService({
       provider: new CompanionProfileProvider(),
       parserVersion: COMPANION_PROFILE_PARSER_VERSION,
+      onNicknameChanged: refreshOfficialNickname,
     })
   : null
 const statSharkPlayerStatsService = config.statSharkPlayerStatsEnabled
   ? new PlayerStatsService({
       provider: new StatSharkProvider(),
       parserVersion: STATSHARK_PARSER_VERSION,
+      onNicknameChanged: refreshOfficialNickname,
     })
   : null
-// Precedence (AGENTS.md §8): Gaijin's companion first, the warthunder.com
+// Precedence (src/web/AGENTS.md): Gaijin's companion first, the warthunder.com
 // profile next, StatShark for what neither publishes or when they fail.
 const playerStatsServices = [
   companionProfilePlayerStatsService,
   officialPlayerStatsService,
   statSharkPlayerStatsService,
 ].filter((service): service is PlayerStatsService => service !== null)
+
+const refreshSetupSources: SetupAccountRefresh = (userIds, missingRosterNicks, onUpdated) => {
+  if (shuttingDown || playerStatsServices.length === 0) return
+  const refreshAccount = (userId: string) => {
+    try {
+      let identity = getPlayerIdentityByWtUserId(userId)
+      if (identity === null) {
+        const resolved = resolveKnownPlayer(userId)
+        if (resolved.status !== 'ok' || resolved.identity.wtUserId !== userId) return
+        identity = resolved.identity
+      }
+      for (const service of playerStatsServices) {
+        const pending = service.queueSetupRefresh(identity)
+        if (pending === null || onUpdated === undefined) continue
+        void pending.then((updated) => {
+          if (updated && !shuttingDown) onUpdated()
+        }).catch((error: unknown) => console.warn('[player-stats] account refresh failed:', error))
+      }
+    } catch (error) {
+      console.warn('[player-stats] account refresh unavailable:', error)
+    }
+  }
+  for (const userId of userIds) refreshAccount(userId)
+  if (playerIdLookup === null) return
+  for (const nick of missingRosterNicks) {
+    void playerIdLookup.resolve(nick).then((result) => {
+      if (shuttingDown || result.status !== 'found') return
+      refreshAccount(result.wtUserId)
+      onUpdated?.(nick)
+    }).catch((error: unknown) => console.warn('[player-stats] account lookup unavailable:', error))
+  }
+}
+
+const linkedDiscordIds = [...config.discordPlayerLinks.keys()]
+let nextLinkedAccount = 0
+
+/** Check a rotating batch on the publisher's minute tick, including while their owners are offline. */
+function refreshLinkedAccounts(): void {
+  if (shuttingDown || linkedDiscordIds.length === 0) return
+  const batch = linkedDiscordIds.slice(nextLinkedAccount, nextLinkedAccount + 8)
+  nextLinkedAccount = (nextLinkedAccount + batch.length) % linkedDiscordIds.length
+  const userIds: string[] = []
+  for (const discordId of batch) {
+    try {
+      const link = getLinkedDiscordPlayer(discordId)
+      if (link !== undefined) userIds.push(link.wtUserId)
+    } catch (error) {
+      console.warn('[player-stats] linked account unavailable:', error)
+    }
+  }
+  refreshSetupSources([...new Set(userIds)], [])
+}
 // /scout pictures queue StatShark refreshes for the enemies they read: per-vehicle battles name a
 // player's likely new vehicle (model.ts newVehicleChances). One at a time, ~5 s each, 24 h TTL.
 const scoutStatShark: ScoutStatSharkSource | null = statSharkPlayerStatsService === null
@@ -181,10 +251,11 @@ const companionState = companionProfilePlayerStatsService !== null
 console.log(`[player-stats] ${COMPANION_PROFILE_SOURCE}: ${companionState}`)
 console.log(`[player-stats] warthunder.com profile: ${officialPlayerStatsService === null ? 'off' : 'on (lazy)'}`)
 console.log(`[player-stats] ${STATSHARK_SOURCE}: ${statSharkPlayerStatsService === null ? 'off' : 'on (lazy, fallback)'}`)
-if (config.playerStatsEnabled && config.playerIdLookupEnabled) {
+if (playerStatsServices.length > 0 && config.playerIdLookupEnabled) {
   const withReplayApi = config.wtCookie.trim() !== ''
-  playerIdLookup = new WtUserIdResolver({ steps: defaultWtUserIdLookupSteps(withReplayApi) })
-  console.log(`[player-id] WT user id lookup: companion search${withReplayApi ? ', then the Replay API' : ''}`)
+  const steps = defaultWtUserIdLookupSteps(withReplayApi, statSharkPlayerStatsService !== null)
+  playerIdLookup = new WtUserIdResolver({ steps })
+  console.log(`[player-id] WT user id lookup: ${steps.map((step) => step.source).join(', ')}`)
 } else {
   console.log('[player-id] WT user id lookup: off')
 }
@@ -206,19 +277,9 @@ function getRuntimeStats(): RuntimeStats {
 
   const memory = process.memoryUsage()
   const workers = workerPoolSnapshot()
-  const ingest = getIngestTelemetrySnapshot()
-  const stages = Object.fromEntries(
-    Object.entries(ingest.stages).map(([name, stage]) => [name, {
-      queued: stage.currentQueued,
-      active: stage.currentActive,
-      queuedBytes: stage.currentQueuedBytes,
-      activeBytes: stage.currentActiveBytes,
-      completed: stage.completed,
-      cancelled: stage.cancelled,
-      waitP95Ms: stage.waitMs.p95Ms,
-      activeP95Ms: stage.activeMs.p95Ms,
-    }]),
-  ) as RuntimeStats['ingest']['stages']
+  const ingest = parserService
+    ? parserService.status()?.ingest ?? { ...getIngestRuntime(), enabled: false }
+    : getIngestRuntime()
   const plan = config.workerResources
   const cumulative = workers.cumulative
 
@@ -245,7 +306,9 @@ function getRuntimeStats(): RuntimeStats {
       workerThreads: plan.workerThreads,
       backgroundReserveSlots: plan.backgroundReserveSlots,
       ingestConcurrency: plan.ingestConcurrency,
-      replayProcessByteBudgetMb: plan.replayProcessByteBudgetMb,
+      replayProcessByteBudgetMb: parserService
+        ? Math.min(plan.replayProcessByteBudgetMb, BOT_REPLAY_BUDGET_CAP_MB)
+        : plan.replayProcessByteBudgetMb,
     },
     workers: {
       configured: workers.configuredWorkers,
@@ -283,67 +346,7 @@ function getRuntimeStats(): RuntimeStats {
         executionMsMax: workload.executionMsMax,
       })),
     },
-    ingest: {
-      enabled: config.battleBackgroundEnabled,
-      battlesPerMinute: ingest.battlesPerMinute,
-      backlog: {
-        pending: ingest.backlog.pendingCount,
-        selected: ingest.backlog.selectedCount,
-        limit: ingest.backlog.selectionLimit,
-        saturated: ingest.backlog.saturated,
-        oldestAgeMs: ingest.backlog.oldestAgeMs ?? ingest.backlog.oldestAgeLowerBoundMs,
-      },
-      outcomes: ingest.outcomes,
-      stages,
-      replay: {
-        completed: ingest.replay.completed,
-        succeeded: ingest.replay.succeeded,
-        failed: ingest.replay.failed,
-        aborted: ingest.replay.aborted,
-        bytes: ingest.replay.bytes,
-        cacheHits: ingest.replay.cacheHits,
-        networkParts: ingest.replay.networkParts,
-        retries: ingest.replay.retries,
-        httpErrors: ingest.replay.httpErrors,
-        rateLimited429: ingest.replay.status.rateLimited429,
-        server5xx: ingest.replay.status.server5xx,
-        downloadP95Ms: ingest.replay.downloadMs.p95Ms,
-      },
-      sqlite: {
-        commits: ingest.sqlite.commits,
-        checkpoints: ingest.sqlite.checkpoints,
-        queueP95Ms: ingest.sqlite.queueMs.p95Ms,
-        transactionP95Ms: ingest.sqlite.transactionMs.p95Ms,
-        checkpointP95Ms: ingest.sqlite.checkpointMs.p95Ms,
-      },
-      admission: ingest.admission === null
-        ? null
-        : {
-            enabled: ingest.admission.enabled,
-            currentConcurrency: ingest.admission.currentConcurrency,
-            maxConcurrency: ingest.admission.maxConcurrency,
-            reason: ingest.admission.reason,
-            increases: ingest.admission.increases,
-            decreases: ingest.admission.decreases,
-          },
-      processBudget: {
-        limitBytes: ingest.replayProcessByteBudget.limitBytes,
-        usedBytes: ingest.replayProcessByteBudget.usedBytes,
-        availableBytes: ingest.replayProcessByteBudget.availableBytes,
-        queuedCount: ingest.replayProcessByteBudget.queuedCount,
-        queuedBytes: ingest.replayProcessByteBudget.queuedBytes,
-        highWaterUsedBytes: ingest.replayProcessByteBudget.highWaterUsedBytes,
-        timedOut: ingest.replayProcessByteBudget.timedOut,
-        waitMsMax: ingest.replayProcessByteBudget.waitMs.max,
-      },
-      fetchAdmission: {
-        enabled: ingest.replayFetchAdmission.enabled,
-        currentIntervalMs: ingest.replayFetchAdmission.currentIntervalMs,
-        rateLimitEvents: ingest.replayFetchAdmission.rateLimitEvents,
-        increases: ingest.replayFetchAdmission.increases,
-        decreases: ingest.replayFetchAdmission.decreases,
-      },
-    },
+    ingest,
     playerStats: playerStatsServices.map((service) => ({
       source: service.source,
       ...service.getMetrics(),
@@ -358,7 +361,7 @@ function getRuntimeStats(): RuntimeStats {
  */
 async function startServices(): Promise<void> {
   // 2. Discord-бот (+трекер голосовых каналов — пишет присутствие в БД)
-  const startedClient = await startBot({ scoutStatShark })
+  const startedClient = await startBot({ scoutStatShark, refreshSetupSources })
   if (shuttingDown) {
     // shutdown мог уже пройти шаг закрытия Discord: этот клиент закрываем сами.
     await startedClient.destroy()
@@ -367,7 +370,11 @@ async function startServices(): Promise<void> {
   client = startedClient
   // Табло запускается до первого voice-снимка: callback трекера сразу
   // перерисует его после синхронизации voice_presence.
-  startPlayerBoardPublisher(startedClient, { playerStats: playerStatsCoordinator })
+  startPlayerBoardPublisher(startedClient, {
+    playerStats: playerStatsCoordinator,
+    playerIdLookup,
+    refreshLinkedAccounts,
+  })
   const startedVoiceTracker = startVoiceTracker(startedClient, {
     onPresenceChange: requestPlayerBoardRefresh,
   })
@@ -383,15 +390,33 @@ async function startServices(): Promise<void> {
         uptimeSec: Math.floor(process.uptime()),
       }),
       getRuntimeStats,
+      requestSquadronLeaderboardRefresh: parserService
+        ? (core) => parserService.refreshLeaderboard(core)
+        : requestSquadronLeaderboardRefresh,
+      ...(parserService ? { getParserServiceStatus: () => parserService.status() } : {}),
+      requestSquadronSetup: (request, now) => {
+        if (!shuttingDown) void ensureUpdatedVehicleDict('background').catch((error: unknown) => {
+          console.warn('[platoons] vehicle dictionary unavailable:', error)
+        })
+        return requestSquadronSetup(request, now, 'interactive', refreshSetupSources)
+      },
+      setupDecisions: { record: writeSetupDecision, receipt: setupDecisionReceipt, report: setupDecisionReport, revise: reviseSetupDecision },
       refreshVoice: () => startedVoiceTracker.refresh(),
       playerStats: playerStatsCoordinator,
       playerIdLookup,
+      discoverPlayer: async (nick) => {
+        const linked = getLinkedPlayerByReportAlias(nick)
+        if (linked !== undefined) return { status: 'found', wtUserId: linked.wtUserId }
+        return playerIdLookup?.discover(nick) ?? { status: 'error', error: 'WT user id lookup is disabled' }
+      },
     },
     undefined,
     { host: config.webHost, token: config.webToken, trustProxy: config.webTrustProxy },
   )
   await app.listen({ port: config.port, host: config.webHost })
   if (shuttingDown) return
+  stopVehicleDictRefresh = startVehicleDictRefresh()
+  startSetupDecisionLinker()
   console.log(`[web] Site: http://${config.webHost}:${config.port}, bot statistics: ${DASHBOARD_PATH}`)
   void runWorkerTask(
     {
@@ -407,37 +432,17 @@ async function startServices(): Promise<void> {
     }`)
   })
 
-  // 4. Фоновые парсеры. Браузер заранее не прогревается: запросы идут напрямую,
-  // а он поднимается при первом адресе, который прямой запрос не пропускает.
   if (shuttingDown) return
-  startWtCookieRefresh()
-  startParsers()
-  // The rosters of squadrons servers follow, read every 15 min (bot/followed-rosters.ts).
-  startFollowedRosters()
-  // A squadron tag missing from the clans dictionary (it began playing after
-  // the last full crawl) is looked up by an out-of-schedule full crawl.
-  setClanTagLookup((tags) => {
-    requestFullClanCrawl(tags)
-    return runParserNow('wt-clans')
-  })
-
-  // 5. Разбор боёв в БД: скачивает файлы реплеев новых боёв, раскладывает
-  // фраги/очки/технику/победителя/траектории по таблицам (см. wrpl/ingest.ts)
-  if (config.battleBackgroundEnabled) {
-    startIngestWorker(
-      config.workerResources.ingestConcurrency,
-      config.dbPath,
-      config.ingestAdaptiveAdmissionEnabled,
-    )
-    startPsrPageReader()
+  if (parserService) {
+    setClanTagLookup((tags) => parserService.lookupClanTags(tags))
+    parserService.start()
   } else {
-    console.log('[ingest] Фоновая загрузка и разбор боёв отключены')
+    setClanTagLookup((tags) => {
+      requestFullClanCrawl(tags)
+      return runParserNow('wt-clans')
+    })
+    startParserBackground()
   }
-
-  // 6. Обслуживание базы: починка записанных боёв, optimize и возврат
-  // свободных страниц (db/maintenance.ts).
-  if (shuttingDown) return
-  startDbMaintenance()
 }
 
 await startServices().catch((error: unknown) => {
@@ -451,27 +456,24 @@ async function shutdown(signal: string, exitCode = 0): Promise<void> {
   requestedExitCode = Math.max(requestedExitCode, exitCode)
   if (shuttingDown) return
   shuttingDown = true
+  stopVehicleDictRefresh?.()
   const shutdownStarted = performance.now()
   console.log(`\n[core] Получен ${signal} — останавливаюсь...`)
-  stopWtCookieRefresh()
-  const parsersStopped = stopParsers()
-  const ingestStopped = stopIngestWorker()
-  const maintenanceStopped = stopDbMaintenance()
+  stopWatchingReplayTunnels?.()
+  parserService?.stop()
+  const backgroundStopped = parserService ? Promise.resolve() : stopParserBackground()
   // Все вызовы сначала запрещают новую работу. Общий deadline важен: один
   // voice refresh может последовательно ждать несколько сетевых timeout, а
   // Fastify.close — тот же незавершённый request. После дедлайна process всё
   // равно безопасно закрывает client/pool/DB; кэши публикуются атомарно.
   const producerDrain = Promise.allSettled([
-    parsersStopped,
+    backgroundStopped,
+    stopSetupDecisionLinker(),
     app?.close() ?? Promise.resolve(),
     stopBotWork(PRODUCER_DRAIN_MS),
     voiceTracker?.stop() ?? Promise.resolve(),
     playerStats?.stop() ?? Promise.resolve(),
     playerIdLookup?.stop() ?? Promise.resolve(),
-    ingestStopped,
-    stopPsrPageReader(),
-    stopFollowedRosters(),
-    maintenanceStopped,
   ])
   let drainTimer: NodeJS.Timeout | undefined
   const drained = await Promise.race([
