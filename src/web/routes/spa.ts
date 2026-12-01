@@ -1,13 +1,10 @@
 import { existsSync } from 'node:fs'
 import path from 'node:path'
 import fastifyStatic from '@fastify/static'
-import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify'
+import type { FastifyPluginAsync, FastifyRequest } from 'fastify'
 
 /** Built SPA directory; relative to the working directory, like data/*. */
 export const SPA_DIST_DIR = path.resolve('frontend/dist')
-
-/** The SPA lived under this prefix until 2026-10-04; old links and bookmarks redirect to the root. */
-export const LEGACY_SPA_PREFIX = '/app'
 
 export function spaDistAvailable(): boolean {
   return existsSync(path.join(SPA_DIST_DIR, 'index.html'))
@@ -26,32 +23,6 @@ function requestPathname(rawUrl: string): string {
   } catch {
     return pathname
   }
-}
-
-/**
- * The same page without the legacy prefix, query kept. Leading slashes and
- * backslashes collapse into one: `/app//host` must not become the
- * protocol-relative `//host` of another site.
- */
-export function legacySpaTarget(rawUrl: string): string {
-  let target = rawUrl
-  if (/^[a-z][a-z0-9+.-]*:\/\//i.test(target)) {
-    try {
-      const url = new URL(target)
-      target = `${url.pathname}${url.search}`
-    } catch {
-      target = '/'
-    }
-  }
-  const rest = target.startsWith(LEGACY_SPA_PREFIX) ? target.slice(LEGACY_SPA_PREFIX.length) : target
-  return `/${rest.replace(/^[/\\]+/, '')}`
-}
-
-/** Old /app links: registered with or without a build, so they never end on a 404. */
-export const legacySpaRoutes: FastifyPluginAsync = async (app) => {
-  const redirect = async (request: FastifyRequest, reply: FastifyReply) => reply.redirect(legacySpaTarget(request.url), 301)
-  app.get(LEGACY_SPA_PREFIX, redirect)
-  app.get(`${LEGACY_SPA_PREFIX}/*`, redirect)
 }
 
 /**

@@ -1135,43 +1135,22 @@ async function readSiteDashboardStats(
   value: WorkerTaskResult<'read-site-dashboard-stats'>
   transfer: []
 }> {
-  if (!existsSync(input.dbPath)) throw new Error(`SQLite сайта не найден: ${input.dbPath}`)
-  if (!Number.isSafeInteger(input.sinceTs) || input.sinceTs < 0) {
-    throw new RangeError('sinceTs сайта должен быть неотрицательным Unix-временем')
-  }
-  const { DatabaseSync } = await import('node:sqlite')
+  if (!existsSync(input.dbPath)) throw new Error(`Site database not found: ${input.dbPath}`)
+  const [{ DatabaseSync }, db] = await Promise.all([import('node:sqlite'), import('../db/index.js')])
   const database = new DatabaseSync(input.dbPath, { readOnly: true })
   const started = performance.now()
   try {
     database.exec('PRAGMA busy_timeout = 5000;')
     database.exec('PRAGMA mmap_size = 268435456;')
     database.exec('PRAGMA cache_size = -65536;')
-    const counts = database.prepare(`
-      SELECT COUNT(*) AS total,
-             COALESCE(SUM(CASE WHEN start_time >= ? THEN 1 ELSE 0 END), 0) AS recent,
-             MAX(start_time) AS last_start
-      FROM battles
-      WHERE start_time >= 0
-    `).get(input.sinceTs) as { total: number; recent: number; last_start: number | null }
-    const players = database.prepare(`
-      SELECT COUNT(*) AS players FROM (
-        SELECT DISTINCT user_id FROM battle_players WHERE user_id <> ''
-      )
-    `).get() as { players: number }
-    const byDay = database.prepare(`
-      SELECT date(start_time, 'unixepoch') AS day, COUNT(*) AS battles
-      FROM battles
-      WHERE start_time >= ?
-      GROUP BY day
-      ORDER BY day
-    `).all(input.sinceTs) as unknown as { day: string; battles: number }[]
+    const counts = db.getSiteBattleCounts(input.sinceTs, database)
     return {
       value: {
-        players: players.players,
+        players: db.getSiteReplayPlayerCount(database),
         battlesTotal: counts.total,
         battlesRecent: counts.recent,
-        lastBattleAt: counts.last_start,
-        byDay,
+        lastBattleAt: counts.lastStartAt,
+        byDay: db.getSiteBattlesByDay(input.sinceTs, database),
         elapsedMs: performance.now() - started,
       },
       transfer: [],

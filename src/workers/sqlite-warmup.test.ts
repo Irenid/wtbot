@@ -17,7 +17,12 @@ test('SQLite table warmup runs in a worker and rejects mutating SQL', async () =
     database.exec(`
       INSERT INTO battles (
         session_id, session_hex, mission_name, level, start_time, duration_sec, end_time_ms
-      ) VALUES ('1', '0000000000000001', 'test', 'test', 1000, 60, 1060000);
+      ) VALUES
+        ('1', '0000000000000001', 'test', 'test', 1000, 60, 1060000),
+        ('2', '0000000000000002', 'test', 'test', 900, 60, 960000),
+        ('3', '0000000000000003', 'test', 'test', 899, 60, 959000),
+        ('4', '0000000000000004', 'test', 'test', -1, 60, 59000),
+        ('5', '0000000000000005', 'test', 'test', 86500, 60, 86560000);
       INSERT INTO battle_players (
         session_id, user_id, nick, nick_base, clan_tag, team
       ) VALUES
@@ -49,10 +54,13 @@ test('SQLite table warmup runs in a worker and rejects mutating SQL', async () =
       input: { dbPath, sinceTs: 900 },
     })
     assert.equal(stats.players, 2)
-    assert.equal(stats.battlesTotal, 1)
-    assert.equal(stats.battlesRecent, 1)
-    assert.equal(stats.lastBattleAt, 1000)
-    assert.deepEqual(stats.byDay, [{ day: '1970-01-01', battles: 1 }])
+    assert.equal(stats.battlesTotal, 4)
+    assert.equal(stats.battlesRecent, 3)
+    assert.equal(stats.lastBattleAt, 86500)
+    assert.deepEqual(stats.byDay, [
+      { day: '1970-01-01', battles: 2 },
+      { day: '1970-01-02', battles: 1 },
+    ])
     assert.ok(stats.elapsedMs >= 0)
 
     await assert.rejects(

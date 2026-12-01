@@ -3,18 +3,22 @@ import { constants as zlibConstants } from 'node:zlib'
 import fastifyCompress from '@fastify/compress'
 import fastifyEtag from '@fastify/etag'
 import fastify, { type FastifyInstance, type FastifyRequest } from 'fastify'
+import { requestSquadronSetup } from '../platoons/setup-data.js'
 import type { WebDeps } from './types.js'
 import { apiRoutes } from './routes/api.js'
 import { pageRoutes } from './routes/pages.js'
-import { playerStatsRoutes } from './routes/player-stats.js'
+import { playerDiscoveryRoutes, playerStatsRoutes } from './routes/player-stats.js'
 import { siteRoutes, type SiteRoutesOptions } from './routes/site.js'
 import { squadronDayRoutes } from './routes/squadron-day.js'
-import { legacySpaRoutes, spaDistAvailable, spaRoutes } from './routes/spa.js'
+import { squadronSetupRoutes } from './routes/squadron-setup.js'
+import { spaDistAvailable, spaRoutes } from './routes/spa.js'
 
 declare module 'fastify' {
   interface FastifyContextConfig {
     /** Registered inside the public site of buildServer: open without WEB_TOKEN. */
     publicSite?: boolean
+    /** This integration needs WEB_TOKEN on loopback too. */
+    requireWebToken?: boolean
   }
 }
 
@@ -149,7 +153,8 @@ export function buildServer(
         error: 'Недопустимый заголовок Host для локального сервера',
       })
     }
-    if (requireToken && isProtectedRequest(request) && !hasValidToken(request, token)) {
+    const needsToken = request.routeOptions?.config.requireWebToken === true || (requireToken && isProtectedRequest(request))
+    if (needsToken && (token === '' || !hasValidToken(request, token))) {
       return reply
         .code(401)
         .header('WWW-Authenticate', 'Basic realm="wtbot", charset="UTF-8"')
@@ -197,7 +202,9 @@ export function buildServer(
   })
   app.register(pageRoutes)
   app.register(apiRoutes, { deps })
-  app.register(squadronDayRoutes)
+  app.register(playerDiscoveryRoutes, { deps })
+  app.register(squadronDayRoutes, { refreshLeaderboard: deps.requestSquadronLeaderboardRefresh })
+  app.register(squadronSetupRoutes, { recommend: deps.requestSquadronSetup ?? requestSquadronSetup, decisions: deps.setupDecisions })
   // The public site: every route registered in this context, its plugins'
   // included, is flagged publicSite and needs no WEB_TOKEN (isProtectedRequest).
   // The SPA is served only from a built frontend/dist: without it the bot,
@@ -209,7 +216,6 @@ export function buildServer(
     })
     publicSite.register(playerStatsRoutes, { deps })
     publicSite.register(siteRoutes, site ? { site } : {})
-    publicSite.register(legacySpaRoutes)
     if (hasSpa) publicSite.register(spaRoutes)
   })
   if (!hasSpa) {

@@ -859,7 +859,7 @@ async function beginPlayerLookup(player) {
   if (token === playerLookupToken) button.disabled = false;
 }
 
-// currentStage is the cap that plays now (it switches at 14:00 UTC of a stage's first day); the dates are the stage's UTC days.
+// currentStage is the cap for the next playable window. Dates are the stage's UTC days.
 function renderSeason(season) {
   const status = document.getElementById('season-status');
   const day = (sec) => new Date(sec * 1000).toLocaleDateString('en-GB', { day: 'numeric', month: 'short', timeZone: 'UTC' });

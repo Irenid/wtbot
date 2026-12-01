@@ -2,7 +2,6 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { buildServer } from './index.js'
 import { DASHBOARD_PATH } from './routes/pages.js'
-import { legacySpaTarget } from './routes/spa.js'
 
 const deps = {
   getBotStatus: () => ({ online: false, tag: null, guilds: 0, uptimeSec: 0 }),
@@ -260,7 +259,7 @@ test('loopback-сервер без токена не защищает и не л
 test('network mode keeps the public site open and every other route private', async () => {
   const app = buildServer(deps, undefined, { host: '0.0.0.0', token: 'test-secret' })
   try {
-    for (const url of ['/', '/clans', '/guides/psr', '/assets/index.js', '/app/clans', '/nope', '/api/vehicles']) {
+    for (const url of ['/', '/clans', '/guides/psr', '/assets/index.js', '/nope', '/api/vehicles']) {
       const response = await app.inject({ method: 'GET', url })
       assert.notEqual(response.statusCode, 401, url)
     }
@@ -273,33 +272,4 @@ test('network mode keeps the public site open and every other route private', as
   } finally {
     await app.close()
   }
-})
-
-test('legacy /app links redirect to the same page at the root', async () => {
-  const app = buildServer(deps, undefined, { host: '127.0.0.1', token: '' })
-  try {
-    const cases: Array<[string, string]> = [
-      ['/app', '/'],
-      ['/app/', '/'],
-      ['/app?lang=en', '/?lang=en'],
-      ['/app/players/12345', '/players/12345'],
-      ['/app/battles?clan=wlily&page=2', '/battles?clan=wlily&page=2'],
-      ['/app//evil.example/x', '/evil.example/x'],
-      ['/app/%5Cevil.example', '/%5Cevil.example'],
-    ]
-    for (const [url, location] of cases) {
-      const response = await app.inject({ method: 'GET', url })
-      assert.equal(response.statusCode, 301, url)
-      assert.equal(response.headers['location'], location, url)
-    }
-  } finally {
-    await app.close()
-  }
-})
-
-test('legacySpaTarget never leaves the site', () => {
-  assert.equal(legacySpaTarget('/app/\\\\evil.example'), '/evil.example')
-  assert.equal(legacySpaTarget('/app///evil.example?x=1'), '/evil.example?x=1')
-  assert.equal(legacySpaTarget('http://attacker.example/app/clans?x=1'), '/clans?x=1')
-  assert.equal(legacySpaTarget('/app'), '/')
 })

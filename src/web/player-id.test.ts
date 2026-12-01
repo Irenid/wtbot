@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import type { WtUserIdLookupResult } from '../player-stats/id-lookup.js'
+import { closeDb, initDb } from '../db/index.js'
+import { WtUserIdResolver, type WtUserIdLookupResult } from '../player-stats/id-lookup.js'
 import { buildServer } from './index.js'
 
 function deps(resolve?: (nick: string) => Promise<WtUserIdLookupResult>) {
@@ -90,6 +91,43 @@ test('POST /api/player-id is off without a resolver and rate-limited per IP', as
   } finally {
     await disabled.close()
     await app.close()
+  }
+})
+
+test('external discovery requires the bot token and exposes a discovered profile by its WT id', async () => {
+  initDb(':memory:')
+  const searched: string[] = []
+  const resolver = new WtUserIdResolver({
+    steps: [{
+      source: 'statshark', minIntervalMs: 0,
+      async find(nick) {
+        searched.push(nick)
+        return [{ wtUserId: '9001', nick }]
+      },
+    }],
+    log: () => undefined,
+  })
+  const token = 'fixture-token'
+  const app = buildServer({ ...deps(resolver.resolve.bind(resolver)), discoverPlayer: resolver.discover.bind(resolver) },
+    undefined, { token })
+  try {
+    const local = lookupRequest('NewPilot')
+    const external = { ...local, url: '/api/player-id/external' }
+    assert.equal((await app.inject(local)).statusCode, 404)
+    assert.equal((await app.inject(external)).statusCode, 401)
+    assert.deepEqual(searched, [])
+
+    const answer = await app.inject({ ...external, headers: { ...external.headers, authorization: `Bearer ${token}` } })
+    assert.equal(answer.statusCode, 200)
+    assert.deepEqual(answer.json(), { ok: true, status: 'found', wtUserId: '9001' })
+    const profile = await app.inject('/api/players/9001')
+    assert.equal(profile.statusCode, 200)
+    assert.equal(profile.json().player.nick, 'NewPilot')
+    assert.deepEqual(searched, ['NewPilot'])
+  } finally {
+    await app.close()
+    await resolver.stop()
+    closeDb()
   }
 })
 

@@ -3,6 +3,9 @@ import type {
   PlayerStatsLookupResult,
 } from '../player-stats/comparison.js'
 import type { WtUserIdLookupResult } from '../player-stats/id-lookup.js'
+import type { ParserServiceStatus } from '../parsers/service-status.js'
+import type { reviseSetupDecision, setupDecisionReceipt, setupDecisionReport, writeSetupDecision } from '../platoons/setup-decision-service.js'
+import type { SetupRequest, SetupResponse } from '../platoons/setup.js'
 
 export interface BotStatus {
   online: boolean
@@ -154,6 +157,14 @@ export interface RuntimeStats {
 export interface WebDeps {
   getBotStatus(): BotStatus
   requestSquadronLeaderboardRefresh?(core: string): void
+  requestSquadronSetup?(request: SetupRequest, now: number): Promise<SetupResponse>
+  setupDecisions?: {
+    record: typeof writeSetupDecision
+    receipt: typeof setupDecisionReceipt
+    report: typeof setupDecisionReport
+    revise: typeof reviseSetupDecision
+  }
+  getParserServiceStatus?(): ParserServiceStatus | null
   /** O(1) снимок процесса, worker pool и ingest без чтения SQLite. */
   getRuntimeStats?(): RuntimeStats
   /** Пересканировать голосовые каналы и освежить ПКР — кнопка «Обновить» на дашборде */
@@ -165,4 +176,5 @@ export interface WebDeps {
   playerIdLookup?: {
     resolve(nick: string): Promise<WtUserIdLookupResult>
   } | null
+  discoverPlayer?(nick: string): Promise<WtUserIdLookupResult>
 }

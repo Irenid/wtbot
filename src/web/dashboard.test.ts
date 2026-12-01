@@ -5,6 +5,8 @@ import {
   DASHBOARD_LATEST_ITEMS_SQL,
   explainSiteQueryPlan,
   getAnnounceStats,
+  getCommandStats,
+  getIngestStats,
   getItemByExternalId,
   getLatestItemSummaries,
   initDb,
@@ -17,8 +19,13 @@ import { PlayerStatsCoordinator } from '../player-stats/comparison.js'
 import { buildServer } from './index.js'
 import { DASHBOARD_PATH } from './routes/pages.js'
 
-test('dashboard отдаёт лёгкий кэшируемый снимок и инвалидируется после voice refresh', async () => {
+test('the dashboard caches its snapshot and invalidates it after voice refresh', async (t) => {
+  t.mock.timers.enable({ apis: ['Date'], now: Date.now() })
   initDb(':memory:')
+  assert.deepEqual(getAnnounceStats(), {
+    baselineId: null, pending: 0, unattempted: 0, retrying: 0, sent: 0, failed: 0,
+  })
+  assert.equal(getIngestStats().pending, 0)
   saveItems('wt-replays', [
     { externalId: 'announce-first', title: 'Анонс 1', data: {} },
     { externalId: 'announce-pending', title: 'Анонс 2', data: {} },
@@ -46,15 +53,30 @@ test('dashboard отдаёт лёгкий кэшируемый снимок и �
     title: 'Первая запись',
     data: { payload: 'x'.repeat(100_000) },
   }])
+  const earlierAnnounce = getItemByExternalId('wt-replays', 'announce-first')
+  assert.ok(earlierAnnounce)
+  setBotState('battles:lastAnnouncedId', String(earlierAnnounce.id))
+  assert.deepEqual(getAnnounceStats(), {
+    baselineId: earlierAnnounce.id, pending: 1, unattempted: 0, retrying: 1, sent: 0, failed: 1,
+  })
+  setBotState('battles:lastAnnouncedId', String(failedAnnounce.id))
+  assert.deepEqual(getAnnounceStats(), {
+    baselineId: failedAnnounce.id, pending: 0, unattempted: 0, retrying: 0, sent: 0, failed: 0,
+  })
+  setBotState('battles:lastAnnouncedId', '0')
+  assert.equal(getCommandStats().total, 0)
   recordCommandUse('stats', null, 'test-user')
 
   let refreshes = 0
+  let refreshRequests = 0
+  const releaseRefresh = Promise.withResolvers<void>()
   let siteStatsReads = 0
   const app = buildServer(
     {
       getBotStatus: () => ({ online: true, tag: 'wtbot#test', guilds: 2, uptimeSec: 60 }),
       refreshVoice: async () => {
         refreshes += 1
+        await releaseRefresh.promise
         saveItems('demo', [{
           externalId: 'second',
           title: 'Вторая запись',
@@ -78,6 +100,13 @@ test('dashboard отдаёт лёгкий кэшируемый снимок и �
       },
     },
   )
+  app.addHook('preHandler', (request, _reply, done) => {
+    done()
+    // Let both requests enter the handler before the shared refresh finishes.
+    if (request.method === 'POST' && request.url === '/api/voice/refresh' && ++refreshRequests === 2) {
+      releaseRefresh.resolve()
+    }
+  })
 
   try {
     const first = await app.inject({ method: 'GET', url: '/api/dashboard' })
@@ -87,6 +116,7 @@ test('dashboard отдаёт лёгкий кэшируемый снимок и �
     assert.equal(firstBody.ok, true)
     assert.equal(firstBody.runtime, null)
     assert.equal(firstBody.commands.total, 1)
+    assert.equal(firstBody.ingest.pending, 3)
     assert.equal(firstBody.announce.pending, 2)
     assert.equal(firstBody.recentItems[0].title, 'Первая запись')
     assert.equal('data' in firstBody.recentItems[0], false)
@@ -102,11 +132,18 @@ test('dashboard отдаёт лёгкий кэшируемый снимок и �
     assert.equal(siteStatsA.json().battlesTotal, 30)
     assert.equal(siteStatsB.json().players, 10)
 
-    const refreshed = await app.inject({ method: 'POST', url: '/api/voice/refresh' })
+    const refresh = { method: 'POST', url: '/api/voice/refresh' } as const
+    const [refreshed, coalesced] = await Promise.all([app.inject(refresh), app.inject(refresh)])
     assert.equal(refreshed.statusCode, 200)
+    assert.equal(coalesced.statusCode, 200)
+    assert.deepEqual(coalesced.json(), refreshed.json())
     assert.equal(refreshes, 1)
+    const limited = await app.inject(refresh)
+    assert.equal(limited.statusCode, 429)
+    assert.equal(limited.headers['retry-after'], '5')
     const afterRefresh = await app.inject({ method: 'GET', url: '/api/dashboard' })
     assert.equal(afterRefresh.json().recentItems[0].title, 'Вторая запись')
+    assert.equal(afterRefresh.json().items.total, firstBody.items.total + 1)
 
     const page = await app.inject({ method: 'GET', url: DASHBOARD_PATH })
     assert.equal(page.statusCode, 200)

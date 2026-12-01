@@ -14,8 +14,7 @@ import {
   getVoicePresence,
 } from '../../db/index.js'
 import { decorateTag } from '../../wrpl/render-battle.js'
-import { wtBrowserMetrics } from '../../parsers/sources/wt-browser.js'
-import { wtSessionStatus, wtTransportMode, wtTransportRoutes } from '../../parsers/sources/wt-request.js'
+import { getWtTransportStatus } from '../../parsers/service-status.js'
 import { psrFormulaCheck } from '../../wrpl/battle-psr.js'
 
 const DASHBOARD_SNAPSHOT_TTL_MS = 15_000
@@ -67,7 +66,7 @@ export const apiRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { de
   const voiceRefreshRateLimitMs = 5_000
   let voiceRefreshNotBefore = 0
   let voiceRefreshInFlight: ReturnType<WebDeps['refreshVoice']> | null = null
-  let dashboardSnapshot: {
+  let coreSnapshot: {
     builtAt: number
     data: {
       commands: ReturnType<typeof getCommandStats>
@@ -75,15 +74,19 @@ export const apiRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { de
       items: ReturnType<typeof getItemStats>
       ingest: ReturnType<typeof getIngestStats>
       announce: ReturnType<typeof getAnnounceStats>
-      season: ReturnType<typeof getClanSeasonContext>
+    }
+  } | null = null
+  let dashboardExtra: {
+    builtAt: number
+    data: {
       voice: ReturnType<typeof voiceDashboardPayload>
       recentItems: ReturnType<typeof getLatestItemSummaries>
     }
   } | null = null
 
-  function cachedDashboardSnapshot(now = Date.now()) {
-    if (!dashboardSnapshot || now - dashboardSnapshot.builtAt >= DASHBOARD_SNAPSHOT_TTL_MS) {
-      dashboardSnapshot = {
+  function cachedCoreSnapshot(now = Date.now()) {
+    if (!coreSnapshot || now - coreSnapshot.builtAt >= DASHBOARD_SNAPSHOT_TTL_MS) {
+      coreSnapshot = {
         builtAt: now,
         data: {
           commands: getCommandStats(),
@@ -91,19 +94,37 @@ export const apiRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { de
           items: getItemStats(),
           ingest: getIngestStats(),
           announce: getAnnounceStats(),
-          season: getClanSeasonContext(Math.floor(now / 1_000)),
+        },
+      }
+    }
+    return coreSnapshot
+  }
+
+  function cachedDashboardSnapshot(now = Date.now()) {
+    const core = cachedCoreSnapshot(now)
+    if (!dashboardExtra || now - dashboardExtra.builtAt >= DASHBOARD_SNAPSHOT_TTL_MS) {
+      dashboardExtra = {
+        builtAt: core.builtAt,
+        data: {
           voice: voiceDashboardPayload(),
           recentItems: getLatestItemSummaries(8),
         },
       }
     }
-    return dashboardSnapshot
+    return {
+      builtAt: core.builtAt,
+      data: {
+        ...core.data,
+        ...dashboardExtra.data,
+      },
+    }
   }
 
   app.get('/health', async () => ({ ok: true }))
 
   app.get('/api/stats', async (_request, reply) => {
-    const snapshot = cachedDashboardSnapshot()
+    const snapshot = cachedCoreSnapshot()
+    const parser = deps.getParserServiceStatus?.()
     void reply.header('Cache-Control', 'private, max-age=5, stale-while-revalidate=10')
     return {
       bot: deps.getBotStatus(),
@@ -112,8 +133,9 @@ export const apiRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { de
       items: snapshot.data.items,
       ingest: snapshot.data.ingest,
       announce: snapshot.data.announce,
-      season: snapshot.data.season,
-      wtTransport: { mode: wtTransportMode(), routes: wtTransportRoutes(), session: wtSessionStatus(), ...wtBrowserMetrics() },
+      season: getClanSeasonContext(),
+      wtTransport: parser?.wtTransport ?? getWtTransportStatus(),
+      ...(parser === undefined ? {} : { parserService: { online: parser !== null } }),
       psrFormula: psrFormulaCheck(),
     }
   })
@@ -121,6 +143,7 @@ export const apiRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { de
   app.get('/api/dashboard', async (_request, reply) => {
     const now = Date.now()
     const snapshot = cachedDashboardSnapshot(now)
+    const parser = deps.getParserServiceStatus?.()
     void reply.header('Cache-Control', 'private, max-age=5, stale-while-revalidate=10')
     return {
       ok: true,
@@ -129,8 +152,10 @@ export const apiRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { de
       refreshAfterMs: DASHBOARD_SNAPSHOT_TTL_MS,
       bot: deps.getBotStatus(),
       runtime: deps.getRuntimeStats?.() ?? null,
-      wtTransport: { mode: wtTransportMode(), routes: wtTransportRoutes(), session: wtSessionStatus(), ...wtBrowserMetrics() },
+      wtTransport: parser?.wtTransport ?? getWtTransportStatus(),
+      ...(parser === undefined ? {} : { parserService: { online: parser !== null } }),
       ...snapshot.data,
+      season: getClanSeasonContext(Math.floor(now / 1_000)),
     }
   })
 
@@ -190,7 +215,8 @@ export const apiRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { de
     voiceRefreshInFlight = refresh
     try {
       const result = await refresh
-      dashboardSnapshot = null
+      coreSnapshot = null
+      dashboardExtra = null
       return { ok: true, ...result }
     } finally {
       if (voiceRefreshInFlight === refresh) voiceRefreshInFlight = null

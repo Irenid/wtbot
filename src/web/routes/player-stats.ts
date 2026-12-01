@@ -1,4 +1,4 @@
-import type { FastifyPluginAsync, FastifyReply } from 'fastify'
+import type { FastifyInstance, FastifyPluginAsync, FastifyReply } from 'fastify'
 import type { PlayerStatsLookupInput } from '../../player-stats/comparison.js'
 import type { WebDeps } from '../types.js'
 
@@ -86,7 +86,6 @@ function passRateLimit(limit: RateLimit, ip: string, reply: FastifyReply, error:
 
 export const playerStatsRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { deps }) => {
   const statsLimit = rateLimit(STATS_PER_IP_LIMIT, STATS_GLOBAL_LIMIT)
-  const idLimit = rateLimit(ID_PER_IP_LIMIT, ID_GLOBAL_LIMIT)
 
   app.post<{ Body: PlayerStatsLookupInput }>('/api/player-stats', {
     schema: {
@@ -138,11 +137,24 @@ export const playerStatsRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (a
     return { ok: true, stats: result.stats }
   })
 
-  /**
-   * WT user id of a nick known locally without one (a squadron member never seen
-   * in replays). `found` is stored, so the roster links the id from then on.
-   */
-  app.post<{ Body: { nick: string } }>('/api/player-id', {
+  const lookup = deps.playerIdLookup
+  registerIdLookup(app, '/api/player-id', lookup ? (nick) => lookup.resolve(nick) : undefined)
+}
+
+/** Candidate reports can request an exact external match before a player enters the local data. */
+export const playerDiscoveryRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { deps }) => {
+  registerIdLookup(app, '/api/player-id/external', deps.discoverPlayer, true)
+}
+
+function registerIdLookup(
+  app: FastifyInstance,
+  path: string,
+  lookup: WebDeps['discoverPlayer'],
+  requireWebToken = false,
+): void {
+  const idLimit = rateLimit(ID_PER_IP_LIMIT, ID_GLOBAL_LIMIT)
+  app.post<{ Body: { nick: string } }>(path, {
+    config: { requireWebToken },
     schema: {
       body: {
         type: 'object',
@@ -153,7 +165,6 @@ export const playerStatsRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (a
     },
   }, async (request, reply) => {
     reply.header('Cache-Control', 'no-store')
-    const lookup = deps.playerIdLookup
     if (!lookup) {
       return reply.code(503).send({ ok: false, code: 'DISABLED', error: 'WT user id lookup is disabled' })
     }
@@ -165,7 +176,7 @@ export const playerStatsRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (a
 
     let timer: NodeJS.Timeout | undefined
     const result = await Promise.race([
-      lookup.resolve(nick),
+      lookup(nick),
       new Promise<null>((resolve) => { timer = setTimeout(resolve, ID_LOOKUP_WAIT_MS, null) }),
     ]).finally(() => clearTimeout(timer))
     if (result === null) return reply.code(202).send({ ok: true, status: 'pending', wtUserId: null })
@@ -183,7 +194,7 @@ export const playerStatsRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (a
           .code(503)
           .send({ ok: false, code: 'BUSY', error: 'Too many WT user id lookups queued', retryAfterSec: ID_BUSY_RETRY_SEC })
       case 'error':
-        return reply.code(502).send({ ok: false, code: 'LOOKUP_FAILED', error: 'No WT user id source answered; try again later' })
+        return reply.code(502).send({ ok: false, code: 'LOOKUP_FAILED', error: 'The WT user id lookup was incomplete; try again later' })
     }
   })
 }
