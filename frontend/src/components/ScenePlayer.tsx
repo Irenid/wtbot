@@ -1,574 +1,433 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { battleMapUrl, type BattleScene, type SceneUnit, type VehicleDict } from '../api'
-import { t, useLocale } from '../i18n'
-import { fmtInt } from '../lib/format'
+import { t, tp, useLocale } from '../i18n'
+import { containsPoint, FIT_CAMERA, formatReplayTime, mapBounds, mapForPoint, type MapCamera, type MapKind, type WorldPoint } from '../lib/scene-map'
+import { SceneMap } from './SceneMap'
+import type { SceneLayers } from './scene-canvas'
 import { SegControl } from './ui'
+import './scene-player.css'
 
-// An interactive "map video": Canvas 2D over the tactical map (or a grid). React
-// handles only the controls; the frame is drawn in requestAnimationFrame from
-// mutable state (time and filters in a ref) to hold 60 fps. The map is the
-// game's ground map, or its air map around the flights (scene.map.air).
+type View = 'overview' | 'replay'
+type Pane = 'events' | 'players'
+type EventKey = number | 'end'
 
-type MapKind = 'ground' | 'air'
-
-const TEAM_COLORS = ['#5f80f2', '#d0731f'] as const
-const TEAM_BRIGHT = ['#7f9bff', '#f2984a'] as const
-const NEUTRAL_COLOR = '#7d7885'
-const TRAIL_MS = 45_000
-const KILL_FLASH_MS = 2_500
-/** A unit disappears a few seconds after its track ends (death or leaving). */
-const LINGER_MS = 5_000
-const SPEEDS = [1, 4, 16] as const
-/** An event stays highlighted in the feed this long after it happens. */
-const FEED_RECENT_MS = 40_000
-
-interface PlayerState {
-  timeMs: number
-  playing: boolean
-  speed: number
-  showTeams: [boolean, boolean]
-  showAir: boolean
-  showTraj: boolean
-  showKills: boolean
-  showZones: boolean
-  focusUserId: string | null
+interface ReplayEvent {
+  key: EventKey
+  time: number
+  text: string
+  extra: string
+  point: WorldPoint | null
 }
 
-function formatClock(ms: number): string {
-  const total = Math.max(0, Math.floor(ms / 1000))
-  const m = Math.floor(total / 60)
-  const s = total % 60
-  return `${m}:${String(s).padStart(2, '0')}`
-}
+const SPEEDS = ['1', '4', '16'] as const
+const EVENT_PAGE_SIZE = 100
 
-/** The unit's position at t: linear interpolation between the neighbouring track points. */
-function unitPosition(unit: SceneUnit, t: number): [number, number] | null {
-  const path = unit.path
-  if (path.length === 0) return null
-  const first = path[0]!
-  const last = path[path.length - 1]!
-  if (t < first[0]) return null
-  if (t > last[0] + LINGER_MS) return null
-  if (t >= last[0]) return [last[1], last[2]]
-  let lo = 0
-  let hi = path.length - 1
-  while (hi - lo > 1) {
-    const mid = (lo + hi) >> 1
-    if (path[mid]![0] <= t) lo = mid
-    else hi = mid
+function useMapImage(url: string | null) {
+  const [results, setResults] = useState<Record<string, HTMLImageElement | null>>({})
+  const result = url === null ? undefined : results[url]
+  useEffect(() => {
+    if (url === null || result !== undefined) return
+    const image = new Image()
+    image.onload = () => setResults((previous) => ({ ...previous, [url]: image }))
+    image.onerror = () => setResults((previous) => ({ ...previous, [url]: null }))
+    image.src = url
+    return () => {
+      image.onload = null
+      image.onerror = null
+    }
+  }, [url, result])
+
+  const retry = () => {
+    if (url === null) return
+    setResults((previous) => {
+      const next = { ...previous }
+      delete next[url]
+      return next
+    })
   }
-  const a = path[lo]!
-  const b = path[hi]!
-  const span = b[0] - a[0]
-  const k = span > 0 ? (t - a[0]) / span : 0
-  return [a[1] + (b[1] - a[1]) * k, a[2] + (b[2] - a[2]) * k]
+  return { image: result ?? null, failed: result === null, loading: url !== null && result === undefined, retry }
 }
 
-export function ScenePlayer({ scene, dict, battleKey }: {
+export function ScenePlayer({ scene, dict, battleKey, teamNames }: {
   scene: BattleScene
   dict: VehicleDict
   battleKey: string
+  teamNames: ReadonlyMap<number, string>
 }) {
   const { locale } = useLocale()
-  const canvasRef = useRef<HTMLCanvasElement>(null)
-  const boxRef = useRef<HTMLDivElement>(null)
-  const stateRef = useRef<PlayerState>({
-    timeMs: 0,
-    playing: false,
-    speed: 4,
-    showTeams: [true, true],
-    showAir: true,
-    showTraj: true,
-    showKills: true,
-    showZones: true,
-    focusUserId: null,
+  const viewportRef = useRef<HTMLDivElement>(null)
+  const timeRef = useRef(0)
+  const [time, setTime] = useState(0)
+  const [playing, setPlaying] = useState(false)
+  const [speed, setSpeed] = useState<(typeof SPEEDS)[number]>('4')
+  const [view, setView] = useState<View>('overview')
+  const [mapKind, setMapKind] = useState<MapKind>(scene.map.available || !scene.map.air ? 'ground' : 'air')
+  const [cameras, setCameras] = useState<Record<MapKind, MapCamera>>({ ground: FIT_CAMERA, air: FIT_CAMERA })
+  const [layers, setLayers] = useState<SceneLayers>(() => {
+    const rosterIds = new Set(scene.players.map((player) => player.userId))
+    return {
+      team1: true, team2: true, air: true, trajectories: true, kills: true, zones: true,
+      other: !scene.units.some((unit) => unit.userId !== null && rosterIds.has(unit.userId)),
+    }
   })
-  // The UI mirror: updated by a timer, not every frame.
-  const [uiTime, setUiTime] = useState(0)
-  const [uiPlaying, setUiPlaying] = useState(false)
-  const [uiSpeed, setUiSpeed] = useState(4)
-  const [showTeams, setShowTeams] = useState<[boolean, boolean]>([true, true])
-  const [showAir, setShowAir] = useState(true)
-  const [showTraj, setShowTraj] = useState(true)
-  const [showKills, setShowKills] = useState(true)
-  const [showZones, setShowZones] = useState(true)
   const [focusUserId, setFocusUserId] = useState<string | null>(null)
-  const [mapKind, setMapKind] = useState<MapKind>('ground')
-  // The loaded image with its kind: after a switch the other kind's image is not drawn over the new bounds.
-  const [loadedMap, setLoadedMap] = useState<{ kind: MapKind; image: HTMLImageElement } | null>(null)
-  const airView = scene.map.air?.view ?? null
-  const kind: MapKind = mapKind === 'air' && airView ? 'air' : 'ground'
-  const mapImage = loadedMap?.kind === kind ? loadedMap.image : null
-  const bounds = kind === 'air' && airView ? airView : scene.worldBounds
-  // The game's maps draw the capture zones themselves (the ground map when it comes from the game files).
-  const zonesOnMap = kind === 'air' || scene.map.team !== undefined
+  const [selectedEvent, setSelectedEvent] = useState<EventKey | null>(null)
+  const [pane, setPane] = useState<Pane>('events')
+  const [eventLimit, setEventLimit] = useState(EVENT_PAGE_SIZE)
 
-  const teamByUser = useMemo(() => {
-    const map = new Map<string, number>()
-    for (const player of scene.players) map.set(player.userId, player.team)
-    return map
-  }, [scene])
+  const bounds = mapBounds(scene, mapKind)
+  const hasTerrain = mapKind === 'ground' ? scene.map.available : Boolean(scene.map.air)
+  const url = hasTerrain ? battleMapUrl(battleKey, { team: scene.map.team, kind: mapKind, v: scene.v, revision: scene.revision }) : null
+  const terrain = useMapImage(url)
+  const zonesOnImage = mapKind === 'air' || scene.map.team !== undefined || scene.map.snapshot === true
 
-  const nickByUser = useMemo(() => {
-    const map = new Map<string, string>()
-    for (const player of scene.players) map.set(player.userId, player.nick)
-    return map
-  }, [scene])
-
-  useEffect(() => {
-    stateRef.current.showTeams = showTeams
-    stateRef.current.showAir = showAir
-    stateRef.current.showTraj = showTraj
-    stateRef.current.showKills = showKills
-    stateRef.current.showZones = showZones
-    stateRef.current.focusUserId = focusUserId
-  }, [showTeams, showAir, showTraj, showKills, showZones, focusUserId])
-
-  useEffect(() => {
-    if (kind === 'ground' && !scene.map.available) return
-    const image = new Image()
-    image.onload = () => setLoadedMap({ kind, image })
-    image.src = battleMapUrl(battleKey, { team: scene.map.team, kind, v: scene.v })
-    return () => { image.onload = null }
-  }, [scene, battleKey, kind])
-
-  // The main drawing loop.
-  useEffect(() => {
-    const canvas = canvasRef.current
-    const box = boxRef.current
-    if (!canvas || !box) return
-    const context = canvas.getContext('2d')
-    if (!context) return
-
-    const [x0, z0, x1, z1] = bounds
-    const worldW = Math.max(1, x1 - x0)
-    const worldH = Math.max(1, z1 - z0)
-
-    let raf = 0
-    let lastFrameAt = performance.now()
-    let disposed = false
-    let lastSignature = ''
-
-    const draw = (now: number): void => {
-      if (disposed) return
-      const state = stateRef.current
-      const dt = now - lastFrameAt
-      lastFrameAt = now
-      if (state.playing) {
-        state.timeMs = Math.min(scene.endTimeMs, state.timeMs + dt * state.speed)
-        if (state.timeMs >= scene.endTimeMs) state.playing = false
-      }
-      const t = state.timeMs
-
-      const dpr = Math.min(2, window.devicePixelRatio || 1)
-      const cssW = box.clientWidth
-      const cssH = Math.max(320, Math.min(640, Math.round(cssW * (worldH / worldW))))
-      if (canvas.width !== Math.round(cssW * dpr) || canvas.height !== Math.round(cssH * dpr)) {
-        canvas.width = Math.round(cssW * dpr)
-        canvas.height = Math.round(cssH * dpr)
-        canvas.style.height = `${cssH}px`
-      }
-      const W = canvas.width
-      const H = canvas.height
-
-      // A static frame (paused, battle over) is not redrawn 60 times a second: it changes only with
-      // the time, size, filters or focus.
-      const signature = [
-        t, W, H, state.showZones, state.showAir, state.showTeams[0], state.showTeams[1],
-        state.showTraj, state.showKills, state.focusUserId ?? '',
-      ].join('|')
-      if (signature === lastSignature) {
-        raf = requestAnimationFrame(draw)
-        return
-      }
-      lastSignature = signature
-
-      const scale = Math.min(W / worldW, H / worldH)
-      const ox = (W - worldW * scale) / 2
-      const oy = (H - worldH * scale) / 2
-      const wx = (x: number): number => ox + (x - x0) * scale
-      const wz = (z: number): number => oy + (z1 - z) * scale
-
-      context.clearRect(0, 0, W, H)
-      context.fillStyle = '#0f0e13'
-      context.fillRect(0, 0, W, H)
-
-      if (mapImage) {
-        // As the game draws it: a dimmed map read too dull (owner, 2026-10-22).
-        context.drawImage(mapImage, wx(x0), wz(z1), worldW * scale, worldH * scale)
-      } else {
-        // A 500 m grid for orientation without a map image (5 km over the air view's tens of km).
-        const step = worldW > 10_000 ? 5_000 : 500
-        context.strokeStyle = '#26232c'
-        context.lineWidth = 1
-        for (let gx = Math.ceil(x0 / step) * step; gx <= x1; gx += step) {
-          context.beginPath()
-          context.moveTo(wx(gx), wz(z0))
-          context.lineTo(wx(gx), wz(z1))
-          context.stroke()
-        }
-        for (let gz = Math.ceil(z0 / step) * step; gz <= z1; gz += step) {
-          context.beginPath()
-          context.moveTo(wx(x0), wz(gz))
-          context.lineTo(wx(x1), wz(gz))
-          context.stroke()
-        }
-      }
-
-      // Capture zones, unless the map image draws them.
-      if (state.showZones && !(mapImage && zonesOnMap)) {
-        for (const zone of scene.zones) {
-          const zx = wx(zone.x)
-          const zy = wz(zone.z)
-          context.beginPath()
-          context.arc(zx, zy, 11 * dpr, 0, Math.PI * 2)
-          context.strokeStyle = 'rgba(184, 179, 172, 0.8)'
-          context.setLineDash([5 * dpr, 4 * dpr])
-          context.lineWidth = 1.5 * dpr
-          context.stroke()
-          context.setLineDash([])
-          context.fillStyle = 'rgba(242, 239, 230, 0.9)'
-          context.font = `${10 * dpr}px "Segoe UI", system-ui, sans-serif`
-          context.textAlign = 'center'
-          context.textBaseline = 'middle'
-          context.fillText(zone.name.slice(0, 1).toUpperCase(), zx, zy)
-        }
-      }
-
-      for (const unit of scene.units) {
-        if (!state.showAir && unit.source === 'air') continue
-        const team = unit.userId !== null ? teamByUser.get(unit.userId) : undefined
-        if (team === 1 && !state.showTeams[0]) continue
-        if (team === 2 && !state.showTeams[1]) continue
-        const position = unitPosition(unit, t)
-        if (!position) continue
-        const focused = state.focusUserId !== null && unit.userId === state.focusUserId
-        const dimmed = state.focusUserId !== null && !focused
-        const color = team === 1 ? TEAM_COLORS[0] : team === 2 ? TEAM_COLORS[1] : NEUTRAL_COLOR
-
-        // The track's tail over the last TRAIL_MS.
-        if (state.showTraj) {
-          context.beginPath()
-          let started = false
-          for (const point of unit.path) {
-            if (point[0] < t - TRAIL_MS) continue
-            if (point[0] > t) break
-            const px = wx(point[1])
-            const py = wz(point[2])
-            if (started) context.lineTo(px, py)
-            else { context.moveTo(px, py); started = true }
-          }
-          if (started) {
-            context.lineTo(wx(position[0]), wz(position[1]))
-            context.strokeStyle = color
-            context.globalAlpha = dimmed ? 0.12 : unit.source === 'air' ? 0.5 : 0.65
-            context.lineWidth = (focused ? 2.4 : 1.4) * dpr
-            if (unit.source === 'air') context.setLineDash([4 * dpr, 3 * dpr])
-            context.stroke()
-            context.setLineDash([])
-            context.globalAlpha = 1
-          }
-        }
-
-        // The unit itself.
-        const ux = wx(position[0])
-        const uy = wz(position[1])
-        context.beginPath()
-        context.arc(ux, uy, (focused ? 5.5 : unit.source === 'air' ? 3 : 4) * dpr, 0, Math.PI * 2)
-        context.fillStyle = color
-        context.globalAlpha = dimmed ? 0.25 : 1
-        context.fill()
-        if (focused) {
-          context.strokeStyle = '#f2efe6'
-          context.lineWidth = 1.5 * dpr
-          context.stroke()
-        }
-        if ((focused || scale * worldW > 700) && unit.userId && !dimmed) {
-          const nick = nickByUser.get(unit.userId)
-          if (nick) {
-            context.font = `${9 * dpr}px "Segoe UI", system-ui, sans-serif`
-            context.textAlign = 'left'
-            context.textBaseline = 'bottom'
-            // A dark halo keeps the light name readable over snow and sand.
-            context.strokeStyle = 'rgba(15, 14, 19, 0.75)'
-            context.lineWidth = 3 * dpr
-            context.lineJoin = 'round'
-            context.strokeText(nick, ux + 6 * dpr, uy - 4 * dpr)
-            context.fillStyle = 'rgba(242, 239, 230, 0.9)'
-            context.fillText(nick, ux + 6 * dpr, uy - 4 * dpr)
-          }
-        }
-        context.globalAlpha = 1
-      }
-
-      // Kill markers: a flash around the moment of the kill.
-      if (state.showKills) {
-        for (const kill of scene.kills) {
-          if (kill.x === null || kill.z === null) continue
-          const age = t - kill.t
-          if (age < 0 || age > KILL_FLASH_MS) continue
-          const kx = wx(kill.x)
-          const ky = wz(kill.z)
-          const alpha = 1 - age / KILL_FLASH_MS
-          const radius = (4 + (age / KILL_FLASH_MS) * 10) * dpr
-          context.globalAlpha = alpha
-          context.strokeStyle = '#ff8fa3'
-          context.lineWidth = 1.6 * dpr
-          context.beginPath()
-          context.moveTo(kx - radius, ky - radius)
-          context.lineTo(kx + radius, ky + radius)
-          context.moveTo(kx + radius, ky - radius)
-          context.lineTo(kx - radius, ky + radius)
-          context.stroke()
-          context.globalAlpha = 1
-        }
-      }
-
-      raf = requestAnimationFrame(draw)
+  const players = useMemo(() => new Map(scene.players.map((player) => [player.userId, player])), [scene.players])
+  const tracks = useMemo(() => {
+    const byPlayer = new Map<string, SceneUnit[]>()
+    for (const unit of scene.units) {
+      if (unit.userId === null) continue
+      const path = byPlayer.get(unit.userId)
+      if (path) path.push(unit)
+      else byPlayer.set(unit.userId, [unit])
     }
-    raf = requestAnimationFrame(draw)
-    return () => {
-      disposed = true
-      cancelAnimationFrame(raf)
-    }
-  }, [scene, mapImage, teamByUser, nickByUser, bounds, zonesOnMap])
+    return byPlayer
+  }, [scene.units])
 
-  // Sync the UI's time mirror (10 times a second is enough).
+  const roster = useMemo(() => {
+    const teams = new Map<number, BattleScene['players']>()
+    for (const player of scene.players) {
+      if (!tracks.has(player.userId)) continue
+      const team = teams.get(player.team)
+      if (team) team.push(player)
+      else teams.set(player.team, [player])
+    }
+    return [...teams].sort(([a], [b]) => a - b)
+  }, [scene.players, tracks])
+
+  const events = useMemo(() => {
+    const nick = (id: string | null) => (id === null ? undefined : players.get(id)?.nick) ?? t('scene.feed.unknown')
+    const entries: ReplayEvent[] = scene.kills.map((kill, index) => ({
+      key: index,
+      time: kill.t,
+      text: t('scene.feed.kill', { killer: nick(kill.killerId), victim: nick(kill.victimId) }),
+      extra: dict[kill.weapon]?.name ?? kill.weapon,
+      point: kill.x === null || kill.z === null ? null : [kill.x, kill.z],
+    }))
+    if (scene.teamWon > 0) {
+      const team = teamNames.get(scene.teamWon) ?? t('battlePage.team', { n: scene.teamWon })
+      entries.push({ key: 'end', time: scene.endTimeMs, text: t('battlePage.victory', { team }), extra: '', point: null })
+    }
+    return entries.sort((a, b) => a.time - b.time)
+  }, [scene, players, dict, teamNames, locale])
+
+  const eventMarks = useMemo(() => [...new Set(events.map(({ time }) =>
+    Math.min(100, Math.max(0, Math.round(time / scene.endTimeMs * 100))),
+  ))], [events, scene.endTimeMs])
+
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      setUiTime(stateRef.current.timeMs)
-      setUiPlaying(stateRef.current.playing)
-    }, 100)
-    return () => window.clearInterval(timer)
-  }, [])
-
-  // The event feed: kills and the battle's end, synced with the map.
-  const feed = useMemo(() => {
-    const entries = scene.kills
-      .filter((kill) => kill.killerId !== null || kill.victimId !== null)
-      .slice(0, 200)
-      .map((kill, index) => ({
-        key: `k${index}`,
-        t: kill.t,
-        dot: '#ff8fa3',
-        text: t('scene.feed.kill', {
-          killer: kill.killerId ? nickByUser.get(kill.killerId) ?? t('scene.feed.ai') : t('scene.feed.ai'),
-          victim: kill.victimId ? nickByUser.get(kill.victimId) ?? t('scene.feed.ai') : t('scene.feed.ai'),
-        }),
-        extra: dict[kill.weapon]?.name ?? kill.weapon,
-      }))
-    if (scene.teamWon !== 0) {
-      entries.push({
-        key: 'end',
-        t: scene.endTimeMs,
-        dot: 'var(--ok)',
-        text: t('scene.feed.finale', { n: scene.teamWon }),
-        extra: '',
-      })
+    if (!playing) return
+    let last = performance.now()
+    let lastUpdate = last
+    const advance = (now: number) => {
+      const delta = Math.min(250, Math.max(0, now - last))
+      last = now
+      timeRef.current = Math.min(scene.endTimeMs, timeRef.current + delta * Number(speed))
+      const ended = timeRef.current >= scene.endTimeMs
+      if (ended || now - lastUpdate >= 100) {
+        setTime(timeRef.current)
+        lastUpdate = now
+      }
+      if (ended) setPlaying(false)
+      else raf = requestAnimationFrame(advance)
     }
-    return entries.sort((a, b) => a.t - b.t)
-  }, [scene, nickByUser, dict, locale])
+    let raf = requestAnimationFrame(advance)
+    return () => cancelAnimationFrame(raf)
+  }, [playing, speed, scene.endTimeMs])
 
-  const seek = (ms: number): void => {
-    stateRef.current.timeMs = Math.max(0, Math.min(scene.endTimeMs, ms))
-    stateRef.current.playing = false
-    setUiTime(stateRef.current.timeMs)
-    setUiPlaying(false)
+  const showMapOnSmallScreen = () => {
+    const viewport = viewportRef.current
+    if (viewport && viewport.getBoundingClientRect().bottom < 120) viewport.scrollIntoView({ block: 'start' })
   }
 
-  const rosterChip = (player: BattleScene['players'][number]) => {
-    const focused = focusUserId === player.userId
-    const dimmedByFocus = focusUserId !== null && !focused
-    return (
-      <button
-        key={player.userId}
-        type="button"
-        className="roster-chip"
-        style={{
-          ...(focused ? { borderColor: 'var(--accent)', color: 'var(--ink)' } : {}),
-          ...(dimmedByFocus ? { opacity: 0.55 } : {}),
-        }}
-        onClick={() => setFocusUserId(focused ? null : player.userId)}
-        title={focused ? t('scene.focus.clear') : t('scene.focus.set', { nick: player.nick })}
-      >
-        <span
-          style={{
-            width: 7, height: 7, borderRadius: '50%', flex: 'none',
-            background: player.team === 1 ? TEAM_BRIGHT[0] : player.team === 2 ? TEAM_BRIGHT[1] : NEUTRAL_COLOR,
-          }}
-        />
-        {player.nick}
-      </button>
-    )
+  const seek = (ms: number, key: EventKey | null = null) => {
+    timeRef.current = Math.max(0, Math.min(scene.endTimeMs, ms))
+    setTime(timeRef.current)
+    setPlaying(false)
+    setView('replay')
+    setSelectedEvent(key)
   }
+
+  const chooseEvent = (event: ReplayEvent) => {
+    seek(event.time, event.key)
+    if (event.point !== null) {
+      const point = event.point
+      const kind = mapForPoint(scene, mapKind, point)
+      if (kind !== null) {
+        setMapKind(kind)
+        setCameras((previous) => {
+          const camera = previous[kind]
+          return camera.zoom === 1 ? previous : { ...previous, [kind]: { ...camera, center: point } }
+        })
+        setLayers((previous) => ({ ...previous, kills: true }))
+      }
+    }
+    showMapOnSmallScreen()
+  }
+
+  const focusPlayer = (userId: string) => {
+    if (focusUserId === userId) {
+      setFocusUserId(null)
+      return
+    }
+    const player = players.get(userId)
+    const units = tracks.get(userId)
+    if (!player || !units) return
+    setFocusUserId(userId)
+    const airOnly = units.every((unit) => unit.source === 'air')
+    setLayers((previous) => ({
+      ...previous,
+      team1: previous.team1 || player.team === 1,
+      team2: previous.team2 || player.team === 2,
+      air: previous.air || airOnly,
+      trajectories: true,
+    }))
+    if (mapKind === 'ground' && scene.map.air && airOnly &&
+        !units.some((unit) => unit.path.some(([, x, z]) => containsPoint(scene.worldBounds, [x, z])))) setMapKind('air')
+  }
+
+  const selected = events.find((event) => event.key === selectedEvent)
+  const selectedOnMap = selected?.point ? mapForPoint(scene, mapKind, selected.point) : null
+  const focused = focusUserId === null ? undefined : players.get(focusUserId)
+  const focusedVehicles = focused
+    ? [...new Set((tracks.get(focused.userId) ?? []).map((unit) => dict[unit.model]?.name ?? unit.model).filter(Boolean))]
+    : []
+  const overview = view === 'overview'
+  const hasAirTracks = scene.units.some((unit) => unit.source === 'air')
+  const hasOtherUnits = scene.units.some((unit) => unit.userId === null || !players.has(unit.userId))
+  const atOrAfter = events.findIndex((event) => event.time >= time)
+  const prevEvent = overview || atOrAfter === 0 ? undefined : events[atOrAfter < 0 ? events.length - 1 : atOrAfter - 1]
+  const nextEvent = events.find((event) => overview || event.time > time)
+  const clock = formatReplayTime(time)
+  const duration = formatReplayTime(scene.endTimeMs)
+  const layerOptions = [
+    { key: 'trajectories', label: t('scene.toggle.traj'), swatch: 'path', show: scene.units.length > 0 },
+    { key: 'kills', label: t('scene.toggle.kills'), swatch: 'kill', show: scene.kills.some((kill) => kill.x !== null && kill.z !== null) },
+    { key: 'zones', label: t('scene.toggle.zones'), swatch: 'zone', show: scene.zones.length > 0 && !(terrain.image && zonesOnImage) },
+    { key: 'team1', label: t('scene.toggle.team1'), swatch: 't1', show: roster.some(([team]) => team === 1) },
+    { key: 'team2', label: t('scene.toggle.team2'), swatch: 't2', show: roster.some(([team]) => team === 2) },
+    { key: 'air', label: t('scene.toggle.air'), swatch: 'air', show: hasAirTracks },
+    { key: 'other', label: t('scene.toggle.other'), swatch: 'other', show: hasOtherUnits },
+  ] as const
 
   return (
     <div className="scene-grid">
       <div className="scene-main">
-        {scene.players.length > 0 && (
-          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10, alignItems: 'center' }}>
-            {scene.players.filter((player) => player.team === 1).map(rosterChip)}
-            <span style={{ flex: 1 }} />
-            {scene.players.filter((player) => player.team !== 1).map(rosterChip)}
-            {focusUserId !== null && (
-              <button type="button" className="roster-chip" onClick={() => setFocusUserId(null)}>{t('scene.focus.reset')}</button>
-            )}
-          </div>
-        )}
-
-        <div ref={boxRef} style={{ borderRadius: 12, overflow: 'hidden', border: '1px solid var(--line2)', background: '#0f0e13' }}>
-          <canvas ref={canvasRef} style={{ width: '100%', display: 'block' }} />
-        </div>
-
-        <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginTop: 12, flexWrap: 'wrap' }}>
-          <button
-            className="btn gold"
-            type="button"
-            onClick={() => {
-              if (!uiPlaying && stateRef.current.timeMs >= scene.endTimeMs) stateRef.current.timeMs = 0
-              stateRef.current.playing = !stateRef.current.playing
-              setUiPlaying(stateRef.current.playing)
-            }}
-          >
-            {uiPlaying ? t('scene.pause') : t('scene.play')}
-          </button>
-          <SegControl
-            ariaLabel={t('scene.speed.aria')}
-            options={SPEEDS.map((option) => ({ value: String(option), label: `${option}×` }))}
-            value={String(uiSpeed)}
-            onChange={(option) => {
-              stateRef.current.speed = Number(option)
-              setUiSpeed(Number(option))
+        <div className="scene-toolbar">
+          <SegControl<View>
+            ariaLabel={t('scene.view.aria')}
+            options={[{ value: 'overview', label: t('scene.view.overview') }, { value: 'replay', label: t('scene.view.replay') }]}
+            value={view}
+            onChange={(mode) => {
+              if (mode === view) return
+              setTime(timeRef.current)
+              setPlaying(false)
+              setSelectedEvent(null)
+              setView(mode)
             }}
           />
-          {airView && (
+          {scene.map.air && (
             <SegControl<MapKind>
               ariaLabel={t('scene.map.aria')}
-              options={[
-                { value: 'ground', label: t('scene.map.ground') },
-                { value: 'air', label: t('scene.map.air') },
-              ]}
-              value={kind}
+              options={[{ value: 'ground', label: t('scene.map.ground') }, { value: 'air', label: t('scene.map.air') }]}
+              value={mapKind}
               onChange={setMapKind}
             />
           )}
-          <span className="muted small" style={{ fontVariantNumeric: 'tabular-nums', marginLeft: 'auto' }}>
-            {formatClock(uiTime)} / {formatClock(scene.endTimeMs)}
-          </span>
         </div>
 
-        <input
-          type="range"
-          min={0}
-          max={scene.endTimeMs}
-          value={Math.round(uiTime)}
-          onChange={(event) => seek(Number(event.target.value))}
-          style={{ width: '100%', marginTop: 8, cursor: 'pointer' }}
-          aria-label={t('scene.timeline.aria')}
+        <div className="scene-transport">
+          <div className="scene-transport-row">
+            <button
+              type="button"
+              className="btn gold scene-play"
+              disabled={scene.endTimeMs <= 1}
+              onClick={() => {
+                if (playing) {
+                  setTime(timeRef.current)
+                  setPlaying(false)
+                  return
+                }
+                if (timeRef.current >= scene.endTimeMs) seek(0)
+                setView('replay')
+                setSelectedEvent(null)
+                setPlaying(true)
+              }}
+            >
+              {t(playing ? 'scene.pause' : 'scene.play')}
+            </button>
+            <SegControl
+              ariaLabel={t('scene.speed.aria')}
+              options={SPEEDS.map((value) => ({ value, label: `${value}×` }))}
+              value={speed}
+              onChange={setSpeed}
+            />
+            <div className="scene-event-nav" role="group" aria-label={t('scene.feed')}>
+              <button type="button" aria-label={t('scene.event.previous')} title={t('scene.event.previous')} disabled={!prevEvent} onClick={() => { if (prevEvent) chooseEvent(prevEvent) }}>←</button>
+              <button type="button" aria-label={t('scene.event.next')} title={t('scene.event.next')} disabled={!nextEvent} onClick={() => { if (nextEvent) chooseEvent(nextEvent) }}>→</button>
+            </div>
+            <div className="scene-clock">{overview ? duration : <><strong>{clock}</strong> / {duration}</>}</div>
+          </div>
+          <div className="scene-timeline">
+            <div className="scene-timeline-marks" aria-hidden="true">
+              {eventMarks.map((mark) => <span key={mark} style={{ left: `${mark}%` }} />)}
+            </div>
+            <input
+              type="range"
+              min={0}
+              max={scene.endTimeMs}
+              value={overview ? 0 : Math.round(time)}
+              disabled={scene.endTimeMs <= 1}
+              aria-label={t('scene.timeline.aria')}
+              aria-valuetext={overview ? formatReplayTime(0) : clock}
+              onChange={(event) => seek(Number(event.currentTarget.value))}
+              onKeyDown={(event) => {
+                if (!['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(event.key)) return
+                event.preventDefault()
+                const direction = event.key === 'ArrowLeft' || event.key === 'ArrowDown' ? -1 : 1
+                seek((overview ? 0 : timeRef.current) + direction * 5_000)
+              }}
+            />
+          </div>
+        </div>
+
+        <div className="scene-viewport" ref={viewportRef}>
+          <SceneMap
+            scene={scene}
+            bounds={bounds}
+            image={terrain.image}
+            zonesOnImage={zonesOnImage}
+            players={players}
+            layers={layers}
+            focusUserId={focusUserId}
+            selectedKill={typeof selectedEvent === 'number' ? selectedEvent : null}
+            overview={overview}
+            playing={playing}
+            pausedTime={playing || overview ? 0 : time}
+            timeRef={timeRef}
+            camera={cameras[mapKind]}
+            onCamera={(camera) => setCameras((previous) => ({ ...previous, [mapKind]: camera }))}
+            onHit={(hit) => {
+              if (hit.kind === 'unit') {
+                focusPlayer(hit.userId)
+                setPane('players')
+              } else {
+                const event = events.find((entry) => entry.key === hit.index)
+                if (event) chooseEvent(event)
+              }
+            }}
+          />
+        </div>
+
+        {selected && (
+          <div className="scene-selection" role="status">
+            <time>{formatReplayTime(selected.time)}</time>
+            <span>
+              <strong>{selected.text}</strong>
+              {selected.extra && <span className="scene-selection-detail">{selected.extra}</span>}
+              {selected.key !== 'end' && selectedOnMap === null && (
+                <span className="scene-selection-detail">{t(selected.point ? 'scene.event.outside' : 'scene.event.noLocation')}</span>
+              )}
+            </span>
+          </div>
+        )}
+
+        <div className="scene-layers" role="group" aria-label={t('scene.layers')}>
+          {layerOptions.filter((option) => option.show).map(({ key, label, swatch }) => (
+            <button key={key} type="button" aria-pressed={layers[key]} onClick={() => setLayers((previous) => ({ ...previous, [key]: !previous[key] }))}>
+              <span className={`scene-swatch scene-swatch--${swatch}`} aria-hidden="true" />
+              {label}
+            </button>
+          ))}
+        </div>
+
+        {!terrain.image && (
+          <div className="scene-map-status" role="status">
+            <span>{t(terrain.loading ? 'scene.map.loading' : 'scene.mapMissing')}</span>
+            {terrain.failed && <button type="button" className="scene-text-button" onClick={terrain.retry}>{t('player.refresh.retry')}</button>}
+          </div>
+        )}
+        {scene.units.length === 0 && <div className="scene-map-status">{t('scene.noUnits')}</div>}
+      </div>
+
+      <aside className="scene-side">
+        <SegControl<Pane>
+          ariaLabel={t('scene.panel.aria')}
+          options={[{ value: 'events', label: t('scene.feed') }, { value: 'players', label: t('scene.players') }]}
+          value={pane}
+          onChange={setPane}
         />
-        {/* Event marks on the timeline: a click jumps to the moment. The event
-            feed holds the same jumps for the keyboard and screen readers, so
-            the marks stay out of the tab order and the accessibility tree. */}
-        {feed.length > 0 && scene.endTimeMs > 0 && (
-          <div style={{ position: 'relative', height: 8, margin: '2px 6px 0' }} aria-hidden="true">
-            {feed.map((entry) => (
-              <button
-                key={entry.key}
-                type="button"
-                tabIndex={-1}
-                onClick={() => seek(entry.t)}
-                title={`${formatClock(entry.t)} · ${entry.text}`}
-                style={{
-                  position: 'absolute',
-                  left: `${((entry.t / scene.endTimeMs) * 100).toFixed(1)}%`,
-                  top: 0, width: 4, height: 8, borderRadius: 2, border: 'none', padding: 0,
-                  background: entry.dot, cursor: 'pointer', transform: 'translateX(-2px)',
-                }}
-              />
+        {pane === 'events' ? (
+          <>
+            <div className="scene-side-summary">{tp('common.kills', scene.kills.length)}</div>
+            {events.length === 0 ? <p className="scene-side-empty">{t('scene.feed.empty')}</p> : (
+              <div className="scene-feed-list">
+                {events.slice(0, eventLimit).map((event) => (
+                  <button
+                    key={event.key}
+                    type="button"
+                    aria-current={selectedEvent === event.key ? 'true' : undefined}
+                    className={`scene-event${!overview && time >= event.time ? ' has-happened' : ''}`}
+                    onClick={() => chooseEvent(event)}
+                    title={t('scene.feed.jump')}
+                  >
+                    <time>{formatReplayTime(event.time)}</time>
+                    <span className={event.key === 'end' ? 'scene-event-dot is-result' : 'scene-event-dot'} />
+                    <span className="scene-event-body">
+                      {event.text}
+                      {event.extra && <small>{event.extra}</small>}
+                    </span>
+                  </button>
+                ))}
+                {events.length > eventLimit && (
+                  <button type="button" className="btn scene-more" onClick={() => setEventLimit((limit) => limit + EVENT_PAGE_SIZE)}>{t('battles.more')}</button>
+                )}
+              </div>
+            )}
+          </>
+        ) : (
+          <div className="scene-roster">
+            {focused && (
+              <div className="scene-driver">
+                <div>
+                  <strong>{focused.nick}</strong>
+                  {focusedVehicles.length > 0 && <small>{focusedVehicles.join(' · ')}</small>}
+                </div>
+                <button type="button" className="scene-text-button" onClick={() => setFocusUserId(null)}>{t('scene.focus.clear')}</button>
+              </div>
+            )}
+            {roster.length === 0 && <p className="scene-side-empty">{t('scene.noUnits')}</p>}
+            {roster.map(([team, members]) => (
+              <div className="scene-roster-team" key={team}>
+                <h3>{teamNames.get(team) ?? t('battlePage.team', { n: team })}</h3>
+                <div className="scene-roster-list">
+                  {members.map((player) => (
+                    <button
+                      key={player.userId}
+                      type="button"
+                      className="scene-roster-player"
+                      aria-pressed={focusUserId === player.userId}
+                      aria-label={t('scene.focus.set', { nick: player.nick })}
+                      onClick={() => { focusPlayer(player.userId); showMapOnSmallScreen() }}
+                    >
+                      <span className={`scene-swatch scene-swatch--t${team}`} aria-hidden="true" />
+                      {player.nick}
+                    </button>
+                  ))}
+                </div>
+              </div>
             ))}
           </div>
         )}
-
-        <div style={{ display: 'flex', gap: 14, flexWrap: 'wrap', marginTop: 8, alignItems: 'center' }} className="small">
-          <label style={{ cursor: 'pointer' }}>
-            <input type="checkbox" checked={showTraj} onChange={(event) => setShowTraj(event.target.checked)} />{' '}
-            {t('scene.toggle.traj')}
-          </label>
-          <label style={{ cursor: 'pointer' }}>
-            <input type="checkbox" checked={showKills} onChange={(event) => setShowKills(event.target.checked)} />{' '}
-            {t('scene.toggle.kills')}
-          </label>
-          {!(mapImage && zonesOnMap) && (
-            <label style={{ cursor: 'pointer' }}>
-              <input type="checkbox" checked={showZones} onChange={(event) => setShowZones(event.target.checked)} />{' '}
-              {t('scene.toggle.zones')}
-            </label>
-          )}
-          <label style={{ cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={showTeams[0]}
-              onChange={(event) => setShowTeams([event.target.checked, showTeams[1]])}
-            />{' '}
-            <span className="swatch" style={{ background: TEAM_COLORS[0] }} />{t('scene.toggle.team1')}
-          </label>
-          <label style={{ cursor: 'pointer' }}>
-            <input
-              type="checkbox"
-              checked={showTeams[1]}
-              onChange={(event) => setShowTeams([showTeams[0], event.target.checked])}
-            />{' '}
-            <span className="swatch" style={{ background: TEAM_COLORS[1] }} />{t('scene.toggle.team2')}
-          </label>
-          <label style={{ cursor: 'pointer' }}>
-            <input type="checkbox" checked={showAir} onChange={(event) => setShowAir(event.target.checked)} />{' '}
-            {t('scene.toggle.air')}
-          </label>
-          {kind === 'ground' && !scene.map.available && <span className="muted">{t('scene.mapMissing')}</span>}
-        </div>
-
-        {scene.units.length === 0 && (
-          <div className="notice">
-            {t('scene.noUnits')}
-          </div>
-        )}
-      </div>
-
-      <aside className="scene-feed">
-        <div className="sec-head" style={{ marginBottom: 8 }}>
-          <h3>{t('scene.feed')}</h3>
-          <span className="hint">{t('scene.feed.hint')}</span>
-        </div>
-        {feed.length === 0 ? (
-          <div className="muted small">{t('scene.feed.empty')}</div>
-        ) : (
-          <div className="scene-feed-list">
-            {feed.map((entry) => {
-              const happened = uiTime >= entry.t
-              const recent = happened && uiTime - entry.t < FEED_RECENT_MS
-              return (
-                <button
-                  key={entry.key}
-                  type="button"
-                  className="scene-feed-row"
-                  style={{ opacity: happened ? 1 : 0.38, ...(recent ? { background: 'var(--bg-soft)' } : {}) }}
-                  onClick={() => seek(entry.t)}
-                  title={t('scene.feed.jump')}
-                >
-                  <span className="muted" style={{ flex: 'none', fontSize: 11.5, fontVariantNumeric: 'tabular-nums', minWidth: 34, paddingTop: 1 }}>
-                    {formatClock(entry.t)}
-                  </span>
-                  <span style={{ flex: 'none', width: 8, height: 8, borderRadius: '50%', marginTop: 4, background: entry.dot }} />
-                  <span style={{ fontSize: 12.5, lineHeight: 1.4 }}>
-                    {entry.text}
-                    {entry.extra && <span className="muted" style={{ fontSize: 11, whiteSpace: 'nowrap' }}> · {entry.extra}</span>}
-                  </span>
-                </button>
-              )
-            })}
-          </div>
-        )}
-        <div className="muted small" style={{ marginTop: 8 }}>{t('scene.kills.total', { n: fmtInt(scene.kills.length) })}</div>
       </aside>
     </div>
   )

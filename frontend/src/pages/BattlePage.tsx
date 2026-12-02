@@ -52,23 +52,31 @@ type SceneState =
   | { status: 'ready'; scene: BattleScene }
   | { status: 'unavailable' }
   | { status: 'busy' }
+  | { status: 'error' }
 
 export function BattlePage() {
   const { battleKey = '' } = useParams()
   const [scoreboard, setScoreboard] = useState<BattleScoreboard | null>(null)
   const [scene, setScene] = useState<SceneState>({ status: 'loading' })
+  const [sceneAttempt, setSceneAttempt] = useState(0)
   const [dict, setDict] = useState<VehicleDict>({})
   const [error, setError] = useState<unknown>(null)
 
   useEffect(() => {
     let cancelled = false
     setScoreboard(null)
-    setScene({ status: 'loading' })
     setError(null)
     fetchBattle(battleKey)
       .then((body) => { if (!cancelled) setScoreboard(body) })
       .catch((err) => { if (!cancelled) setError(err) })
     fetchVehicleDict().then((loaded) => { if (!cancelled) setDict(loaded) })
+    return () => { cancelled = true }
+  }, [battleKey])
+
+  useEffect(() => {
+    let cancelled = false
+    let retryTimer: number | undefined
+    setScene({ status: 'loading' })
     const loadScene = (attempt: number): void => {
       fetchBattleScene(battleKey)
         .then((body) => { if (!cancelled) setScene({ status: 'ready', scene: body }) })
@@ -77,15 +85,18 @@ export function BattlePage() {
           // The scene builder is busy: retry a few times with a pause.
           if (err instanceof SiteApiError && err.status === 503 && attempt < 5) {
             setScene({ status: 'busy' })
-            window.setTimeout(() => { if (!cancelled) loadScene(attempt + 1) }, 5_000)
+            retryTimer = window.setTimeout(() => loadScene(attempt + 1), 5_000)
             return
           }
-          setScene({ status: 'unavailable' })
+          setScene({ status: err instanceof SiteApiError && err.code === 'SCENE_UNAVAILABLE' ? 'unavailable' : 'error' })
         })
     }
     loadScene(0)
-    return () => { cancelled = true }
-  }, [battleKey])
+    return () => {
+      cancelled = true
+      window.clearTimeout(retryTimer)
+    }
+  }, [battleKey, sceneAttempt])
 
   if (error !== null) {
     const message = error instanceof SiteApiError && error.status === 404
@@ -101,6 +112,7 @@ export function BattlePage() {
   if (!scoreboard) return <Loading text={t('battlePage.loading')} />
 
   const { battle, teams } = scoreboard
+  const teamNames = new Map(teams.map((team) => [team.team, teamLabel(team.players, team.team)]))
   const winner = teams.find((team) => team.won === true) ?? null
   const maxScore = Math.max(1, ...teams.flatMap((team) => team.players.map((player) => player.score)))
   const mvp = teams
@@ -120,7 +132,7 @@ export function BattlePage() {
           {battle.missionName}
         </h1>
         {battle.winnerKnown && winner !== null
-          ? <Chip tone="ok">{t('battlePage.victory', { team: teamLabel(winner.players, winner.team) })}</Chip>
+          ? <Chip tone="ok">{t('battlePage.victory', { team: teamNames.get(winner.team) ?? t('battlePage.team', { n: winner.team }) })}</Chip>
           : <Chip>{t('battlePage.unknownOutcome')}</Chip>}
         {battle.gameMode && <Chip>{modeLabel(battle.gameMode)}</Chip>}
         <Chip>{fmtDateTime(battle.startTime)} · {fmtDuration(battle.durationSec)}</Chip>
@@ -139,15 +151,21 @@ export function BattlePage() {
         {t('battlePage.matchMeta', { id: battle.sessionId, players: battle.playerCount, kills: battle.killCount })}
       </div>
 
-      <div className="card">
-        <SecHead title={t('battlePage.map')} hint={t('battlePage.map.hint')} />
+      <section className="card battle-map-card" aria-label={t('battlePage.map')}>
+        <SecHead title={t('battlePage.map')} />
         {scene.status === 'loading' && <Loading text={t('battlePage.scene.preparing')} />}
         {scene.status === 'busy' && <Loading text={t('battlePage.scene.busy')} />}
         {scene.status === 'unavailable' && (
           <div className="muted small">{t('battlePage.scene.unavailable')}</div>
         )}
-        {scene.status === 'ready' && <ScenePlayer scene={scene.scene} dict={dict} battleKey={battleKey} />}
-      </div>
+        {scene.status === 'error' && (
+          <div className="scene-map-status" role="status">
+            <span>{t('battlePage.scene.error')}</span>
+            <button type="button" className="scene-text-button" onClick={() => setSceneAttempt((attempt) => attempt + 1)}>{t('player.refresh.retry')}</button>
+          </div>
+        )}
+        {scene.status === 'ready' && <ScenePlayer key={battleKey} scene={scene.scene} dict={dict} battleKey={battleKey} teamNames={teamNames} />}
+      </section>
 
       <div className="grid-2" style={{ gridTemplateColumns: 'repeat(auto-fit, minmax(min(320px, 100%), 1fr))' }}>
         {teams.map((team) => (
@@ -156,7 +174,7 @@ export function BattlePage() {
           <section className={`team-card ${team.team === 1 ? 't1' : 't2'}`} key={team.team} style={{ marginBottom: 16 }}>
             <div className="team-head">
               <span className="team-dot" style={{ background: team.team === 1 ? 'var(--team1-bright)' : 'var(--team2-bright)' }} />
-              <h2>{teamLabel(team.players, team.team)}</h2>
+              <h2>{teamNames.get(team.team)}</h2>
               <span className="muted" style={{ fontSize: 11 }}>{tp('common.players', team.players.length)} · {t('battlePage.team.score', { n: fmtInt(team.totalScore) })}</span>
               <span style={{ marginLeft: 'auto' }}>
                 {team.won === true && <span className="result-badge win">{t('battlePage.result.win')}</span>}

@@ -1723,24 +1723,6 @@ a.row-item:hover { border-color: var(--accent); color: inherit; }
 .chart-box { width: 100%; }
 .chart-box .u-legend { color: var(--ink2); font-size: 12px; }
 
-/* --- Плеер сцены: карта + лента событий --- */
-.scene-grid { display: flex; gap: 16px; flex-wrap: wrap; align-items: flex-start; }
-.scene-main { flex: 2 1 380px; min-width: 0; }
-.scene-feed { flex: 1 1 240px; min-width: 0; }
-.scene-feed-list { display: flex; flex-direction: column; gap: 2px; max-height: 520px; overflow-y: auto; padding-right: 4px; }
-.scene-feed-row {
-  display: flex; gap: 10px; align-items: flex-start; padding: 7px 8px; border-radius: 8px; cursor: pointer;
-  width: 100%; border: none; background: transparent; color: inherit; font: inherit; text-align: left;
-}
-.scene-feed-row:hover { background: var(--bg-soft); }
-.scene-feed-row:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
-.roster-chip {
-  display: inline-flex; align-items: center; gap: 6px; padding: 3px 9px;
-  border-radius: 999px; font-size: 11px; background: var(--bg-soft);
-  border: 1px solid var(--line); color: var(--ink2); cursor: pointer; font-family: inherit;
-}
-.roster-chip:hover { border-color: var(--line2); color: var(--ink); }
-
 .loading { color: var(--muted); padding: 24px 0; text-align: center; }
 
 .site-footer {
