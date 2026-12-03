@@ -8,7 +8,7 @@ export const PSR_REFERENCE = 1500
 export const PSR_SCALE = 400
 export const PSR_MIN_LOSS = 1
 
-// Same rule as totalSquadronRating in src/web/routes/site.ts.
+// Same rule as totalSquadronRating in src/web/clan-snapshot.ts.
 export const SQUADRON_TOP = 20
 export const SQUADRON_REST_SHARE = 0.05
 
@@ -27,30 +27,32 @@ export function lossPoints(psr: number, enemyPsr = PSR_REFERENCE): number {
 
 export const MIN_LOSS_BELOW = PSR_REFERENCE - PSR_SCALE * Math.log10(PSR_K / PSR_MIN_LOSS - 1)
 
-export function breakEvenWinRate(psr: number): number {
-  const win = winPoints(psr)
-  const loss = lossPoints(psr)
+export function breakEvenWinRate(psr: number, enemyPsr = PSR_REFERENCE): number {
+  const win = winPoints(psr, enemyPsr)
+  const loss = lossPoints(psr, enemyPsr)
   return loss / (win + loss)
 }
 
-export function expectedChange(psr: number, winRate: number): number {
-  return winRate * winPoints(psr) - (1 - winRate) * lossPoints(psr)
+export function expectedChange(psr: number, winRate: number, enemyPsr = PSR_REFERENCE): number {
+  return winRate * winPoints(psr, enemyPsr) - (1 - winRate) * lossPoints(psr, enemyPsr)
 }
 
-export function psrCeiling(winRate: number): number {
+export function psrCeiling(winRate: number, enemyPsr = PSR_REFERENCE): number {
   if (winRate >= 1) {
     return Infinity
   }
-  if (expectedChange(0, winRate) <= 0) {
+  if (expectedChange(0, winRate, enemyPsr) <= 0) {
     return 0
   }
 
   let low = 0
-  let high = 5000
+  let high = Math.max(PSR_REFERENCE, enemyPsr)
+  // Strong opponents and win rates near 100% can put the level above 5000.
+  while (expectedChange(high, winRate, enemyPsr) > 0) high *= 2
 
   for (let i = 0; i < 60; i++) {
     const mid = (low + high) / 2
-    if (expectedChange(mid, winRate) > 0) {
+    if (expectedChange(mid, winRate, enemyPsr) > 0) {
       low = mid
     } else {
       high = mid
@@ -60,21 +62,21 @@ export function psrCeiling(winRate: number): number {
   return low
 }
 
-export function psrAfter(from: number, battles: number, winRate: number): number {
+export function psrAfter(from: number, battles: number, winRate: number, enemyPsr = PSR_REFERENCE): number {
   let psr = from
   for (let i = 0; i < battles; i++) {
-    psr = Math.max(0, psr + expectedChange(psr, winRate))
+    psr = Math.max(0, psr + expectedChange(psr, winRate, enemyPsr))
   }
   return psr
 }
 
-export function battlesToReach(from: number, target: number, winRate: number, limit = 10_000): number | null {
+export function battlesToReach(from: number, target: number, winRate: number, limit = 10_000, enemyPsr = PSR_REFERENCE): number | null {
   let psr = from
   for (let battles = 0; battles <= limit; battles++) {
     if (psr >= target) {
       return battles
     }
-    psr = Math.max(0, psr + expectedChange(psr, winRate))
+    psr = Math.max(0, psr + expectedChange(psr, winRate, enemyPsr))
   }
   return null
 }

@@ -1,7 +1,7 @@
 import { useState } from 'react'
 import { Kpi } from '../../components/ui'
 import type { GuideText } from '../../i18n/guide'
-import { battlesToReach, breakEvenWinRate, expectedChange, lossPoints, psrCeiling, winPoints } from '../../lib/psr'
+import { PSR_REFERENCE, battlesToReach, breakEvenWinRate, expectedChange, lossPoints, psrCeiling, winPoints } from '../../lib/psr'
 import { Change, num, pct, psrText, signed } from './parts'
 
 const MAX_PSR = 3000
@@ -12,14 +12,16 @@ function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value))
 }
 
-/** PSR and win rate in, the formula's numbers out; every input change recomputes (at most ~10,000 cheap steps). */
+/** Every input change recomputes the formula's numbers (at most ~10,000 cheap steps). */
 export function Calculator({ g }: { g: GuideText }) {
   const c = g.psr.calc
   const [psrInput, setPsrInput] = useState('1500')
   const [rateInput, setRateInput] = useState('55')
+  const [enemyInput, setEnemyInput] = useState(String(PSR_REFERENCE))
   const psr = clamp(Number(psrInput) || 0, 0, MAX_PSR)
   const winRate = clamp(Number(rateInput) || 0, 0, 100) / 100
-  const ceiling = psrCeiling(winRate)
+  const enemyPsr = clamp(Number(enemyInput) || 0, 0, MAX_PSR)
+  const ceiling = psrCeiling(winRate, enemyPsr)
 
   let ceilingValue: string
   let ceilingSub: string | undefined
@@ -34,7 +36,7 @@ export function Calculator({ g }: { g: GuideText }) {
   } else {
     ceilingValue = psrText(Math.round(ceiling / 10) * 10)
     if (psr < ceiling - NEAR) {
-      const battles = battlesToReach(psr, ceiling - NEAR, winRate)
+      const battles = battlesToReach(psr, ceiling - NEAR, winRate, undefined, enemyPsr)
       if (battles !== null) {
         battlesValue = `~${num(battles)}`
         battlesSub = c.fromNow
@@ -79,12 +81,25 @@ export function Calculator({ g }: { g: GuideText }) {
             <span aria-hidden="true">%</span>
           </span>
         </label>
+        <label className="guide-field">
+          <span className="l">{c.enemyPsr}</span>
+          <input
+            className="input"
+            type="number"
+            inputMode="numeric"
+            min={0}
+            max={MAX_PSR}
+            step={10}
+            value={enemyInput}
+            onChange={(event) => setEnemyInput(event.target.value)}
+          />
+        </label>
       </div>
       <div className="kpis guide-kpis">
-        <Kpi label={c.win} value={<span className="guide-win">{signed(winPoints(psr), 1)}</span>} />
-        <Kpi label={c.loss} value={<span className="guide-loss">{signed(-lossPoints(psr), 1)}</span>} />
-        <Kpi label={c.hold} value={pct(breakEvenWinRate(psr))} />
-        <Kpi label={c.per10} value={<Change value={10 * expectedChange(psr, winRate)} />} />
+        <Kpi label={c.win} value={<span className="guide-win">{signed(winPoints(psr, enemyPsr), 1)}</span>} />
+        <Kpi label={c.loss} value={<span className="guide-loss">{signed(-lossPoints(psr, enemyPsr), 1)}</span>} />
+        <Kpi label={c.hold} value={pct(breakEvenWinRate(psr, enemyPsr))} />
+        <Kpi label={c.per10} value={<Change value={10 * expectedChange(psr, winRate, enemyPsr)} />} />
         <Kpi label={c.ceiling} value={ceilingValue} sub={ceilingSub} />
         <Kpi label={c.battles} value={battlesValue} sub={battlesSub} />
       </div>

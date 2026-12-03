@@ -51,6 +51,8 @@ export interface ClanSeasonStage {
   startsAt: number
   endsAt: number
   maxBr: number
+  recommendedFrom: number
+  recommendedUntil: number
 }
 
 export interface ClanSeasonContext {
@@ -62,7 +64,7 @@ export interface ClanSeasonContext {
     active: boolean
   } | null
   stages: ClanSeasonStage[]
-  /** The stage whose max BR plays at the response's moment; the panel recounts it on the client's clock. */
+  /** The cap for the current or next playable window when the response was sent. */
   currentStage: ClanSeasonStage | null
   /** A stage's max BR plays from this long after its startsAt (the server's STAGE_SWITCH_DELAY_SEC: 14:00 UTC). */
   stageSwitchDelaySec: number

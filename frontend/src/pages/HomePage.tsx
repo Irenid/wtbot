@@ -11,11 +11,12 @@ import {
   type PlayerSearchEntry,
   type SiteStats,
 } from '../api'
-import { t, tp } from '../i18n'
+import { localeTag, t, tp } from '../i18n'
 import type { MessageKey } from '../i18n/ru'
 import { battleVersusLabel, fmtDateTime, fmtInt, modeLabel, weekdayShort } from '../lib/format'
 import { SeasonPanel } from '../components/SeasonPanel'
 import { BarTrack, Chip, ErrorNotice, Loading, RankBadge, SecHead } from '../components/ui'
+import { useChartPoints } from '../components/useChartPoints'
 
 function playerHref(entry: PlayerSearchEntry): string | null {
   if (entry.wtUserId) return `/players/${entry.wtUserId}`
@@ -53,11 +54,15 @@ function WeekActivity({ stats }: { stats: SiteStats }) {
     { length: Math.round(axisMax / tickStep) + 1 },
     (_, index) => axisMax - index * tickStep,
   )
-  const peak = days.reduce((best, point) => (point.battles > best.battles ? point : best))
+  const peak = days.findIndex((day) => day.battles === maxBattles)
+  const { active, groupProps, pointProps } = useChartPoints(days.length, maxBattles > 0 ? peak : days.length - 1)
+  const exactDate = new Intl.DateTimeFormat(localeTag(), { dateStyle: 'full', timeZone: 'UTC' })
+  const selected = days[active]!
+  const selectedDate = exactDate.format(new Date(selected.day))
 
   return (
     <div className="card hoverable week-activity-card">
-      <SecHead title={t('home.activity')} hint={t('home.activity.hint')} />
+        <SecHead title={t('home.activity')} hint={`${t('home.activity.hint')} · UTC`} />
       <div className="week-chart" role="group" aria-label={t('a11y.activityWeek')}>
         <div className="week-chart__body">
           <div className="week-chart__axis" aria-hidden="true">
@@ -81,12 +86,12 @@ function WeekActivity({ stats }: { stats: SiteStats }) {
                 />
               ))}
             </div>
-            <ol className="week-chart__bars">
+              <ol className="week-chart__bars" {...groupProps}>
               {days.map((point, index) => {
                 const barHeight = (point.battles / axisMax) * 100
-                const isPeak = point.battles > 0 && point.day === peak.day
+                  const isPeak = point.battles > 0 && index === peak
                 const isToday = index === days.length - 1
-                const label = `${weekdayShort(point.day)}: ${tp('common.battles', point.battles)}`
+                  const label = `${exactDate.format(new Date(point.day))} · ${tp('common.battles', point.battles)}`
                 return (
                   <li
                     key={point.day}
@@ -95,18 +100,17 @@ function WeekActivity({ stats }: { stats: SiteStats }) {
                       '--bar-height': `${barHeight}%`,
                       '--bar-delay': `${index * 45}ms`,
                     } as CSSProperties}
-                    aria-label={label}
-                    aria-current={isToday ? 'date' : undefined}
-                    tabIndex={0}
-                    title={label}
                   >
-                    <div className="week-chart__bar-slot" aria-hidden="true">
-                      <span className="week-chart__bar-value">{fmtInt(point.battles)}</span>
-                      <span className="week-chart__bar" />
-                    </div>
-                    <time className="week-chart__weekday" dateTime={point.day} aria-hidden="true">
-                      {weekdayShort(point.day)}
-                    </time>
+                      <button className="chart-point week-chart__point" aria-current={isToday ? 'date' : undefined} {...pointProps(index, label)}>
+                        <span className="week-chart__bar-slot" aria-hidden="true">
+                          <span className="week-chart__bar-value">{fmtInt(point.battles)}</span>
+                          <span className="week-chart__bar" />
+                        </span>
+                        <time className="week-chart__weekday" dateTime={point.day} aria-hidden="true">
+                          {weekdayShort(point.day)}
+                          <span>{Number(point.day.slice(-2))}</span>
+                        </time>
+                      </button>
                   </li>
                 )
               })}
@@ -114,20 +118,12 @@ function WeekActivity({ stats }: { stats: SiteStats }) {
           </div>
         </div>
       </div>
-      {peak.battles > 0 && (
         <div className="week-chart__summary">
-          <span className="week-chart__summary-icon" aria-hidden="true">
-            <svg viewBox="0 0 20 20" width="20" height="20">
-              <path d="M4 14.5 8.2 10l3 2.8L16 6.5" />
-              <path d="M12.5 6.5H16V10" />
-            </svg>
-          </span>
           <span>
-            {t('home.activity.peak', { day: weekdayShort(peak.day) })}{' '}
-            <strong>{tp('common.battles', peak.battles)}</strong>
+            {active === peak && maxBattles > 0 ? t('home.activity.peak', { day: selectedDate }) : `${selectedDate} ·`}{' '}
+            <strong>{tp('common.battles', selected.battles)}</strong>
           </span>
         </div>
-      )}
     </div>
   )
 }

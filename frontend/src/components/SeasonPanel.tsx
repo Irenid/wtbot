@@ -9,12 +9,27 @@ const MINUTE_SEC = 60
 const HOUR_SEC = 3_600
 const DAY_SEC = 86_400
 
+const dateFormats = new Map<string, Intl.DateTimeFormat>()
+const listFormats = new Map<string, Intl.ListFormat>()
+const hourOptions = new Map<string, 'numeric' | '2-digit'>()
+
+function cachedDateFormat(key: string, tag: string, options: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const cacheKey = `${key}:${tag}`
+  let formatter = dateFormats.get(cacheKey)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(tag, options)
+    dateFormats.set(cacheKey, formatter)
+  }
+  return formatter
+}
+
 /** UTC days of a [startsAt, endsAt) range: "Sep 1 – Oct 31, 2026", the year only where asked. */
 function dayRange(startsAt: number, endsAt: number, withYear = true): string {
   const options: Intl.DateTimeFormatOptions = withYear
     ? { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' }
     : { day: 'numeric', month: 'short', timeZone: 'UTC' }
-  return new Intl.DateTimeFormat(localeTag(), options).formatRange(new Date(startsAt * 1000), new Date((endsAt - 1) * 1000))
+  return cachedDateFormat(withYear ? 'rangeY' : 'range', localeTag(), options)
+    .formatRange(new Date(startsAt * 1000), new Date((endsAt - 1) * 1000))
 }
 
 /** Without the year: the season range next to it carries it. */
@@ -29,7 +44,7 @@ function stageLabel(stage: ClanSeasonStage, seasonEndsAt: number): string {
 
 /** "Oct 6" in UTC. */
 function shortDay(timestamp: number): string {
-  return new Date(timestamp * 1000).toLocaleDateString(localeTag(), { day: 'numeric', month: 'short', timeZone: 'UTC' })
+  return cachedDateFormat('shortDay', localeTag(), { day: 'numeric', month: 'short', timeZone: 'UTC' }).format(timestamp * 1000)
 }
 
 /** A narrow column's date: the day, with the month at the first stage and where it changes ("Sep 1", "8", "Oct 6"). */
@@ -56,20 +71,29 @@ function duration(seconds: number): string {
 }
 
 /** The hour format of the viewer's clock: "17:00" and "01:00", or "5:00 PM" where the locale counts 12 hours. */
-function hourOption(): 'numeric' | '2-digit' {
-  return new Intl.DateTimeFormat(localeTag(), { hour: 'numeric' }).resolvedOptions().hour12 === true ? 'numeric' : '2-digit'
+function hourOption(tag: string): 'numeric' | '2-digit' {
+  let cached = hourOptions.get(tag)
+  if (!cached) {
+    cached = new Intl.DateTimeFormat(tag, { hour: 'numeric' }).resolvedOptions().hour12 === true ? 'numeric' : '2-digit'
+    hourOptions.set(tag, cached)
+  }
+  return cached
 }
 
 /** Local time of day, never split across lines: "01:00", "1:00 AM". */
 function clock(timestamp: number): string {
-  return new Date(timestamp * 1000).toLocaleTimeString(localeTag(), { hour: hourOption(), minute: '2-digit' }).replace(/\s/g, '\u00a0')
+  const tag = localeTag()
+  return cachedDateFormat('clock', tag, { hour: hourOption(tag), minute: '2-digit' })
+    .format(timestamp * 1000)
+    .replace(/\s/g, '\u00a0')
 }
 
 /** Local weekday, date and time: "Tue, Oct 6, 3:00 AM" (stage dates are UTC days, this is the moment). */
 function moment(timestamp: number): string {
-  return new Date(timestamp * 1000).toLocaleString(localeTag(), {
-    weekday: 'short', day: 'numeric', month: 'short', hour: hourOption(), minute: '2-digit',
-  })
+  const tag = localeTag()
+  return cachedDateFormat('moment', tag, {
+    weekday: 'short', day: 'numeric', month: 'short', hour: hourOption(tag), minute: '2-digit',
+  }).format(timestamp * 1000)
 }
 
 /** Unix seconds, refreshed every 30 s: the countdown, the current stage and the battle status follow the clock on an open page. */
@@ -82,18 +106,8 @@ function useNowSec(): number {
   return now
 }
 
-/**
- * The schedule time whose stage plays at now: a stage's max BR plays from switchDelaySec after its
- * UTC start (14:00 UTC of its first day: that day's night window keeps the previous cap), and
- * nothing plays once the season has ended.
- */
-function scheduleTime(now: number, switchDelaySec: number, seasonEndsAt: number): number {
-  return now >= seasonEndsAt ? seasonEndsAt : now - switchDelaySec
-}
-
-/** The stage holding a schedule time; -1 — none (before the first stage, from the season's end). */
-function stageIndexAt(stages: readonly ClanSeasonStage[], at: number): number {
-  return stages.findIndex((stage) => at >= stage.startsAt && at < stage.endsAt)
+function stageIndexAt(stages: readonly ClanSeasonStage[], now: number): number {
+  return stages.findIndex(stage => now >= stage.recommendedFrom && now < stage.recommendedUntil)
 }
 
 /** Whether a battle window is open now, and when it closes or the next one opens. */
@@ -122,7 +136,13 @@ function windowTimes(now: number): string {
     .map((window) => ({ start: today + window.start * HOUR_SEC, end: today + window.end * HOUR_SEC }))
     .sort((a, b) => localHour(a.start) - localHour(b.start))
     .map((window) => `${clock(window.start)}–${clock(window.end)}`)
-  return new Intl.ListFormat(localeTag(), { type: 'conjunction' }).format(windows)
+  const tag = localeTag()
+  let formatter = listFormats.get(tag)
+  if (!formatter) {
+    formatter = new Intl.ListFormat(tag, { type: 'conjunction' })
+    listFormats.set(tag, formatter)
+  }
+  return formatter.format(windows)
 }
 
 /** A message with nodes in its {placeholders}: t() fills them with markers, which are then split out. */
@@ -157,26 +177,22 @@ function ProgressIcon({ share }: { share: number }) {
   )
 }
 
-/** The next max BR and when it first plays (br null — the season's end, from its last stage), over the stage at index. */
+/** The recommendation change or season end, positioned over the stage at index. */
 interface StageChange { index: number; at: number; br: number | null }
 
 /** Counted from the stage that plays now, between stages from the next one; null — nothing ahead. */
-function nextChange(stages: readonly ClanSeasonStage[], seasonEndsAt: number, switchDelaySec: number, now: number): StageChange | null {
-  const at = scheduleTime(now, switchDelaySec, seasonEndsAt)
-  const currentIndex = stageIndexAt(stages, at)
-  const current = stages[currentIndex]
-  if (current !== undefined && current.endsAt >= seasonEndsAt) return { index: currentIndex, at: current.endsAt, br: null }
-  const nextIndex = stages.findIndex((stage) => stage.startsAt > at)
+function nextChange(stages: readonly ClanSeasonStage[], seasonEndsAt: number, now: number): StageChange | null {
+  const currentIndex = stageIndexAt(stages, now)
+  const nextIndex = stages.findIndex(stage => stage.recommendedFrom > now)
   const next = stages[nextIndex]
   return next === undefined
-    ? null
-    : { index: current !== undefined ? currentIndex : nextIndex, at: next.startsAt + switchDelaySec, br: next.maxBr }
+    ? stages.length > 0 ? { index: stages.length - 1, at: seasonEndsAt, br: null } : null
+    : { index: currentIndex >= 0 ? currentIndex : nextIndex, at: next.recommendedFrom, br: next.maxBr }
 }
 
 /**
  * The countdown in a gold bubble over its stage's max BR, centred on the stage's column (--x of the
- * track's width). Hover: the moment in the viewer's time zone — for a new cap the opening of its
- * first battle window (stage dates are the schedule's UTC days).
+ * track's width). Hover: the moment in the viewer's time zone.
  */
 function SeasonCountdown({ change, stageCount, now }: { change: StageChange; stageCount: number; now: number }) {
   const time = <b>{duration(change.at - now)}</b>
@@ -218,29 +234,27 @@ function SeasonDay({ startsAt, endsAt, now }: { startsAt: number; endsAt: number
   )
 }
 
-/** Every stage's max BR on one rail, its start date under it; the stage that plays now is gold. */
-function SeasonTrack({ stages, seasonEndsAt, switchDelaySec, now }: {
+/** Every stage's max BR on one rail, with the next playable cap in gold. */
+function SeasonTrack({ stages, seasonEndsAt, now }: {
   stages: ClanSeasonStage[]
   seasonEndsAt: number
-  switchDelaySec: number
   now: number
 }) {
-  const at = scheduleTime(now, switchDelaySec, seasonEndsAt)
-  const currentIndex = stageIndexAt(stages, at)
+  const currentIndex = stageIndexAt(stages, now)
   const current = currentIndex >= 0 ? stages[currentIndex] : undefined
   // The gold part of the rail ends at the current stage, or at the last one begun.
-  const reached = currentIndex >= 0 ? currentIndex : Math.max(0, stages.filter((stage) => stage.startsAt <= at).length - 1)
+  const reached = currentIndex >= 0 ? currentIndex : Math.max(0, stages.filter(stage => stage.recommendedFrom <= now).length - 1)
   // A node is its stage's switch, so the gold runs on to this moment: the elapsed share of
   // the way to the next node (the last stage has none).
   const elapsed = current !== undefined && currentIndex < stages.length - 1
-    ? (at - current.startsAt) / (current.endsAt - current.startsAt)
+    ? (now - current.recommendedFrom) / (current.recommendedUntil - current.recommendedFrom)
     : 0
   const style = { '--n': stages.length, '--i': (reached + elapsed).toFixed(4) } as CSSProperties
 
   return (
     <ol className="season-track" style={style} aria-label={t('a11y.seasonStages')}>
       {stages.map((stage, index) => {
-        const state = index === currentIndex ? 'current' : stage.endsAt <= at ? 'past' : 'next'
+        const state = index === currentIndex ? 'current' : stage.recommendedUntil <= now ? 'past' : 'next'
         return (
           <li
             key={stage.week}
@@ -279,7 +293,7 @@ export function seasonHeading(context: ClanSeasonContext, official: OfficialClan
 export function seasonParts(context: ClanSeasonContext, now = Date.now() / 1_000): { range: string; stage: string } | null {
   const season = context.season
   if (!season) return null
-  const current = context.stages[stageIndexAt(context.stages, scheduleTime(now, context.stageSwitchDelaySec, season.endsAt))]
+  const current = context.stages[stageIndexAt(context.stages, now)]
   const stage = current
     ? `${stageLabel(current, season.endsAt)} · ${stageRange(current)}`
     : season.active && now < season.endsAt ? t('season.waiting') : t('season.ended')
@@ -323,7 +337,7 @@ export function SeasonPanel({ context, official = null, compact = false }: {
 
   // The client's clock, not the API's answer: an open page follows the season's end.
   const live = season.active && now < season.endsAt
-  const change = live ? nextChange(context.stages, season.endsAt, context.stageSwitchDelaySec, now) : null
+  const change = live ? nextChange(context.stages, season.endsAt, now) : null
 
   return (
     <section className="card season-panel" aria-label={heading}>
@@ -348,7 +362,7 @@ export function SeasonPanel({ context, official = null, compact = false }: {
       </div>
       {change !== null && <SeasonCountdown change={change} stageCount={context.stages.length} now={now} />}
       {context.stages.length > 0 && (
-        <SeasonTrack stages={context.stages} seasonEndsAt={season.endsAt} switchDelaySec={context.stageSwitchDelaySec} now={now} />
+        <SeasonTrack stages={context.stages} seasonEndsAt={season.endsAt} now={now} />
       )}
       {mismatch && <div className="notice small">{mismatch}</div>}
     </section>

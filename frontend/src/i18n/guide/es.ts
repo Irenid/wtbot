@@ -105,9 +105,10 @@ export const es: GuideText = {
     },
     calc: {
       title: 'Calculadora',
-      intro: 'Introduce tu CPE y tu % de victorias: la calculadora aplica la fórmula para un equipo rival con una media de 1500 o menos y muestra lo que obtienes y hasta dónde subirás.',
+      intro: 'Introduce tu CPE, tu % de victorias y la CPE media del equipo rival para ver tus puntos por batalla y hasta dónde puedes subir.',
       psr: 'Tu CPE',
       winRate: '% de victorias',
+      enemyPsr: 'CPE media del equipo rival',
       win: 'Por victoria',
       loss: 'Por derrota',
       hold: 'La CPE sube si ganas más del',
@@ -119,7 +120,7 @@ export const es: GuideText = {
       above: 'estás por encima: la CPE bajará de media',
       endless: 'sin derrotas la CPE sube sin límite, cada vez más despacio',
       stuck: 'con este % de victorias la CPE no sube',
-      note: 'Son medias: las rachas reales de victorias y derrotas se dispersan a su alrededor.',
+      note: 'La proyección mantiene constantes tu % de victorias y la CPE media del equipo rival. Una media inferior a 1500 cuenta como 1500. Las rachas reales de victorias y derrotas varían alrededor de la proyección.',
     },
     factors: {
       title: 'Qué influye en la CPE',

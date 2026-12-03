@@ -155,17 +155,6 @@ export function KillsStack(row: { airKills: number | null; groundKills: number |
   )
 }
 
-export function Delta({ value, invert }: { value: number | null; invert?: boolean }) {
-  if (value === null || value === 0) return null
-  const positive = value > 0
-  const good = invert ? !positive : positive
-  return (
-    <span className={`delta ${good ? 'up' : 'down'}`}>
-      {positive ? '+' : ''}{value.toLocaleString(localeTag())}
-    </span>
-  )
-}
-
 /* A delta pill on a tinted background, as in the mock-up's rosters and battle lists. */
 export function DeltaPill({ value }: { value: number | null }) {
   if (value === null || value === 0) return null

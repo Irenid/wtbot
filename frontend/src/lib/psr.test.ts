@@ -85,3 +85,54 @@ describe('the PSR guide quotes the rule', () => {
     expect(psrCeiling(0.01)).toBe(0)
   })
 })
+
+describe('PSR projections against a selected enemy team', () => {
+  it('holds at the enemy average with 50% wins and grows by 3.2 at 60%', () => {
+    expect(breakEvenWinRate(1800, 1800)).toBe(0.5)
+    expect(expectedChange(1800, 0.5, 1800)).toBe(0)
+    expect(expectedChange(1800, 0.6, 1800)).toBeCloseTo(3.2, 10)
+    expect(psrCeiling(0.5, 1800)).toBeCloseTo(1800, 6)
+    expect(psrAfter(1800, 1, 0.6, 1800)).toBeCloseTo(1803.2, 10)
+  })
+
+  it('treats every enemy average up to 1500 as the default in every projection', () => {
+    for (const enemy of [0, 900, 1499, 1500]) {
+      expect(breakEvenWinRate(1300, enemy)).toBe(breakEvenWinRate(1300))
+      expect(expectedChange(1300, 0.6, enemy)).toBe(expectedChange(1300, 0.6))
+      expect(psrCeiling(0.6, enemy)).toBe(psrCeiling(0.6))
+      expect(psrAfter(0, 100, 0.6, enemy)).toBe(psrAfter(0, 100, 0.6))
+      expect(battlesToReach(0, 1000, 0.6, undefined, enemy)).toBe(battlesToReach(0, 1000, 0.6))
+    }
+  })
+
+  it('keeps the one-point loss floor in the break-even rate and low-win-rate ceiling', () => {
+    expect(breakEvenWinRate(0, 3000)).toBeCloseTo(1 / 33, 8)
+    expect(breakEvenWinRate(0, 3000)).toBeGreaterThan(holdWinRate(0, 3000))
+    expect(psrCeiling(1 / 33, 3000)).toBe(0)
+    const ceiling = psrCeiling(0.031, 3000)
+    expect(ceiling).toBeGreaterThan(0)
+    expect(lossPoints(ceiling, 3000)).toBe(1)
+    expect(expectedChange(ceiling, 0.031, 3000)).toBeCloseTo(0, 10)
+  })
+
+  it('uses the enemy average throughout a climb and respects the existing battle limit', () => {
+    expect(psrAfter(1800, 100, 0.6, 1800)).toBeCloseTo(1869.696887, 6)
+    expect(battlesToReach(1800, 1850, 0.6, undefined, 1800)).toBe(27)
+    expect(battlesToReach(1800, 1850, 0.6, 26, 1800)).toBeNull()
+    expect(battlesToReach(1800, 1850, 0.6, 27, 1800)).toBe(27)
+    expect(battlesToReach(1500, 1550, 0.6, 26)).toBeNull()
+    expect(battlesToReach(1500, 1550, 0.6, 27)).toBe(27)
+  })
+
+  it('finds levels above 5000 and keeps the zero- and all-win endpoints', () => {
+    expect(psrCeiling(0.999999, 3000)).toBeCloseTo(5399.999826, 3)
+    expect(psrCeiling(0, 3000)).toBe(0)
+    expect(psrCeiling(1, 3000)).toBe(Infinity)
+  })
+
+  it('does not project negative PSR or claim that an unreachable target was reached', () => {
+    expect(psrAfter(0, 100, 0, 1800)).toBe(0)
+    expect(battlesToReach(0, 1, 0, 100, 1800)).toBeNull()
+    expect(battlesToReach(1900, 1850, 0.6, 0, 1800)).toBe(0)
+  })
+})

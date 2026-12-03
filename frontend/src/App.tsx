@@ -1,14 +1,14 @@
 import { lazy, Suspense, useEffect } from 'react'
 import { NavLink, Route, Routes, useLocation } from 'react-router-dom'
 import { HomePage } from './pages/HomePage'
-import { ClansPage } from './pages/ClansPage'
-import { BattlesPage } from './pages/BattlesPage'
 import { Loading } from './components/ui'
 import { LOCALES, t, useLocale, type Locale } from './i18n'
 
-// Charts (uPlot), the map player and the guide texts of all five locales are
-// needed only on these pages: separate chunks keep the first load of the home
-// page, the squadron list and the battle feed light. Both guide pages share one chunk.
+// Keep the initial home page bundle light by loading secondary routes, charts
+// (uPlot), the map player and all five guide locales on demand. Both guide
+// pages share one chunk.
+const ClansPage = lazy(() => import('./pages/ClansPage').then((module) => ({ default: module.ClansPage })))
+const BattlesPage = lazy(() => import('./pages/BattlesPage').then((module) => ({ default: module.BattlesPage })))
 const PlayerPage = lazy(() => import('./pages/PlayerPage').then((module) => ({ default: module.PlayerPage })))
 const ClanPage = lazy(() => import('./pages/ClanPage').then((module) => ({ default: module.ClanPage })))
 const BattlePage = lazy(() => import('./pages/BattlePage').then((module) => ({ default: module.BattlePage })))

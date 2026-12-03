@@ -211,7 +211,7 @@ export function PlayerPage({ kind }: { kind: PlayerKind }) {
     if (!history || history.rating.length < 2) return null
     return {
       xs: history.rating.map((point) => point.seenAt),
-      series: [{ label: t('metric.pkr'), color: '#f5bc4a', values: history.rating.map((point) => point.rating), stepped: true }],
+      series: [{ label: t('metric.pkr'), color: '#f5bc4a', values: history.rating.map((point) => point.rating) }],
     }
   }, [history, locale])
 
@@ -223,7 +223,7 @@ export function PlayerPage({ kind }: { kind: PlayerKind }) {
         source,
         battles: {
           xs: points.map((point) => point.checkedAt),
-          series: [{ label: t('metric.battles'), color: '#8f7be8', values: points.map((point) => point.battles), stepped: true }],
+          series: [{ label: t('metric.battles'), color: '#8f7be8', values: points.map((point) => point.battles) }],
         },
         winRate: {
           xs: points.map((point) => point.checkedAt),
@@ -241,8 +241,8 @@ export function PlayerPage({ kind }: { kind: PlayerKind }) {
     return {
       xs: history.activity.map((point) => Math.floor(new Date(`${point.day}T00:00:00Z`).getTime() / 1000)),
       series: [
-        { label: t('metric.battles'), color: '#8f7be8', values: history.activity.map((point) => point.battles), stepped: true },
-        { label: t('metric.victories'), color: '#d55181', values: history.activity.map((point) => point.wins), stepped: true },
+        { label: t('metric.battles'), color: '#8f7be8', values: history.activity.map((point) => point.battles) },
+        { label: t('metric.victories'), color: '#d55181', values: history.activity.map((point) => point.wins) },
       ],
     }
   }, [history, locale])
@@ -628,7 +628,7 @@ export function PlayerPage({ kind }: { kind: PlayerKind }) {
               ))}
               {activityChart && (
                 <Panel title={t('player.history.activity')} sub={t('player.history.activity.hint')}>
-                  <TimeChart xs={activityChart.xs} series={activityChart.series} />
+                  <TimeChart xs={activityChart.xs} series={activityChart.series} utcDays />
                 </Panel>
               )}
               {!ratingChart && accountCharts.length === 0 && !activityChart && (

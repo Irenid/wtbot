@@ -1,9 +1,31 @@
-// Форматирование по текущей локали интерфейса; правила из Discord-борда:
-// null → «—» (не ноль), винрейт с одним знаком.
+// Formatting for the active interface locale; rules match the Discord board:
+// null → "—", win rate to one decimal place. Intl formatters are cached per locale tag.
 import { localeTag, t, tp } from '../i18n'
 
+const numberFormatters = new Map<string, Intl.NumberFormat>()
+const dateFormatters = new Map<string, Intl.DateTimeFormat>()
+
+function cachedNumberFormat(tag: string): Intl.NumberFormat {
+  let formatter = numberFormatters.get(tag)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(tag)
+    numberFormatters.set(tag, formatter)
+  }
+  return formatter
+}
+
+function cachedDateFormat(key: string, tag: string, options?: Intl.DateTimeFormatOptions): Intl.DateTimeFormat {
+  const cacheKey = `${key}:${tag}`
+  let formatter = dateFormatters.get(cacheKey)
+  if (!formatter) {
+    formatter = new Intl.DateTimeFormat(tag, options)
+    dateFormatters.set(cacheKey, formatter)
+  }
+  return formatter
+}
+
 export function fmtInt(value: number | null | undefined): string {
-  return value === null || value === undefined ? '—' : value.toLocaleString(localeTag())
+  return value === null || value === undefined ? '—' : cachedNumberFormat(localeTag()).format(value)
 }
 
 export function fmtPercent(value: number | null | undefined): string {
@@ -15,7 +37,7 @@ export function fmtRatio(value: number | null | undefined): string {
 }
 
 function hoursValue(seconds: number): string {
-  return Math.round(seconds / 3600).toLocaleString(localeTag())
+  return cachedNumberFormat(localeTag()).format(Math.round(seconds / 3600))
 }
 
 export function fmtHours(seconds: number | null | undefined): string {
@@ -46,19 +68,19 @@ export function fmtDuration(seconds: number): string {
 export function fmtDateTime(ts: number | null | undefined): string {
   return ts === null || ts === undefined
     ? '—'
-    : new Date(ts * 1000).toLocaleString(localeTag(), { dateStyle: 'short', timeStyle: 'short' })
+    : cachedDateFormat('dt', localeTag(), { dateStyle: 'short', timeStyle: 'short' }).format(ts * 1000)
 }
 
 /** The time alone today, with the date on other days: a crawl, a recent battle. */
 export function fmtRecentTime(ts: number): string {
   const date = new Date(ts * 1000)
   return date.toDateString() === new Date().toDateString()
-    ? date.toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit' })
+    ? cachedDateFormat('hm', localeTag(), { hour: '2-digit', minute: '2-digit' }).format(date)
     : fmtDateTime(ts)
 }
 
 export function fmtDate(ts: number | null | undefined): string {
-  return ts === null || ts === undefined ? '—' : new Date(ts * 1000).toLocaleDateString(localeTag())
+  return ts === null || ts === undefined ? '—' : cachedDateFormat('d', localeTag()).format(ts * 1000)
 }
 
 export function winRateOf(battles: number | null, victories: number | null): number | null {
@@ -91,9 +113,9 @@ export function battleVersusLabel(teams: { team: number; clanTag: string | null 
   return t('battle.versus', { a: name(teams[0]!), b: name(teams[1]!) })
 }
 
-/** Короткий день недели для оси активности (byDay приходит датой YYYY-MM-DD). */
+/** Short weekday name for the activity axis (byDay arrives as YYYY-MM-DD). */
 export function weekdayShort(day: string): string {
-  return new Date(`${day}T00:00:00Z`).toLocaleDateString(localeTag(), { weekday: 'short', timeZone: 'UTC' })
+  return cachedDateFormat('wd', localeTag(), { weekday: 'short', timeZone: 'UTC' }).format(new Date(`${day}T00:00:00Z`))
 }
 
 /** Короткое обозначение режима для плиток: АБ/РБ/СБ (AB/RB/SB…); '?' — неизвестен. */

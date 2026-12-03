@@ -47,6 +47,7 @@ export interface GuideText {
       intro: string
       psr: string
       winRate: string
+      enemyPsr: string
       win: string
       loss: string
       hold: string

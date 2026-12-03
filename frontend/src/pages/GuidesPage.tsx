@@ -57,7 +57,12 @@ export function GuidePage() {
 
   // Runs after App's ScrollToTop (an earlier sibling), so a link to a section wins over "open at the top".
   useEffect(() => {
-    if (hash) document.getElementById(decodeURIComponent(hash.slice(1)))?.scrollIntoView({ block: 'start' })
+    if (!hash) return
+    let id = hash.slice(1)
+    try {
+      id = decodeURIComponent(id)
+    } catch { /* malformed percent-encoding in hash: try raw id */ }
+    document.getElementById(id)?.scrollIntoView({ block: 'start' })
   }, [slug, hash])
 
   const crumbs = (here: string) => (

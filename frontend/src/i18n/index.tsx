@@ -54,13 +54,35 @@ export function t(key: MessageKey, params?: Record<string, string | number>): st
   return interpolate(template, params)
 }
 
+const pluralRulesCache = new Map<string, Intl.PluralRules>()
+const numberFormatCache = new Map<string, Intl.NumberFormat>()
+
+function pluralRulesFor(tag: string): Intl.PluralRules {
+  let rules = pluralRulesCache.get(tag)
+  if (!rules) {
+    rules = new Intl.PluralRules(tag)
+    pluralRulesCache.set(tag, rules)
+  }
+  return rules
+}
+
+function numberFormatFor(tag: string): Intl.NumberFormat {
+  let formatter = numberFormatCache.get(tag)
+  if (!formatter) {
+    formatter = new Intl.NumberFormat(tag)
+    numberFormatCache.set(tag, formatter)
+  }
+  return formatter
+}
+
 /**
  * A plural form: base + the CLDR category (one/few/many/other), falling back
  * to other (pluralTemplate). {n} is substituted automatically.
  */
 export function tp(base: string, n: number, params?: Record<string, string | number>): string {
-  const category = new Intl.PluralRules(localeTag()).select(n)
-  return interpolate(pluralTemplate(DICTS[currentLocale], base, category) ?? base, { n: n.toLocaleString(localeTag()), ...params })
+  const tag = localeTag()
+  const category = pluralRulesFor(tag).select(n)
+  return interpolate(pluralTemplate(DICTS[currentLocale], base, category) ?? base, { n: numberFormatFor(tag).format(n), ...params })
 }
 
 /**

@@ -105,9 +105,10 @@ export const fr: GuideText = {
     },
     calc: {
       title: "Calculateur",
-      intro: "Saisissez votre NPE et votre taux de victoire : le calculateur applique la formule pour une équipe adverse d'une moyenne de 1500 ou moins et montre ce que vous gagnez et jusqu'où vous monterez.",
+      intro: "Saisissez votre NPE, votre taux de victoire et la NPE moyenne de l'équipe adverse pour voir vos points par bataille et jusqu'où vous pouvez monter.",
       psr: "Votre NPE",
       winRate: "Taux de victoire",
+      enemyPsr: "NPE moyenne de l'équipe adverse",
       win: "Par victoire",
       loss: "Par défaite",
       hold: "La NPE monte avec un taux de victoire supérieur à",
@@ -119,7 +120,7 @@ export const fr: GuideText = {
       above: "vous êtes au-dessus : la NPE baissera en moyenne",
       endless: "sans défaites, la NPE monte sans limite, de plus en plus lentement",
       stuck: "à ce taux de victoire, la NPE ne monte pas",
-      note: "Ce sont des moyennes : les vraies séries de victoires et de défaites se dispersent autour.",
+      note: "La projection garde votre taux de victoire et la NPE moyenne de l'équipe adverse constants. Une moyenne inférieure à 1500 compte comme 1500. Les vraies séries de victoires et de défaites s'écartent de la projection.",
     },
     factors: {
       title: "Ce qui influe sur la NPE",

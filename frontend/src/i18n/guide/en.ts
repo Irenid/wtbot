@@ -105,9 +105,10 @@ export const en: GuideText = {
     },
     calc: {
       title: 'Calculator',
-      intro: 'Enter your PSR and win rate: the calculator applies the formula for an enemy team averaging 1500 or less to show what you get and how high you will climb.',
+      intro: 'Enter your PSR, win rate and the enemy team\'s average PSR to see your points per battle and how high you can climb.',
       psr: 'Your PSR',
       winRate: 'Win rate',
+      enemyPsr: 'Enemy team\'s average PSR',
       win: 'For a win',
       loss: 'For a loss',
       hold: 'PSR grows if you win more than',
@@ -119,7 +120,7 @@ export const en: GuideText = {
       above: 'you are above it: PSR will drift down on average',
       endless: 'without losses PSR grows without limit, ever slower',
       stuck: 'at this win rate PSR does not grow',
-      note: 'These are averages: real streaks of wins and losses scatter around them.',
+      note: 'The projection keeps your win rate and the enemy team\'s average PSR fixed. Averages below 1500 count as 1500. Real streaks of wins and losses scatter around the projection.',
     },
     factors: {
       title: 'What affects PSR',

@@ -105,9 +105,10 @@ export const de: GuideText = {
     },
     calc: {
       title: 'Rechner',
-      intro: 'Gib deine PSW und deine Winrate ein: Der Rechner wendet die Formel für ein gegnerisches Team mit durchschnittlich höchstens 1500 an und zeigt, was du bekommst und wie hoch du steigst.',
+      intro: 'Gib deine PSW, deine Winrate und die durchschnittliche PSW des gegnerischen Teams ein: Der Rechner zeigt deine Punkte pro Gefecht und wie hoch du steigen kannst.',
       psr: 'Deine PSW',
       winRate: 'Winrate',
+      enemyPsr: 'Gegnerteam: Ø PSW',
       win: 'Für einen Sieg',
       loss: 'Für eine Niederlage',
       hold: 'PSW steigt bei einer Winrate über',
@@ -119,7 +120,7 @@ export const de: GuideText = {
       above: 'du liegst darüber: Die PSW sinkt im Schnitt',
       endless: 'ohne Niederlagen steigt die PSW unbegrenzt, aber immer langsamer',
       stuck: 'bei dieser Winrate steigt die PSW nicht',
-      note: 'Das sind Durchschnittswerte: Echte Sieges- und Niederlagenserien streuen darum.',
+      note: 'Die Prognose hält deine Winrate und die durchschnittliche PSW des gegnerischen Teams konstant. Ein Durchschnitt unter 1500 zählt als 1500. Echte Sieges- und Niederlagenserien streuen um die Prognose.',
     },
     factors: {
       title: 'Was die PSW beeinflusst',

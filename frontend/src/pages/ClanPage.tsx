@@ -57,6 +57,7 @@ import { holdWinRate, PSR_K, SQUADRON_REST_SHARE, SQUADRON_TOP } from '../lib/ps
 import { seasonHeading, seasonParts } from '../components/SeasonPanel'
 import { BrandIcon } from '../components/BrandIcon'
 import { TimeChart } from '../components/TimeChart'
+import { useChartPoints } from '../components/useChartPoints'
 import { localeTag, t, tp, useLocale } from '../i18n'
 
 type Clan = ClanDetail['clan']
@@ -92,18 +93,17 @@ const ROSTER_PREVIEW_SLACK = 5
 const DAILY_DAYS = 30
 /** Up to this many days every bar is labelled with its battles; more label only the busiest. */
 const DAILY_VALUES_ALL = 10
-/** The rating chart's height, px: level with the daily bars beside it. */
-const RATING_CHART_HEIGHT = 196
+/** Height of the rating plot and axes, excluding controls and the reading. */
+const RATING_CHART_HEIGHT = 188
 /** The URL's limit for the roster search, as on /clans. */
 const MAX_QUERY_LENGTH = 64
 /** One URL update per pause in typing: the rows follow the field at once. */
 const SEARCH_DELAY_MS = 300
-/** Seasons in the rewards chart: 40 (about six and a half years), 20 on a phone; the tally counts every season. */
+/** The chart keeps 40 seasons; the tally counts every season. */
 const REWARD_SEASONS_SHOWN = 40
-const REWARD_SEASONS_NARROW = 20
 /**
  * The chart's first column names its year unless a year opens within this many columns: a year
- * label (~24 px) centred on that boundary would run into it (columns are 13 px apart).
+ * label (~24 px) centred on that boundary would run into it.
  */
 const REWARD_FIRST_YEAR_GAP = 3
 /**
@@ -571,12 +571,6 @@ function seasonSpan(season: number, anchor: SeasonAnchor): [Date, Date] {
   return [start, new Date(Date.UTC(start.getUTCFullYear(), start.getUTCMonth() + SEASON_MONTHS - 1, 1))]
 }
 
-/** "Jul – Aug 2026". */
-function seasonDates(season: number, anchor: SeasonAnchor): string {
-  const [start, end] = seasonSpan(season, anchor)
-  return new Intl.DateTimeFormat(localeTag(), { month: 'short', year: 'numeric', timeZone: 'UTC' }).formatRange(start, end)
-}
-
 /**
  * Season rewards: a legend of how often the squadron took each reward, then a bar per season in the
  * reward's colour and height (a season without one is a dot) up to the current season, whose dashed
@@ -592,11 +586,14 @@ function RewardHistory({ history, live, anchor }: {
   const last = live === null ? latest : Math.max(latest, live.season - 1)
   const first = Math.max(history[0]!.season, last - REWARD_SEASONS_SHOWN + 1)
   const bySeason = new Map(history.map((entry) => [entry.season, entry]))
-  const seasons: number[] = []
-  for (let season = first; season <= last; season += 1) seasons.push(season)
-  const current = live !== null && live.season === last + 1
-    ? { ...live, label: t('clan.rewards.live', { n: live.season, reward: rewardText(live.title) ?? '' }) }
-    : null
+  const latestShown = live?.season === last + 1 ? live.season : last
+  const length = latestShown - first + 1
+  const { active, pointProps, groupProps } = useChartPoints(length, length - 1)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current
+    if (scroller) scroller.scrollLeft = scroller.scrollWidth
+  }, [first, latestShown])
 
   const tally = new Map<string, { title: string; level: number; count: number }>()
   for (const entry of history) {
@@ -610,19 +607,24 @@ function RewardHistory({ history, live, anchor }: {
   const legend = [...tally.entries()].sort(([leftLabel, left], [rightLabel, right]) =>
     right.level - left.level || leftLabel.length - rightLabel.length)
 
-  // A phone shows only the last REWARD_SEASONS_NARROW seasons and names the first of them itself.
-  const yearOf = (season: number): number => seasonSpan(season, anchor)[0].getUTCFullYear()
-  const narrowFirst = Math.max(0, seasons.length - REWARD_SEASONS_NARROW)
-  const opensYear = (index: number): boolean => index > 0 && yearOf(seasons[index]!) !== yearOf(seasons[index - 1]!)
-  const firstYear = (from: number): number | null => {
-    for (let index = from + 1; index <= from + REWARD_FIRST_YEAR_GAP && index < seasons.length; index += 1) {
-      if (opensYear(index)) return null
+  const months = new Intl.DateTimeFormat(localeTag(), { month: 'short', year: 'numeric', timeZone: 'UTC' })
+  const points = Array.from({ length }, (_, index) => {
+    const season = first + index
+    const entry = bySeason.get(season)
+    const dates = seasonSpan(season, anchor)
+    const period = months.formatRange(...dates)
+    const when = t('clan.rewards.season', { n: season, dates: period })
+    if (season > last && live !== null) return {
+      season, year: dates[0].getUTCFullYear(), title: live.title, level: rewardLevel(live.title), live: true,
+      label: `${t('clan.rewards.live', { n: season, reward: rewardText(live.title) ?? '' })} · ${period}`,
     }
-    return yearOf(seasons[from]!)
-  }
-  const wideFirst = firstYear(0)
-  const narrowYear = narrowFirst > 0 ? firstYear(narrowFirst) : null
-  const liveOpens = current !== null && yearOf(current.season) !== yearOf(last)
+    return {
+      season, year: dates[0].getUTCFullYear(), title: entry?.title, level: entry?.level ?? 0, live: false,
+      label: entry ? `${when} · ${entry.labels.join(', ')}` : t('clan.rewards.none', { season: when }),
+    }
+  })
+  const firstYear = points[0]!.year
+  const showFirstYear = points.slice(1, REWARD_FIRST_YEAR_GAP + 1).every((point) => point.year === firstYear)
 
   return (
     <div className="clan-rewards">
@@ -643,54 +645,29 @@ function RewardHistory({ history, live, anchor }: {
           ))}
         </ul>
       </div>
-      <ol className="reward-ladder" aria-label={t('clan.about.rewards')}>
-        {seasons.map((season, index) => {
-          // A phone leaves the earliest seasons out (theme.css): their bars would be slivers.
-          const early = index < narrowFirst
-          const entry = bySeason.get(season)
-          const when = t('clan.rewards.season', { n: season, dates: seasonDates(season, anchor) })
-          const label = entry ? `${when}: ${entry.labels.join(', ')}` : t('clan.rewards.none', { season: when })
-          const opens = opensYear(index)
-          // A phone's first column names its year itself, left-aligned, whether or not it opens one.
-          const narrow = index === narrowFirst && narrowFirst > 0
-          const classes = [
-            'reward-ladder__season',
-            entry ? rewardClass(entry.title).trim() : 'is-empty',
-            early ? 'is-early' : null,
-            opens ? 'opens-year' : null,
-            narrow ? 'is-narrow-first' : null,
-          ].filter(Boolean).join(' ')
-          return (
-            <li
-              key={season}
-              className={classes}
-              style={{ '--h': entry ? rewardHeight(entry.level) : '0', '--i': index } as CSSProperties}
-              title={label}
-              aria-label={label}
-            >
-              <span className="reward-ladder__bar" aria-hidden="true" />
-              {(opens || (index === 0 && wideFirst !== null)) && (
-                <span className={`reward-ladder__year${opens ? '' : ' is-first'}`} aria-hidden="true">{yearOf(season)}</span>
-              )}
-              {narrow && !opens && narrowYear !== null && (
-                <span className="reward-ladder__year is-first is-narrow" aria-hidden="true">{narrowYear}</span>
-              )}
-            </li>
-          )
-        })}
-        {current !== null && (
-          <li
-            key="live"
-            className={`reward-ladder__season is-live${rewardClass(current.title)}${liveOpens ? ' opens-year' : ''}`}
-            style={{ '--h': rewardHeight(rewardLevel(current.title)), '--i': seasons.length } as CSSProperties}
-            title={current.label}
-            aria-label={current.label}
-          >
-            <span className="reward-ladder__bar" aria-hidden="true" />
-            {liveOpens && <span className="reward-ladder__year" aria-hidden="true">{yearOf(current.season)}</span>}
-          </li>
-        )}
-      </ol>
+      <div className="chart-scroll" ref={scrollRef}>
+        <ol className="reward-ladder" aria-label={t('clan.about.rewards')} {...groupProps}>
+          {points.map((point, index) => {
+            const opensYear = index > 0 && point.year !== points[index - 1]!.year
+            const reward = point.title ? rewardClass(point.title) : ' is-empty'
+            return (
+              <li
+                key={point.season}
+                className={`reward-ladder__season${reward}${point.live ? ' is-live' : ''}${opensYear ? ' opens-year' : ''}`}
+                style={{ '--h': point.level > 0 ? rewardHeight(point.level) : '0', '--i': index } as CSSProperties}
+              >
+                <button className="chart-point reward-ladder__point" {...pointProps(index, point.label)}>
+                  <span className="reward-ladder__bar" aria-hidden="true" />
+                </button>
+                {(opensYear || (index === 0 && showFirstYear)) && (
+                  <span className={`reward-ladder__year${opensYear ? '' : ' is-first'}`} aria-hidden="true">{point.year}</span>
+                )}
+              </li>
+            )
+          })}
+        </ol>
+      </div>
+      <div className="chart-reading">{points[active]!.label}</div>
     </div>
   )
 }
@@ -724,11 +701,19 @@ function fmtThreshold(value: number): string {
   return text.includes('.') ? text : `${text}.0`
 }
 
+const languageDisplayNames = new Map<string, Intl.DisplayNames>()
+
 /** A language's own name in the page's language: "English", "Английский". */
 function languageName(code: string): string {
   try {
-    const name = new Intl.DisplayNames([localeTag()], { type: 'language' }).of(code) ?? code
-    return name.charAt(0).toLocaleUpperCase(localeTag()) + name.slice(1)
+    const tag = localeTag()
+    let display = languageDisplayNames.get(tag)
+    if (!display) {
+      display = new Intl.DisplayNames([tag], { type: 'language' })
+      languageDisplayNames.set(tag, display)
+    }
+    const name = display.of(code) ?? code
+    return name.charAt(0).toLocaleUpperCase(tag) + name.slice(1)
   } catch {
     return code
   }
@@ -904,8 +889,6 @@ function RatingPane({ clan, history, truncated, error }: {
   error: unknown
 }) {
   const { locale } = useLocale()
-  const [hover, setHover] = useState<number | null>(null)
-  // A new array would rebuild the chart: one per history and language.
   const chart = useMemo(() => history === null ? null : {
     xs: history.map((point) => point.t),
     series: [{
@@ -913,19 +896,14 @@ function RatingPane({ clan, history, truncated, error }: {
       color: '#f5bc4a',
       area: { top: 'rgba(245, 188, 74, 0.22)', bottom: 'rgba(245, 188, 74, 0)' },
       values: history.map((point) => point.total),
-      stepped: true,
     }],
   }, [history, locale])
-  const point = hover === null ? null : history?.[hover] ?? null
-  // The hovered reading takes the hint's place: uPlot's own legend is off for a single line.
-  const hint = point !== null
-    ? <span className="clan-chart__readout">{fmtDateTime(point.t)} · <b>{fmtInt(point.total)}</b></span>
-    : `${t(clan.official ? 'clan.dynamics.hint.official' : 'clan.dynamics.hint')}${truncated ? ` · ${t('clan.dynamics.truncated')}` : ''}`
+  const hint = `${t(clan.official ? 'clan.dynamics.hint.official' : 'clan.dynamics.hint')}${truncated ? ` · ${t('clan.dynamics.truncated')}` : ''}`
   let body: ReactNode
   if (error !== null) body = <ErrorNotice error={error} />
   else if (chart === null) body = <div className="clan-chart__wait"><Loading /></div>
   else if (chart.xs.length < 2) body = <div className="clan-chart__wait muted small">{t('common.chart.noData')}</div>
-  else body = <TimeChart xs={chart.xs} series={chart.series} height={RATING_CHART_HEIGHT} dayTicks onCursor={setHover} />
+  else body = <TimeChart xs={chart.xs} series={chart.series} height={RATING_CHART_HEIGHT} />
   return (
     <div className="clan-dynamics__pane clan-chart">
       <SecHead title={t('clan.dynamics')} hint={hint}>
@@ -979,11 +957,6 @@ function battleDays(points: readonly ClanHistoryPoint[], limit: number): BattleD
   return days.slice(-limit)
 }
 
-/** "Oct 4" in UTC. */
-function utcDay(timestamp: number): string {
-  return new Date(timestamp * 1000).toLocaleDateString(localeTag(), { day: 'numeric', month: 'short', timeZone: 'UTC' })
-}
-
 /** "07:33 UTC". */
 function utcTime(timestamp: number): string {
   const time = new Date(timestamp * 1000).toLocaleTimeString(localeTag(), { hour: '2-digit', minute: '2-digit', timeZone: 'UTC' })
@@ -996,14 +969,21 @@ function utcTime(timestamp: number): string {
  * Above the bars the period's totals, the win rate toned as the season's.
  */
 function DailyPane({ days, until }: { days: BattleDay[] | null; until: number | null }) {
+  const count = days?.length ?? 0
+  const { active, pointProps, groupProps } = useChartPoints(count, count - 1)
+  const scrollRef = useRef<HTMLDivElement>(null)
+  useLayoutEffect(() => {
+    const scroller = scrollRef.current
+    if (scroller) scroller.scrollLeft = scroller.scrollWidth
+  }, [days])
   const head = (
     <SecHead title={t('clan.daily')} hint={t('clan.daily.hint')} />
   )
-  if (days === null) {
+  if (!days?.length) {
     return (
       <div className="clan-dynamics__pane clan-daily">
         {head}
-        <div className="clan-chart__wait"><Loading /></div>
+        <div className="clan-chart__wait">{days === null ? <Loading /> : t('common.chart.noData')}</div>
       </div>
     )
   }
@@ -1017,16 +997,22 @@ function DailyPane({ days, until }: { days: BattleDay[] | null; until: number | 
   const winRate = total > 0 ? wins / total : null
   const none = total === 0
   const compare = days.length >= 3 && average > 0
-  // Day numbers under every day, every second or every fourth, counted back from the last one;
-  // the month by the first label and wherever it changes.
-  const labelStep = days.length > 20 ? 4 : days.length > 10 ? 2 : 1
-  let lastMonth = -1
+  const axisDate = new Intl.DateTimeFormat(localeTag(), { day: 'numeric', month: 'short', timeZone: 'UTC' })
+  const fullDate = new Intl.DateTimeFormat(localeTag(), { dateStyle: 'medium', timeZone: 'UTC' })
+  const timeLimit = until === null ? '' : t('clan.daily.until', { time: utcTime(until) })
+  const ticks = Math.min(4, count)
+  const tickIndices = new Set(Array.from({ length: ticks }, (_, index) => Math.round(index * (count - 1) / Math.max(1, ticks - 1))))
+  const readings = days.map((day) => {
+    const date = fullDate.format(day.day * 1_000)
+    const when = day.partial && timeLimit ? `${date}, ${timeLimit}` : date
+    return `${when} · ${t('clans.change.day', { battles: fmtInt(day.battles), wins: fmtInt(day.wins) })}`
+  })
   return (
     <div className={`clan-dynamics__pane clan-daily${none ? ' is-none' : ''}`}>
       {head}
       <div className="daily-summary">
         {none ? (
-          <span className="daily-summary__none">{t('clan.daily.since', { date: utcDay(days[0]!.day) })}</span>
+            <span className="daily-summary__none">{t('clan.daily.since', { date: axisDate.format(days[0]!.day * 1_000) })}</span>
         ) : (
           <>
             <span><Counted text={tp('common.battles', total)} n={fmtInt(total)} /></span>
@@ -1045,47 +1031,42 @@ function DailyPane({ days, until }: { days: BattleDay[] | null; until: number | 
           </span>
         )}
       </div>
-      {/* The dashed line at the average matches the underline of the average in the summary. */}
-      <ol
-        className={`daily-bars${compare && !none ? ' has-avg' : ''}`}
-        style={{ '--n': days.length, '--a': (average / max).toFixed(4) } as CSSProperties}
-        aria-label={t('clan.daily')}
-      >
-        {days.map((day, index) => {
-          const when = day.partial && until !== null ? `${utcDay(day.day)}, ${t('clan.daily.until', { time: utcTime(until) })}` : utcDay(day.day)
-          const label = `${when}: ${t('clans.change.day', { battles: fmtInt(day.battles), wins: fmtInt(day.wins) })}`
-          const isPeak = day.battles > 0 && day === peak
-          const high = compare && day.battles > 0 && day.battles >= average
-          const date = new Date(day.day * 1000)
-          const shown = (days.length - 1 - index) % labelStep === 0
-          let text = ''
-          if (shown) {
-            text = lastMonth === date.getUTCMonth() ? String(date.getUTCDate()) : utcDay(day.day)
-            lastMonth = date.getUTCMonth()
-          }
-          return (
-            <li
-              key={day.day}
-              className={`daily-bars__day${isPeak ? ' is-peak' : ''}${high ? ' is-high' : ''}${day.partial ? ' is-partial' : ''}${day.battles === 0 ? ' is-empty' : ''}`}
-              style={{
-                '--h': (day.battles / max).toFixed(4),
-                '--w': day.battles > 0 ? (day.wins / day.battles).toFixed(4) : '0',
-                '--i': index,
-              } as CSSProperties}
-              title={label}
-              aria-label={label}
-            >
-              <span className="daily-bars__slot" aria-hidden="true">
-                {day.battles > 0 && (isPeak || days.length <= DAILY_VALUES_ALL) && (
-                  <span className="daily-bars__value">{fmtInt(day.battles)}</span>
-                )}
-                <span className="daily-bars__bar"><span className="daily-bars__wins" /></span>
-              </span>
-              <span className="daily-bars__label" aria-hidden="true">{text}</span>
-            </li>
-          )
-        })}
-      </ol>
+        <div className="chart-scroll daily-bars__scroll" ref={scrollRef}>
+          {/* The dashed line matches the underline in the average readout. */}
+          <ol
+            className={`daily-bars${compare && !none ? ' has-avg' : ''}`}
+            style={{ '--n': count, '--a': (average / max).toFixed(4) } as CSSProperties}
+            aria-label={t('clan.daily')}
+            {...groupProps}
+          >
+            {days.map((day, index) => {
+              const isPeak = day.battles > 0 && day === peak
+              const high = compare && day.battles > 0 && day.battles >= average
+              return (
+                <li
+                  key={day.day}
+                  className={`daily-bars__day${isPeak ? ' is-peak' : ''}${high ? ' is-high' : ''}${day.partial ? ' is-partial' : ''}${day.battles === 0 ? ' is-empty' : ''}`}
+                  style={{
+                    '--h': (day.battles / max).toFixed(4),
+                    '--w': day.battles > 0 ? (day.wins / day.battles).toFixed(4) : '0',
+                    '--i': index,
+                  } as CSSProperties}
+                >
+                  <button className="chart-point daily-bars__point" {...pointProps(index, readings[index]!)}>
+                    <span className="daily-bars__slot" aria-hidden="true">
+                      {day.battles > 0 && (isPeak || count <= DAILY_VALUES_ALL) && (
+                        <span className="daily-bars__value">{fmtInt(day.battles)}</span>
+                      )}
+                      <span className="daily-bars__bar"><span className="daily-bars__wins" /></span>
+                    </span>
+                    {tickIndices.has(index) && <span className="daily-bars__label" aria-hidden="true">{axisDate.format(day.day * 1_000)}</span>}
+                  </button>
+                </li>
+              )
+            })}
+          </ol>
+        </div>
+        <div className="chart-reading">{readings[active]}</div>
     </div>
   )
 }
