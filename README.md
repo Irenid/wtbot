@@ -1,7 +1,8 @@
 # wtbot
 
-A Discord bot, website and War Thunder squadron battle statistics collector in
-one Node.js process. The bot collects replays from warthunder.com, parses
+A Discord bot, website and War Thunder squadron battle statistics collector
+(one Node.js process locally, or split into `wtbot` and `parsers` services in
+Docker). The bot collects replays from warthunder.com, parses
 `.wrpl` files and stores battles, players, kills and chat in SQLite. Results
 appear in Discord (`/battle`, auto-announcements, `/scout` — an enemy
 squadron's likely players and vehicles, a player board built from voice
@@ -11,12 +12,21 @@ channels) and on the site (`/`; the bot dashboard is `/statistics`).
 
 | File | Contents |
 | --- | --- |
-| [AGENTS.md](AGENTS.md) | architecture and contracts for developers and agents |
+| [AGENTS.md](AGENTS.md) | universal agent rules and task-scoped subsystem router |
 | [ROADMAP.md](ROADMAP.md) | the only list of open tasks |
+| [docs/architecture-ops.md](docs/architecture-ops.md) | process architecture, startup/shutdown, concurrency, env & deploy contracts |
 | [docs/database.md](docs/database.md) | database: measurements, blob format, data errors, migration rollback |
 | [docs/performance.md](docs/performance.md) | performance measurements, gates, rollback |
+| [docs/wt-access.md](docs/wt-access.md) | warthunder.com parsers, cookies, SSO, Cloudflare and ingest pipeline |
+| [docs/bot-and-site.md](docs/bot-and-site.md) | Discord bot, media/maps, web API security and player stats providers |
+| [docs/squadron-reports.md](docs/squadron-reports.md) | format and methodology for squadron battle statistics reports |
 | [docs/replay-data-quality.md](docs/replay-data-quality.md) | what replays can and cannot tell |
 | [docs/opponent-scouting.md](docs/opponent-scouting.md) | naming the enemy squadron; the `/scout` model and its accuracy |
+| [docs/nick-search.md](docs/nick-search.md) | typo-tolerant player search, ranking and benchmarks |
+| [docs/tactical-maps.md](docs/tactical-maps.md) | tactical map rendering from game client files |
+| [docs/game-assets.md](docs/game-assets.md) | game client assets (flags, clan-tag font, maps) |
+| [docs/squadrons.md](docs/squadrons.md) | squadron ranking tiers, renames, 24 h figures and rosters |
+| [docs/platoons.md](docs/platoons.md) | platoon suggestions and squadron setup advice |
 | [LICENSES/](LICENSES/README.md) | licenses of ported code |
 
 ## Where things run
@@ -62,7 +72,7 @@ Discord bot token and an authorized warthunder.com session (`WT_COOKIE`).
 
    Or set `WT_GAME_HOST_DIR` in `.env` to the game folder itself: compose
    mounts it instead, and maps follow game patches.
-3. `docker compose up -d --build`; logs — `docker compose logs -f wtbot`. At
+3. `docker compose up -d --build`; logs — `docker compose logs -f wtbot parsers`. At
    start the bot registers its slash commands on every server it is in (invite
    it with the `bot` and `applications.commands` scopes and the permissions
    View Channels, Send Messages, Embed Links, Attach Files, Read Message
@@ -87,30 +97,75 @@ Discord bot token and an authorized warthunder.com session (`WT_COOKIE`).
    `/statistics`: any user name, password — `WEB_TOKEN`; the site itself needs no password. Old `/app/…` links
    redirect to the same page at the root. For network access put a reverse proxy with TLS
    (nginx, caddy) in front of the bot and set `WEB_TRUST_PROXY`.
-5. Once, sign the bot's browser in to Gaijin: a warthunder.com sign-in
+5. Once, sign the parser browser in to Gaijin: a warthunder.com sign-in
    (`WT_COOKIE`) lives 14 days, and the bot renews it every day through that
    Gaijin sign-in. Set `WT_VNC_PASSWORD` and `WT_BROWSER_HEADLESS=false`,
-   uncomment port `5900` in `docker-compose.yml`, run `docker compose up -d`,
+   run `docker compose up -d`,
    connect a VNC client to `127.0.0.1:5900`, open a new tab in the browser
-   window and sign in at https://login.gaijin.net (the renewal leaves that
-   tab alone for up to 10 minutes, then renews within 5). The log warns when the
+   window and sign in at https://login.gaijin.net. Close the tab after signing
+   in so the next check can use the session. The log warns when the
    renewal cannot work (`[wt-cookies] The WT session cannot renew itself`);
    `/api/stats` → `wtTransport.session` shows when the current sign-in ends.
    The same VNC session passes a Cloudflare check by hand.
 
+When Gaijin's own session ends, the parser tries the sign-in form directly
+on `login.gaijin.net`. Chromium's autofilled credentials work when available.
+For unattended recovery, you can configure a private credentials file once
+from an interactive terminal on the Docker host. The profile folder is
+excluded from Git, Docker builds and the offsite backup.
+
+```bash
+python3 - <<'PY'
+import getpass
+import json
+import os
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+
+profile = Path("data/wt-browser-profile")
+login = getpass.getpass("Gaijin email: ").strip()
+password = getpass.getpass("Gaijin password: ")
+if not login or not password:
+    raise SystemExit("Both Gaijin credentials are required.")
+with NamedTemporaryFile(mode="w", dir=profile, delete=False) as secret:
+    json.dump({"login": login, "password": password}, secret)
+os.replace(secret.name, profile / "gaijin-login.json")
+PY
+```
+
+The parser reads the file on the next recovery attempt. Complete any
+verification Gaijin requests in the parser's VNC window.
+
 StatShark automatically clicks the standard checkbox on a confirmed Cloudflare
 challenge page, at most twice per navigation and within the browser timeout.
 If verification still fails, the browser window is shown for a manual check.
-The application token remains in the browser.
+Use the bot browser's VNC port `127.0.0.1:5901` for this check. The application
+token remains in the browser.
+
+`wtbot` serves Discord and the website. The `parsers` service runs the War
+Thunder sources and replay ingest. It owns the War Thunder browser session and
+the request queues for the site and replay CDN. The services share SQLite and
+communicate over a private Unix socket.
+
+```bash
+docker compose stop parsers
+docker compose start parsers
+```
+
+Discord, the website, and stored data remain available while parsers are
+stopped. On-demand War Thunder and replay fetches resume when the service
+returns. The private `/api/stats` endpoint shows `parserService.online`.
 
 `wtbot` restarts after a crash (`restart: unless-stopped`);
 `docker compose stop` is a clean shutdown (SIGTERM). The `backup` service puts
 a checked copy of the database into `./backups` every day at
-`WTBOT_BACKUP_TIME` (default 04:30 in `TZ`, default UTC) and keeps the last 3.
+`WTBOT_BACKUP_TIME` (default 01:30 in `TZ`, default UTC) and keeps the last 3.
+The squadron setup model's daily training batch also starts at 01:30 in `TZ`.
 
 Updating: tag the running image for rollback
 (`docker tag wtbot:latest wtbot:pre-<version>`), take a one-off backup (below)
-and make sure the file is there, then `docker compose up -d --build`. A schema
+and make sure the file is there. Stop `parsers` before updating the image,
+then run `docker compose up -d --build`. A schema
 migration cannot be undone: the previous image will not open the new
 database, rollback means the backup ([docs/database.md](docs/database.md)).
 
@@ -120,12 +175,16 @@ without the layer cache (otherwise the `apt-get` layer stays old) — every one
 or two weeks `docker compose build --pull --no-cache` and
 `docker compose up -d`, preferably outside the evening squadron battles.
 
+The optional replay relays use an existing private FRP transport to download
+from additional source IPs. The direct connection remains available and
+all routes share the same CDN limiter. See [replay relay setup](tools/replay-relays/README.md).
+
 ## Development
 
 ```bash
 npm ci
 npm --prefix frontend ci
-cp .env.example .env     # Windows: copy; fill in TOKEN, WT_COOKIE, WT_PLAYER_NAMES
+cp .env.example .env     # Windows: copy; fill in TOKEN and WT_COOKIE
 npm run dev              # bot + site http://127.0.0.1:3000 + parsers
 ```
 
@@ -140,10 +199,7 @@ production database.
   `WEB_TOKEN`) in `.env`, then `npm run dev:web` →
   `http://127.0.0.1:5173/`.
 - Site on the `DB_PATH` database without the bot: `npm run site` →
-  `http://127.0.0.1:3210/`.
-- Demo on synthetic data without a database:
-  `npx tsx src/analysis/site-preview.ts` (same address).
-- Site design-system mockups — `frontend/design/`. Stop with `Ctrl+C`.
+  `http://127.0.0.1:3210/`. Stop with `Ctrl+C`.
 
 ## Checks
 
@@ -152,6 +208,7 @@ npm run build            # backend into dist/ (no tests)
 npm run verify           # typecheck, npm test and all offline smoke checks
 npm run verify:workers:dist
 npm run build:web        # SPA into frontend/dist/
+npm run test:web         # SPA Vitest suite
 ```
 
 No network and no writes to the working database: tests and smoke checks use
@@ -170,15 +227,16 @@ SQLite `:memory:` and temporary files. CI runs the same on Linux and Windows
   bot without `WTBOT_ALLOW_NEW_DB` and check `/health`.
 - Offsite (`offsite/`; on with `COMPOSE_PROFILES=offsite` in `.env`, settings
   in `.env.offsite` after `offsite/env.example`): nightly at `OFFSITE_TIME`
-  (after the copy above), or as soon after as it runs, the `offsite` container
+  (default 01:30 in the offsite `TZ`), once today's checked SQLite copy is
+  published, the `offsite` container
   makes an encrypted restic snapshot of the project directory on Google Drive
   through rclone: the code with its git history, the `.env` files, `data/` and
   `./backups`, without caches, the live database and the browser profile
   (`offsite/exclude`). It keeps 7 daily, 4 weekly and 6 monthly snapshots and
   reads a 31st of the stored data back each night. Snapshots are labelled
   `wtbot` and `/project` on any host, so they go on after a move.
-  `docker compose ps` shows it unhealthy after 36 hours without a success;
-  `OFFSITE_DISCORD_WEBHOOK` adds a Discord message. By hand:
+  `docker compose ps` shows it unhealthy after 36 hours without a success.
+  By hand:
   `docker compose run --rm offsite now` (or `snapshots`, `init`). Keep the
   password of `.env.offsite` off this host too: without it the backup cannot
   be read.

@@ -1,7 +1,7 @@
 # wtbot open tasks
 
 A living list: a closed item is deleted, a new one is added here. Checked
-against the code and the production run on 2026-10-02. Earlier plans and
+against the code on 2026-12-02. Earlier plans and
 audits (`AUDIT.md`, `IMPROVEMENT_PLAN.md`, `MASTER_PLAN.md`, `WEBSITE_PLAN.md`,
 `PLAYER_STATS_PLAN.md`) are done or obsolete; their open items are below, the
 full texts are in Git (commit `46b6950` and earlier).
@@ -44,7 +44,7 @@ full texts are in Git (commit `46b6950` and earlier).
   499981394946553783 (July) keeps 7 rows: the v9 phantom-bot rule dropped
   its second bot.
 
-- **English everywhere** (AGENTS.md, section 9). Docs and the bot's Discord
+- **English everywhere** (AGENTS.md, section 3). Docs and the bot's Discord
   and image text (`src/i18n`) are English; comments and strings elsewhere in
   `src/`, `frontend/` and configs are still Russian: ~4,050 lines on
   2026-10-15 (`src/` ~3,180 in code and ~710 in tests, `frontend/src` ~170:
@@ -54,12 +54,12 @@ full texts are in Git (commit `46b6950` and earlier).
   script puts them back with checks (span unchanged, quotes, `${}` and `{n}`
   placeholders), then `npm run verify` and `npm run build:web`. Terms follow
   `frontend/src/i18n/en.ts` (squadron, PSR, AB/RB/SB); `en.ts` becomes the
-  canonical UI dictionary (today `ru.ts` is, and `en.ts` lacks 4 keys).
+  canonical UI dictionary (today `ru.ts` is; `en.ts`, `de.ts`, `es.ts` and
+  `fr.ts` cover all non-plural keys).
   The remaining server-side `ru-RU` formatting (the dashboard in
-  `src/web/routes/pages.ts`, `player-stats-live-smoke.ts`) → `en-GB`. Logs
-  quoted in docs (`[ingest] бой …`, the verify skill) change together with
-  the code. Also remove `.cbmignore` (codebase-memory-mcp is not
-  configured).
+  `src/web/routes/pages.ts`, `player-stats-live-smoke.ts`) → `en-GB`. Any
+  remaining Russian operational logs (e.g. `[ingest:timing]`) change together
+  with docs that quote them.
 - **Tactical map: arrows to bases outside the view.** The game draws
   `arrow_mark.svg` (hud.blk `outOfMapArrow`, 15×18 UI px) at the frame's edge
   for every base outside it; `src/tactical-map/render.ts` draws none yet. The
@@ -90,7 +90,7 @@ full texts are in Git (commit `46b6950` and earlier).
 - Dashboard `/`: ~1,000 lines of untyped inline script in
   `src/web/routes/pages.ts` — move it to a `.ts` built by `tsc`.
 - Large functions: `buildHeatmapSvg` (~710 lines), `extractReplayEventsProfiled`
-  (~240), `src/db/index.ts` (~6,700 lines) — split once things settle.
+  (~240), `src/db/index.ts` (~8,700 lines) — split once things settle.
 
 ## Performance
 
@@ -108,17 +108,11 @@ Open: prove or disprove the RSS plateau for
   `simulator`, the rest of the code as `simulation`; the site profile and
   StatShark count kills differently (up to 12×), only battles, wins and losses
   are comparable.
-- **Vehicle BR from the datamine.** `economicRankArcade/Historical/Simulation`
-  from `wpcost.blkx` → `VehicleInfo.br` (BR = rank / 3 + 1).
-  `wt-vehicles.json` is rebuilt in the background once it is 7 days old
-  (`src/wrpl/vehicles.ts`); a new field also needs a format version so an old
-  cache without it is rebuilt at once, and BR changes with patches, so rebuild
-  right after a game patch too. Aircraft in ground battles use
-  `economicRankTankHistorical` (matches every spawn under the caps after the
-  switch, 2026-10-08). Then show BR on the site and in `/scout`, and
+- **Vehicle BR in UI and checks.** `VehicleInfo.groundRbBr` / `groundRbMaxBr`
+  from `wpcost.blkx` and revision-based rebuilds are already in
+  `src/wrpl/vehicles.ts`. Still open: show BR on the site and in `/scout`, and
   check the season stages' weekly limits against the vehicles in battles (in
-  the summary worker). `/scout` predictions do not need it: older spawns
-  under a new cap give a player's first battle at it in 9–15%
+  the summary worker). `/scout` predictions already use BR gaps in v7
   (`docs/opponent-scouting.md`).
 - **`/scout` pictures.** Screenshots pile up in `data/scout-images/` (kept
   for now): decide retention. Improve the reading on them with
@@ -137,25 +131,13 @@ Open: prove or disprove the RSS plateau for
   screenshots have refreshed a few hundred enemies before their battles
   (`scout:outcomes` counts them), and check the two-fold split
   (`SCOUT_SHARK_FOLD`).
-- **`/scout` refit.** Out of sample on 2026-10-10 – 10-27 (36,764 teams of
-  8, constants of 2026-10-09) the first vehicle is right 77.3% without flags
-  and 80.8% with everyone in a vehicle (82.5% on 10-01 – 10-08); the most
-  likely setup says 47.2% and happens 51.8%, "at least one aircraft" says
-  40–55% where 51–64% happen. Refit with `--known-team --fit --split
-  2026-10-17`, compare with the shipped constants on the same teams, then
-  `--fit-all`; half of the channel screenshots come before the first spawn
-  (no flags).
 - **`/scout` air chance.** After `KNOWN_TEAM_AIR_KNOTS`, "at least one
   aircraft" with flags and everyone in a vehicle still says 55–86% where
   63–92% happen out of sample (2026-10-09; 8–16 points before): the October
-  caps fly more than the fitting period's. Try the cap's air share (from
-  `capSpawns`) as a calibration feature, refit, and check the bands per
-  moment.
-- **`/scout` opponent context.** The previous battle's opponent air and a
-  rematch × that meeting's air (28% of teams met the same squadron in the
-  previous 3 h) add ~0.1 point to the first vehicle in an offline replica of
-  the model (2026-10-09): worth it only with a cheap query for the opposing
-  team of each enemy's last battle (`read-scout-players`).
+  caps fly more than the fitting period's. A rolling BR correction increased
+  log loss on the archived early Tab sample of 2026-11-21–24
+  (`docs/opponent-scouting.md`). Check calibration on more real Tab readings
+  by moment and flag coverage.
 - **StatShark: what is not shown.** The player page shows level, rank, dates,
   clan and nickname history and WT leaderboard places (`account_json`), but
   not `ratingsNeo` (StatShark's own scale, meaning undocumented) and
@@ -167,11 +149,6 @@ Open: prove or disprove the RSS plateau for
   2026-10-01; 2026-10-02 brought the first case: a clan changed its tag
   including the core, the number stayed. Open question — show the clan's
   current tag in old battles or the one it had at the time.
-- **Guide calculator: the enemy team.** Since 2026-10-07 the PSR rule scores
-  a battle against the enemy team's average PSR, at least 1500; the
-  calculator and the tables assume a team at or below 1500. A field for the
-  enemy team's average would show what strong opponents give (`lib/psr.ts`
-  takes it; `psrCeiling` and the other average-path helpers need it too).
 - **Guide measurements by script.** `frontend/src/pages/guides/measurements.ts`
   (data up to 2026-10-03, `OPPONENT` up to 2026-10-07) came from one-off
   read-only queries; a script over a database copy would refresh it each
@@ -187,9 +164,55 @@ Open: prove or disprove the RSS plateau for
 
 ## Product
 
-The data for everything below is already collected; compute aggregates during
-ingest or in the background, not per HTTP request.
+Compute aggregates during ingest or in the background.
 
+- **Map, side and reserves for squadron setup.** Start with one battle context
+  from a full `/scout` Tab screenshot. OCR can resolve the opponent and
+  sometimes the exact mission after loading. A match-bound local browser-map
+  capture can resolve an ambiguous mission or physical side. Keep the
+  pre-queue recommendation weighted by the current stage's map pool. Reuse
+  the scout forecast for conditional ground-first, air and SPAA responses
+  once the opponent is identified. See [opening-position inputs](docs/opponent-scouting.md#opening-position-forecast)
+  and [enemy identification timings](docs/opponent-scouting.md#comparison).
+  Record the vehicles and loadouts each ready player confirms for the
+  gathering, using saved lineups as suggestions. Tab and the local browser
+  API expose only partial evidence about currently fielded or locally
+  selected vehicles. Bind updates to the verified battle and expire them at
+  its end. Keep confirmed spawns fixed. Let a captain mark reserve seats and
+  revise only players who have yet to spawn when an aircraft or drone scout
+  confirms enemy equipment. Record explicit reserve decisions, observation
+  times and first spawns to measure the value of waiting separately from
+  loading delays and disconnects.
+- **Battle highlights and captures (first priority).** Add three to five cards
+  above the replay map for the first enemy kill, captures, kill trades and the
+  first kill by an aircraft. Selecting a card jumps to a few seconds before the
+  event. The `.wrpl` award `hidden_base_capturer` carries the time and player
+  slot. In six corpus battles checked on 2026-11-18, all 10 awards matched the
+  final per-player capture counts. Seven additional cached battles yielded 12
+  awards against 14 final captures. Show a letter only when a ground track
+  sample within one second puts the vehicle inside exactly one mission zone.
+  This worked in all 13 events with a nearby sample, including C at 01:33 on
+  Fire Arc. Retrospective capture markers require the original replay parts.
+- **Opening route atlas.** Show the first 90 seconds of squadron ground
+  movement, the locations of first losses and links to representative replays.
+  Compare the same mission variant, side, BR cap and game version. In the
+  2.61.0.25 client, Poland's sole capture point moves about 920 m between
+  Conquest variants 1 and 3.
+- **Patch watch for favorite vehicles.** Compare versioned client configs and
+  show player-facing changes on vehicle cards. Comparing the archived
+  2.61.0.11 and Steam 2.61.0.25 configs found the Ka-52 missile warning system's
+  minimum threat closure rate drop from 200 to 80 m/s, matching the official
+  [2.61.0.20 changelog](https://warthunder.com/en/game/changelog/current/1918).
+- **Lineup for the weekly BR cap.** Let players select vehicles they own, then
+  show eligibility and the tank, SPAA and aircraft combinations other
+  squadrons field at the cap. Use per-mode BR from `config/wpcost.blk` in
+  `char.vromfs.bin`. The Swedish JAS39C has BR 13.7 in Air RB and 13.3 in
+  Ground RB. [War Thunder Wiki](https://wiki.warthunder.com/unit/saab_jas39c)
+- **Air sortie analysis.** Show the altitude profile beside the replay map and
+  mark kills with the estimated distance between the vehicles at the event.
+  The stored tracks retain height. In the six corpus battles checked on
+  2026-11-18, both positions were sampled within two seconds of the event for
+  44 of 45 kills between opposing players.
 - **Vehicle metastatistics**: win rate and K/D per vehicle, a "who kills whom"
   matrix (`battle_kills.killer_model × victim_model`), weapon efficiency
   (`weapon`), vehicles per map; classes from `data/wt-vehicles.json`.
