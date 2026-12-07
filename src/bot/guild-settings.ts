@@ -23,7 +23,7 @@ import { plainClanTag } from '../wrpl/render-battle.js'
  */
 
 /** Rows of one kind a server may hold: bounds the posts and reads one server can cause. */
-export const MAX_GUILD_CHANNELS: Readonly<Record<GuildChannelKind, number>> = { battles: 10, scout: 5, voice: 25 }
+export const MAX_GUILD_CHANNELS: Readonly<Record<GuildChannelKind, number>> = { battles: 10, scout: 5, voice: 25, news: 3 }
 
 const listeners = new Set<(kind: GuildChannelKind) => void>()
 
@@ -91,7 +91,7 @@ export function removeSetting(kind: GuildChannelKind, channelId: string, clan?: 
 /** Drops a deleted channel's rows, or every row of a server the bot was removed from. */
 export function forgetGuildChannels(scope: { channelId: string } | { guildId: string }): number {
   const removed = removeGuildChannelsWhere(scope)
-  if (removed > 0) changed(['battles', 'scout', 'voice'])
+  if (removed > 0) changed(['battles', 'scout', 'voice', 'news'])
   return removed
 }
 

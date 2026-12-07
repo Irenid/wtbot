@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import test, { beforeEach } from 'node:test'
+import test, { afterEach, beforeEach } from 'node:test'
 import {
   closeDb,
   getClanRosterRefreshedAt,
@@ -9,6 +9,7 @@ import {
   saveClanRatingSnapshots,
   upsertClans,
 } from '../db/index.js'
+import { configureCharServiceForTests } from '../parsers/sources/wt-char-service.js'
 import {
   ClanPageHttpError,
   fetchClanMembers,
@@ -22,7 +23,12 @@ import {
 // Кулдауны и пауза claninfo живут в модуле — каждый тест начинает с чистого листа.
 // Очередь warthunder.com без интервала: иначе каждый запрос теста ждал бы 1,5 с.
 beforeEach(() => {
+  configureCharServiceForTests({ enabled: false, sessionFile: '', resetState: true })
   resetClanInfoState({ wait: async () => undefined, defer: () => undefined })
+})
+
+afterEach(() => {
+  configureCharServiceForTests({ enabled: null, sessionFile: null, resetState: true })
 })
 
 test('fetchClanMembers берёт слот общей очереди warthunder.com, а 429 откладывает её', async () => {

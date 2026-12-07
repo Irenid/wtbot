@@ -503,9 +503,13 @@ export const ru = {
   'player.updatedChip': 'обновлено {when}',
 
   // --- Источники и статусы снимков ---
+  'source.char-userstat': 'Игровой API Gaijin',
   'source.statshark': 'StatShark',
   'source.official-profile': 'Профиль WT',
   'source.companion-profile': 'Официальный companion API',
+  'home.status.version': 'Версия {version}',
+  'home.status.online': '{count} в Steam',
+  'home.status.worldwar': 'Мировая война активна',
   'state.ok': 'данные получены',
   'state.private': 'профиль закрыт',
   'state.not_found': 'не найден',

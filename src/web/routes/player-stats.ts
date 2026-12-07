@@ -1,5 +1,10 @@
 import type { FastifyInstance, FastifyPluginAsync, FastifyReply } from 'fastify'
+import { config } from '../../config.js'
+import { searchSitePlayers } from '../../db/index.js'
+import { normalizePlayerSearchKey } from '../../nick-search.js'
 import type { PlayerStatsLookupInput } from '../../player-stats/comparison.js'
+import { searchCompanionNicks } from '../../player-stats/providers/companion-profile.js'
+import type { PlayerReference } from '../../player-stats/types.js'
 import type { WebDeps } from '../types.js'
 
 const RATE_WINDOW_MS = 60_000
@@ -10,6 +15,11 @@ const STATS_GLOBAL_LIMIT = 60
 /** An id lookup asks the companion host and maybe the shared warthunder.com queue. */
 const ID_PER_IP_LIMIT = 10
 const ID_GLOBAL_LIMIT = 30
+/** Anonymous companion prefix search is cached 60 s across all clients. */
+const AUTOCOMPLETE_PER_IP_LIMIT = 30
+const AUTOCOMPLETE_GLOBAL_LIMIT = 120
+const AUTOCOMPLETE_CACHE_TTL_MS = 60_000
+const AUTOCOMPLETE_CACHE_MAX = 512
 /** How long POST /api/player-id waits before answering `pending`; the lookup goes on and stores its id. */
 const ID_LOOKUP_WAIT_MS = 15_000
 const ID_BUSY_RETRY_SEC = 10
@@ -84,8 +94,98 @@ function passRateLimit(limit: RateLimit, ip: string, reply: FastifyReply, error:
   return false
 }
 
+export interface PlayerAutocompleteItem {
+  wtUserId: string | null
+  nick: string
+  platform: string | null
+  source: 'local' | 'companion'
+}
+
 export const playerStatsRoutes: FastifyPluginAsync<{ deps: WebDeps }> = async (app, { deps }) => {
   const statsLimit = rateLimit(STATS_PER_IP_LIMIT, STATS_GLOBAL_LIMIT)
+  const autocompleteLimit = rateLimit(AUTOCOMPLETE_PER_IP_LIMIT, AUTOCOMPLETE_GLOBAL_LIMIT)
+  const autocompleteCache = new Map<string, { expiresAt: number; refs: PlayerReference[] }>()
+
+  async function cachedCompanionPrefix(prefix: string): Promise<PlayerReference[]> {
+    const key = normalizePlayerSearchKey(prefix)
+    const now = Date.now()
+    const cached = autocompleteCache.get(key)
+    if (cached && cached.expiresAt > now) return cached.refs
+    const refs = await searchCompanionNicks(prefix)
+    autocompleteCache.delete(key)
+    autocompleteCache.set(key, { expiresAt: now + AUTOCOMPLETE_CACHE_TTL_MS, refs })
+    for (const oldest of autocompleteCache.keys()) {
+      if (autocompleteCache.size <= AUTOCOMPLETE_CACHE_MAX) break
+      autocompleteCache.delete(oldest)
+    }
+    return refs
+  }
+
+  app.get<{ Querystring: { q: string; limit?: number } }>('/api/players/autocomplete', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['q'],
+        properties: {
+          q: NICK_SCHEMA,
+          limit: { type: 'integer', minimum: 1, maximum: 20 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const q = request.query.q.trim()
+    const limit = request.query.limit ?? 10
+    if (q.length < 2) {
+      return { ok: true, query: q, results: [] as PlayerAutocompleteItem[] }
+    }
+    if (!passRateLimit(autocompleteLimit, request.ip, reply, 'Too many autocomplete requests')) return reply
+
+    const byKey = new Map<string, PlayerAutocompleteItem>()
+    for (const local of searchSitePlayers(q, limit)) {
+      const item: PlayerAutocompleteItem = {
+        wtUserId: local.wtUserId,
+        nick: local.nick,
+        platform: local.platform,
+        source: 'local',
+      }
+      const dedupeKey = item.wtUserId ? `id:${item.wtUserId}` : `nick:${normalizePlayerSearchKey(item.nick)}`
+      if (!byKey.has(dedupeKey)) byKey.set(dedupeKey, item)
+    }
+
+    if (config.playerAutocompleteEnabled && byKey.size < limit) {
+      try {
+        const external = await cachedCompanionPrefix(q)
+        const prefixKey = normalizePlayerSearchKey(q)
+        const ranked = [...external].sort((left, right) => {
+          const leftExact = normalizePlayerSearchKey(left.nick) === prefixKey ? 0 : 1
+          const rightExact = normalizePlayerSearchKey(right.nick) === prefixKey ? 0 : 1
+          return leftExact - rightExact || left.nick.length - right.nick.length || left.nick.localeCompare(right.nick)
+        })
+        for (const ref of ranked) {
+          if (byKey.size >= limit) break
+          const uid = ref.wtUserId ?? ref.sourcePlayerId
+          const dedupeKey = uid ? `id:${uid}` : `nick:${normalizePlayerSearchKey(ref.nick)}`
+          if (byKey.has(dedupeKey)) continue
+          byKey.set(dedupeKey, {
+            wtUserId: uid,
+            nick: ref.nick,
+            platform: ref.platform,
+            source: 'companion',
+          })
+        }
+      } catch (error) {
+        console.warn('[web] Companion autocomplete unavailable:', error instanceof Error ? error.message : String(error))
+      }
+    }
+
+    reply.header('Cache-Control', 'public, max-age=30')
+    return {
+      ok: true,
+      query: q,
+      results: [...byKey.values()].slice(0, limit),
+    }
+  })
 
   app.post<{ Body: PlayerStatsLookupInput }>('/api/player-stats', {
     schema: {

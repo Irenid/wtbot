@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto'
 import { mkdir, readFile, rm, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { writeFileAtomic as writeAtomic } from '../atomic-file.js'
@@ -42,6 +43,8 @@ export interface VehicleInfo {
   groundRbBr?: number
   /** Highest Ground RB rating in the aircraft's modification data. Absent in older dictionaries. */
   groundRbMaxBr?: number
+  /** Air RB rating when it differs from Ground RB rating (aircraft/helicopters). */
+  airRbBr?: number
   /** The researchable Scout UAV modification is present in the vehicle configuration. */
   scoutDrone?: true
   /** Premium purchase includes the tiered combat modifications. */
@@ -313,6 +316,51 @@ async function fetchOrCached(directory: string, file: string, url: string): Prom
   return data
 }
 
+/**
+ * Applies a vehicle dictionary built directly from live CHAR configs
+ * (`cmn_get_config_bin` `wpcost` + `unittags`), preserving existing display
+ * names and recording a BR snapshot in `data/wt-vehicle-ratings/`.
+ */
+export async function applyCharConfigVehicleUpdate(
+  next: VehicleDict,
+  gameVersion: string,
+  options: { configVersion?: number | null; observedAt?: number } = {},
+): Promise<{ updated: boolean; count: number }> {
+  const existing = loaded ?? await loadCachedVehicleDict()
+  const before = Object.keys(existing).length
+  const merged: VehicleDict = {}
+  for (const [id, info] of Object.entries(next)) {
+    const prev = existing[id]
+    merged[id] = {
+      ...info,
+      name: info.name === id && prev?.name ? prev.name : info.name,
+    }
+  }
+  const after = Object.keys(merged).length
+  if (after === 0 || (before > 0 && after < before * MIN_REFRESH_RATIO)) {
+    throw new Error(`CHAR vehicle config has ${after} vehicles against ${before}`)
+  }
+  const observedAt = options.observedAt ?? Math.floor(Date.now() / 1_000)
+  const revision = createHash('sha1')
+    .update(`char:${gameVersion}:${options.configVersion ?? 0}`)
+    .digest('hex')
+  if (GAME_VERSION.test(gameVersion)) {
+    await recordVehicleRatingSnapshot({
+      revision,
+      gameVersion,
+      observedAt,
+      ratings: snapshotVehicleRatings(merged),
+    })
+  }
+  await attachVehicleRatingHistory(merged)
+  await writeAtomic(CACHE_FILE, JSON.stringify(merged))
+  loaded = merged
+  loadedRevision = revision
+  legacyObservedAt = undefined
+  revisionCheckDueAt = Date.now() + REVISION_CHECK_MS
+  return { updated: true, count: after }
+}
+
 /** CPU-часть одноразовой сборки словаря; вызывается worker entry. */
 export function buildVehicleDict(csv: string, wpcostRaw: string, tagsRaw: string): VehicleDict {
   const names = parseUnitsCsv(csv)
@@ -332,6 +380,7 @@ export function buildVehicleDict(csv: string, wpcostRaw: string, tagsRaw: string
     const operator = operatorOf(unittags[id])
     const rank = unit.economicRankTankHistorical ?? unit.economicRankHistorical
     const groundRbBr = battleRating(rank)
+    const airRbBr = (cls === 'F' || cls === 'H') ? battleRating(unit.economicRankHistorical) : undefined
     const groundRbMaxBr = (cls === 'F' || cls === 'H') && typeof rank === 'number' && groundRbBr !== undefined
       ? battleRating(rank + maxLoadoutRankOffset(unit.modifications)) : undefined
     const scoutDrone = cls === 'L' && unit.modifications !== null && typeof unit.modifications === 'object'
@@ -343,6 +392,7 @@ export function buildVehicleDict(csv: string, wpcostRaw: string, tagsRaw: string
       ...(operator !== null && operator !== country ? { operator } : {}),
       ...(groundRbBr === undefined ? {} : { groundRbBr }),
       ...(groundRbMaxBr === undefined ? {} : { groundRbMaxBr }),
+      ...(airRbBr !== undefined && airRbBr !== groundRbBr ? { airRbBr } : {}),
       ...(scoutDrone ? { scoutDrone: true } : {}),
       ...(includedModifications(unit.costGold, unit.modifications) ? { modificationsIncluded: true } : {}),
     }

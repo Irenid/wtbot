@@ -48,9 +48,15 @@ and [docs/bot-and-site.md](../../docs/bot-and-site.md).
   `POST /api/squadron-setup`. Without enemy air, switch SPAA to tanks. When
   adding air against zero enemy SPAA, keep one existing SPAA. The boards show
   swaps for the named reserves and present each trigger as a separate option.
+  The API returns the same actionable swaps. Two-seat plans score the joint
+  teammate equipment change before applying the counter budget. Before
+  scouting, a validated matchup distribution ranks complete equipped reserves
+  by expected benefit, choosing only one response per possible enemy opener.
 - **Season cap alignment**: recommendations follow `stageWindow` (07:00 UTC
   switch), while replay history assigns caps via `stageAt` (14:00 UTC).
 - **Training**: use all logical CPU threads for `platoons:train` (`--hybrid`
   for v9) and `platoons:train-equipment`; verify holdout/split discipline in
   `setup-gbdt.test.ts`, `setup-neural-train.test.ts`, `setup.test.ts` and
-  `setup-equipment-runtime.test.ts`.
+  `setup-equipment-runtime.test.ts`. Hybrid promotion evaluates the target BR
+  and frozen same-roster comparisons after the incumbent's validation. A
+  promoted nightly squadron model serves only its validated BR.

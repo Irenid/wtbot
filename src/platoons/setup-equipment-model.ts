@@ -1,4 +1,6 @@
+import { validBattleRating } from '../clan-season.js'
 import type { SetupEquipmentHabits, SetupEquipmentSynergy } from './setup-equipment-history.js'
+import seed from './setup-equipment-seed.json' with { type: 'json' }
 
 export interface SetupEquipmentFit {
   trainedThrough: number
@@ -25,6 +27,26 @@ export const SETUP_EQUIPMENT_SYNERGY = 4
 
 export interface SharedSetupEquipmentFit extends SetupEquipmentFit {
   brWeights: readonly number[]
+}
+
+export function validatedEquipmentFit(cap: number, now: number): SetupEquipmentFit | undefined {
+  if (seed.version !== 1 || !validBattleRating(cap)) return undefined
+  const weightsFit = (weights: readonly number[]) => weights.length === SETUP_EQUIPMENT_HABITS && weights.every(Number.isFinite)
+  const synergyFit = (weights: readonly number[] | undefined) =>
+    weights === undefined || (weights.length === SETUP_EQUIPMENT_SYNERGY && weights.every(Number.isFinite))
+  const candidates: readonly (SetupEquipmentFit | undefined)[] =
+    [seed.adaptive, seed.shared, seed.fits.find(candidate => candidate.cap === cap), seed.transfer]
+  return candidates.find(fit => fit
+    && fit.trainedThrough < fit.validatedThrough && fit.validatedThrough <= now && weightsFit(fit.weights)
+    && (fit.brWeights === undefined || weightsFit(fit.brWeights)) && synergyFit(fit.synergyWeights)
+    && Number.isFinite(fit.baselineSlope) && fit.baselineSlope > 0
+    && fit.blend > 0 && fit.blend <= 1 && Number.isFinite(fit.maxPairLogit) && fit.maxPairLogit > 0
+    && (fit.cold === undefined || (weightsFit(fit.cold.weights) && weightsFit(fit.cold.brWeights)
+      && synergyFit(fit.cold.synergyWeights) && Number.isFinite(fit.cold.maxPairLogit) && fit.cold.maxPairLogit > 0)))
+}
+
+export function setupEquipmentCorrectionRejected(cap: number, at: number): boolean {
+  return seed.rejectedCaps.some(review => review.cap === cap && review.checkedThrough <= at)
 }
 
 const BR_FEATURE_SCALE = 0.9

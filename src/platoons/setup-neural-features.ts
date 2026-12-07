@@ -582,7 +582,8 @@ export class SetupNeuralHistory {
       features[FEATURE.brGapSpaa] = role === 'spaa' ? cappedGap : 0
       features[FEATURE.brGapLight] = cls === 'L' ? cappedGap : 0
       features[FEATURE.brGapTank] = role === 'tank' && cls !== 'L' ? cappedGap : 0
-      const vBr = vehicle?.groundRbBr ?? this.cap
+      // Confirmed armament affects its gap to the cap, while headroom describes the catalog vehicle.
+      const vBr = baseBr ?? vehicle?.groundRbBr ?? this.cap
       const vMaxBr = vehicle?.groundRbMaxBr ?? vBr
       features[FEATURE.brHeadroom] = Math.max(0, vMaxBr - vBr)
       features[FEATURE.isPremium] = Number(vehicle?.modificationsIncluded === true)

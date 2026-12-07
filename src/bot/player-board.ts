@@ -36,6 +36,8 @@ import {
   PlayerSchemaError,
   PlayerSessionError,
 } from '../parsers/sources/wt-player.js'
+import { isCharServiceReady } from '../parsers/sources/wt-char-service.js'
+import { batchSyncPlayerIdentities } from '../player-stats/char-identity.js'
 import type { PlayerStatsComparison, PlayerStatsCoordinator } from '../player-stats/comparison.js'
 import type { WtUserIdLookupResult, WtUserIdResolver } from '../player-stats/id-lookup.js'
 import { runWorkerTask } from '../workers/pool.js'
@@ -127,6 +129,31 @@ let playerStatsCoordinator: PlayerStatsCoordinator | null = null
 let playerIdLookup: Pick<WtUserIdResolver, 'resolve'> | null = null
 const accountIdLookups = new Map<string, Promise<WtUserIdLookupResult>>()
 let accountRefreshWait: Promise<void> | null = null
+const CHAR_IDENTITY_SYNC_TTL_MS = 15 * 60_000
+const charIdentitySyncedAt = new Map<string, number>()
+let charBatchSyncInFlight: Promise<void> | null = null
+
+function queueCharVoiceIdentitySync(nicks: readonly string[], wtUserIds: readonly string[]): void {
+  if (stopping || charBatchSyncInFlight !== null || !isCharServiceReady()) return
+  const now = Date.now()
+  const dueNicks = nicks.filter((nick) => now - (charIdentitySyncedAt.get(`n:${normalizePlayerSearchKey(nick)}`) ?? 0) >= CHAR_IDENTITY_SYNC_TTL_MS)
+  const dueUids = wtUserIds.filter((uid) => now - (charIdentitySyncedAt.get(`u:${uid}`) ?? 0) >= CHAR_IDENTITY_SYNC_TTL_MS)
+  if (dueNicks.length === 0 && dueUids.length === 0) return
+  for (const nick of dueNicks) charIdentitySyncedAt.set(`n:${normalizePlayerSearchKey(nick)}`, now)
+  for (const uid of dueUids) charIdentitySyncedAt.set(`u:${uid}`, now)
+  charBatchSyncInFlight = batchSyncPlayerIdentities({ nicks: dueNicks, wtUserIds: dueUids })
+    .then((result) => {
+      if (!stopping && (result.resolvedByNick.size > 0 || result.terseByUid.size > 0)) {
+        requestPlayerBoardRefresh()
+      }
+    })
+    .catch((error: unknown) => {
+      if (!stopping) console.warn('[player-board] CHAR batch identity sync failed:', fetchErrorMessage(error))
+    })
+    .finally(() => {
+      charBatchSyncInFlight = null
+    })
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -498,6 +525,8 @@ function loadVoiceEntries(nowSec: number, shown: readonly VoicePresenceRow[], lo
   }
 
   const cutoff = nowSec - DAY_SEC
+  const batchUnknownNicks: string[] = []
+  const batchKnownUids: string[] = []
   const entries = presence.slice(0, MAX_VOICE_PLAYERS_TO_LOAD).map((voice) => {
     const link = getLinkedDiscordPlayer(voice.userId)
     const nickname = link?.wtNick ?? voice.wtNick
@@ -514,6 +543,9 @@ function loadVoiceEntries(nowSec: number, shown: readonly VoicePresenceRow[], lo
     const unchangedForDay = item.id !== 0 && snapshot === null && currentData !== null && item.updatedAt <= cutoff
     const fetchState = fetchStateFor(nickname, item, nowSec)
     const account = lookupAccountStats(link?.wtUserId ?? nickname)
+    const resolvedUid = link?.wtUserId ?? account.account?.player.wtUserId ?? null
+    if (resolvedUid) batchKnownUids.push(resolvedUid)
+    else batchUnknownNicks.push(nickname)
     return {
       item,
       baselineData: snapshot?.data ?? (unchangedForDay ? currentData : null),
@@ -525,6 +557,9 @@ function loadVoiceEntries(nowSec: number, shown: readonly VoicePresenceRow[], lo
       fetchError: fetchState.error,
     }
   })
+  if (batchUnknownNicks.length > 0 || batchKnownUids.length > 0) {
+    queueCharVoiceIdentitySync(batchUnknownNicks, batchKnownUids)
+  }
   return { entries, missingNicknames: [] }
 }
 

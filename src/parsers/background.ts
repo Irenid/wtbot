@@ -5,10 +5,18 @@ import { startIngestWorker, stopIngestWorker } from '../wrpl/ingest.js'
 import { startPsrPageReader, stopPsrPageReader } from '../wrpl/psr-page-reader.js'
 import { startParsers, stopParsers } from './index.js'
 import { stopSquadronLeaderboardRefresh } from './sources/wt-clans.js'
+import { recoverCharSessionThroughBrowser } from './sources/wt-browser.js'
+import {
+  setCharSessionRecovery,
+  startCharSessionRefresh,
+  stopCharSessionRefresh,
+} from './sources/wt-char-service.js'
 import { startWtCookieRefresh, stopWtCookieRefresh } from './sources/wt-request.js'
 
 export function startParserBackground(): void {
   startWtCookieRefresh()
+  setCharSessionRecovery(recoverCharSessionThroughBrowser)
+  startCharSessionRefresh()
   startParsers()
   startFollowedRosters()
   if (config.battleBackgroundEnabled) {
@@ -26,7 +34,9 @@ export function startParserBackground(): void {
 
 export async function stopParserBackground(): Promise<void> {
   stopWtCookieRefresh()
+  setCharSessionRecovery(null)
   const results = await Promise.allSettled([
+    stopCharSessionRefresh(),
     stopParsers(),
     stopIngestWorker(),
     stopDbMaintenance(),

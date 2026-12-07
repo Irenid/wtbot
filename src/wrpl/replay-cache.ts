@@ -19,11 +19,12 @@ import {
 } from './replay-download-tunnels.js'
 import { assertReplayPartUrl, fetchReplayUrl, MAX_REPLAY_PARTS } from './replay-url-policy.js'
 
-/** Асинхронный дисковый cache частей replay и вежливое скачивание с CDN. */
+/** Local WRPL storage and rate-limited CDN downloads. */
 
 const CACHE_DIR = './data/replays'
 const REPLAY_CACHE_DAYS = 7
-const REPLAY_CACHE_CLEANUP_CONCURRENCY = 4
+const REPLAY_FS_CONCURRENCY = 4
+const ARCHIVE_MARKER = 'archive.json'
 /** Fixed request interval when adaptive pacing is disabled. */
 export const REPLAY_FETCH_PAUSE_MS = 150
 const REPLAY_REDIRECT_DISCOVERY_MS = 1_500
@@ -62,6 +63,8 @@ export interface ReplayPartTiming {
 }
 
 export interface ReplayCdnFetchOptions {
+  /** Session from the listing, for ingest URLs without a session in their path. */
+  fallbackSessionId?: string | undefined
   signal?: AbortSignal
   priority?: ReplayFetchPrioritySource
   /** Let the ingest scheduler retry a throttled replay after releasing its slot. */
@@ -250,11 +253,18 @@ function canonicalReplaySessionHex(session: string): string {
   return BigInt(`0x${session}`).toString(16).padStart(16, '0')
 }
 
-function replayPartAddress(url: string): ReplayPartAddress | null {
+function replaySessionHex(sessionId: string): string | null {
+  if (!/^\d{1,20}$/.test(sessionId)) return null
+  const hex = BigInt(sessionId).toString(16)
+  return hex.length <= 16 ? hex.padStart(16, '0') : null
+}
+
+function replayPartAddress(url: string, fallbackSessionId?: string): ReplayPartAddress | null {
   try {
-    const match = /\/([0-9a-f]{12,20})\/(\d{4})\.wrpl$/i.exec(new URL(url).pathname)
+    const match = /(?:\/([0-9a-f]{12,20}))?\/(\d{4})\.wrpl$/i.exec(new URL(url).pathname)
     if (!match) return null
-    const legacySession = match[1]!.toLowerCase()
+    const legacySession = match[1]?.toLowerCase() ?? (fallbackSessionId === undefined ? null : replaySessionHex(fallbackSessionId))
+    if (!legacySession) return null
     return { session: canonicalReplaySessionHex(legacySession), legacySession, part: Number(match[2]) }
   } catch {
     return null
@@ -273,37 +283,41 @@ function replayPartFiles(cacheDirectory: string, address: ReplayPartAddress): st
 }
 
 /** A tail probe can fall back to already-downloaded parts without starting new downloads. */
-export async function cachedReplayPartsAvailable(urls: readonly string[]): Promise<boolean> {
+export async function cachedReplayPartsAvailable(urls: readonly string[], fallbackSessionId?: string): Promise<boolean> {
   if (urls.length === 0) return false
-  const cached = await mapConcurrent(urls, REPLAY_CACHE_CLEANUP_CONCURRENCY, async (url) => {
-    const address = replayPartAddress(url)
+  const cached = await mapConcurrent(urls, REPLAY_FS_CONCURRENCY, async (url) => {
+    const address = replayPartAddress(url, fallbackSessionId)
     if (!address) return false
     for (const file of replayPartFiles(CACHE_DIR, address)) {
-      try {
-        const handle = await open(file, 'r')
-        try {
-          const info = await handle.stat()
-          if (!info.isFile() || info.size < WRPL_HEADER_BYTES || info.size > REPLAY_PART_MAX_BYTES) continue
-          const header = Buffer.allocUnsafe(WRPL_HEADER_BYTES)
-          const { bytesRead } = await handle.read(header, 0, header.length, 0)
-          if (bytesRead !== header.length) continue
-          validateReplayPart(header, 'cached tail candidate', address)
-          return true
-        } finally {
-          await handle.close()
-        }
-      } catch {
-        // The fallback needs every listed part to be readable and identified by its header.
-      }
+      if (await isStoredReplayPart(file, address)) return true
     }
     return false
   })
   return cached.every(Boolean)
 }
 
+async function isStoredReplayPart(file: string, address: ReplayPartAddress): Promise<boolean> {
+  try {
+    const handle = await open(file, 'r')
+    try {
+      const info = await handle.stat()
+      if (!info.isFile() || info.size < WRPL_HEADER_BYTES || info.size > REPLAY_PART_MAX_BYTES) return false
+      const header = Buffer.allocUnsafe(WRPL_HEADER_BYTES)
+      const { bytesRead } = await handle.read(header, 0, header.length, 0)
+      if (bytesRead !== header.length) return false
+      validateReplayPart(header, 'stored replay part', address)
+      return true
+    } finally {
+      await handle.close()
+    }
+  } catch {
+    return false
+  }
+}
+
 /** Cache locks must be entered only after shared memory admission. */
-export function hasReplayPartCachePath(url: string, cacheDirectory?: string | null): boolean {
-  return cacheDirectory !== null && cacheDirectory !== '' && replayPartAddress(url) !== null
+export function hasReplayPartCachePath(url: string, cacheDirectory?: string | null, fallbackSessionId?: string): boolean {
+  return cacheDirectory !== null && cacheDirectory !== '' && replayPartAddress(url, fallbackSessionId) !== null
 }
 
 export function fetchReplayPart(url: string, options: ReplayPartFetchOptions = {}): Promise<Buffer> {
@@ -326,7 +340,7 @@ export function fetchReplayPart(url: string, options: ReplayPartFetchOptions = {
   // The process serving the replay owns its cache and the session's cache locks.
   const cacheDirectory = options.cacheDirectory === undefined ? (replayPartService ? null : CACHE_DIR) : options.cacheDirectory
   if (cacheDirectory === CACHE_DIR) startCleanup()
-  const address = replayPartAddress(url)
+  const address = replayPartAddress(url, options.fallbackSessionId)
   const session = address?.session
   const files = cacheDirectory && address ? replayPartFiles(cacheDirectory, address) : []
   const file = files[0]
@@ -401,19 +415,21 @@ async function doFetchReplayPart(
       try {
         validateReplayPart(cached, `cache ${path.basename(file)}`, address)
         memoryReservation?.commit(cached.byteLength)
-        cacheReserved = false
-        timing.cacheHit = true
-        timing.bytes = cached.byteLength
-        return cached
       } catch {
-        if (cacheReserved) {
-          memoryReservation?.release()
-          cacheReserved = false
-        }
+        if (cacheReserved) memoryReservation?.release()
         timing.cacheInvalid = true
         // Recover an invalid cache entry by fetching it again.
         await rm(file, { force: true }).catch(() => undefined)
+        continue
       }
+      const canonical = files[0]
+      if (options.fallbackSessionId !== undefined && canonical && file !== canonical) {
+        // Ingest publishes the archive from the canonical session directory.
+        await writeFileAtomic(canonical, cached)
+      }
+      timing.cacheHit = true
+      timing.bytes = cached.byteLength
+      return cached
     }
   }
 
@@ -1038,14 +1054,45 @@ function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   })
 }
 
-export async function dropReplayCache(sessionIdHex: string): Promise<void> {
-  if (!/^[0-9a-f]{12,20}$/i.test(sessionIdHex)) return
+/** Publish only the contiguous parts used by a successful final parse. */
+export async function archiveParsedReplay(sessionIdHex: string, partCount: number, signal?: AbortSignal): Promise<void> {
+  if (!/^[0-9a-f]{16}$/i.test(sessionIdHex) || !isArchivePartCount(partCount)) {
+    throw new Error('Invalid parsed replay identity or part count')
+  }
   const session = canonicalReplaySessionHex(sessionIdHex)
-  await withSessionAccess(cacheSessionKey(CACHE_DIR, session), 'write', undefined, () =>
-    Promise.all(replaySessionAliases(session).map(alias =>
-      rm(path.join(CACHE_DIR, alias), { recursive: true, force: true }).catch(() => undefined),
-    )),
+  await withSessionAccess(cacheSessionKey(CACHE_DIR, session), 'write', signal, async () => {
+    if (!await storedReplayPartPaths(session, partCount)) throw new Error('Cannot archive a replay with missing or invalid parts')
+    throwIfAborted(signal)
+    await writeFileAtomic(path.join(CACHE_DIR, session, ARCHIVE_MARKER), JSON.stringify({ partCount }) + '\n')
+  })
+}
+
+/** Return ordered local paths for a completed replay by its decimal battle session ID. */
+export async function findArchivedReplayParts(sessionId: string): Promise<string[] | null> {
+  const session = replaySessionHex(sessionId)
+  if (session === null) return null
+  let marker: { partCount?: unknown } | null
+  try {
+    marker = JSON.parse(await readFile(path.join(CACHE_DIR, session, ARCHIVE_MARKER), 'utf8'))
+  } catch (error) {
+    if (error instanceof SyntaxError || (error as NodeJS.ErrnoException).code === 'ENOENT') return null
+    throw error
+  }
+  const partCount = marker?.partCount
+  return isArchivePartCount(partCount) ? storedReplayPartPaths(session, partCount) : null
+}
+
+function isArchivePartCount(value: unknown): value is number {
+  return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= MAX_REPLAY_PARTS
+}
+
+async function storedReplayPartPaths(session: string, partCount: number): Promise<string[] | null> {
+  const directory = path.resolve(CACHE_DIR, session)
+  const files = Array.from({ length: partCount }, (_, part) => path.join(directory, replayPartFilename(part)))
+  const available = await mapConcurrent(files, REPLAY_FS_CONCURRENCY, (file, part) =>
+    isStoredReplayPart(file, { session, legacySession: session, part }),
   )
+  return available.every(Boolean) ? files : null
 }
 
 function replaySessionAliases(session: string): string[] {
@@ -1071,7 +1118,7 @@ function startCleanup(): void {
   if (cleanupStarted) return
   cleanupStarted = true
   void cleanupExpired().catch((error: unknown) => {
-    console.warn(`[replays] не удалось очистить cache: ${error instanceof Error ? error.message : String(error)}`)
+    console.warn(`[replays] Could not clean the replay cache: ${error instanceof Error ? error.message : String(error)}`)
   })
 }
 
@@ -1087,7 +1134,7 @@ async function cleanupExpired(): Promise<void> {
   const sessions = directories.filter(
     (entry) => entry.isDirectory() && /^[0-9a-f]{12,20}$/i.test(entry.name),
   )
-  await mapConcurrent(sessions, REPLAY_CACHE_CLEANUP_CONCURRENCY, async (entry) => {
+  await mapConcurrent(sessions, REPLAY_FS_CONCURRENCY, async (entry) => {
     const directory = path.join(CACHE_DIR, entry.name)
     await withSessionAccess(
       cacheSessionKey(CACHE_DIR, entry.name.toLowerCase()),
@@ -1096,8 +1143,13 @@ async function cleanupExpired(): Promise<void> {
       async () => {
         try {
           if ((await stat(directory)).mtimeMs < deadline) {
+            const archived = await stat(path.join(directory, ARCHIVE_MARKER)).then(() => true, (error: NodeJS.ErrnoException) => {
+              if (error.code === 'ENOENT') return false
+              throw error
+            })
+            if (archived) return
             await rm(directory, { recursive: true, force: true })
-            console.log(`[replays] cache частей ${entry.name} старше ${REPLAY_CACHE_DAYS} дн. удалён`)
+            console.log(`[replays] Removed unarchived replay cache ${entry.name} older than ${REPLAY_CACHE_DAYS} days`)
           }
         } catch (error) {
           if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error

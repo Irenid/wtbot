@@ -23,7 +23,7 @@ const NO_FORM_RETRY_MS = 30 * 60_000
 /** A rejected password or verification prompt must not be submitted on each renewal. */
 const SUBMISSION_RETRY_MS = 6 * 60 * 60_000
 
-interface LoginCredentials {
+export interface LoginCredentials {
   login: string
   password: string
 }
@@ -43,9 +43,8 @@ export function isGaijinVerificationPage(page: Page): boolean {
   return page === verificationPage
 }
 
-/** An optional local secret in the parser's persistent browser profile. */
-export async function readGaijinCredentials(profile: string): Promise<LoginCredentials | null> {
-  const file = join(profile, CREDENTIALS_FILE)
+/** Reads a private owner-only (0600) JSON `{ login, password }` file. */
+export async function readGaijinCredentialsFile(file: string): Promise<LoginCredentials | null> {
   try {
     const info = await lstat(file)
     if (!info.isFile() || info.size > CREDENTIALS_MAX_BYTES || (process.platform !== 'win32' && (info.mode & 0o077) !== 0)) {
@@ -61,10 +60,73 @@ export async function readGaijinCredentials(profile: string): Promise<LoginCrede
     throw new Error('Invalid credentials file content')
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ENOENT') {
-      console.warn(`[wt-browser] Check the private Gaijin credentials file ${CREDENTIALS_FILE}`)
+      console.warn(`[wt-browser] Check the private Gaijin credentials file ${file.split(/[/\\]/).pop() ?? CREDENTIALS_FILE}`)
     }
     return null
   }
+}
+
+/** An optional local secret in the parser's persistent browser profile. */
+export function readGaijinCredentials(profile: string): Promise<LoginCredentials | null> {
+  return readGaijinCredentialsFile(join(profile, CREDENTIALS_FILE))
+}
+
+export async function hasGaijinVerificationPrompt(page: Page): Promise<boolean> {
+  return page.locator(VERIFICATION_INPUT).first().isVisible().catch(() => false)
+}
+
+/**
+ * Fills and submits Gaijin's verified first-party login form (`form#js-form`)
+ * on an already loaded `login.gaijin.net` page. Never touches CAPTCHAs or 2FA.
+ */
+export async function submitGaijinLoginForm(
+  page: Page,
+  credentials: LoginCredentials | null,
+): Promise<'submitted' | 'verification-needed' | 'no-form'> {
+  if (await hasGaijinVerificationPrompt(page)) return 'verification-needed'
+  const login = await loginForm(page)
+  if (login === null) return 'no-form'
+  if (credentials === null) {
+    if (!(await autofillAvailable(page))) return 'no-form'
+  } else {
+    await login.form.locator(LOGIN_INPUT).fill(credentials.login, { timeout: FORM_TIMEOUT_MS })
+    await login.form.locator(PASSWORD_INPUT).fill(credentials.password, { timeout: FORM_TIMEOUT_MS })
+  }
+  const submission = await loginForm(page)
+  if (submission === null) return 'no-form'
+  await submission.submit.click({ timeout: FORM_TIMEOUT_MS })
+  return 'submitted'
+}
+
+/**
+ * Clicks a single trusted first-party confirm/authorize submit button on
+ * `login.gaijin.net` when the browser is already signed in (no email/password
+ * fields and no logout target).
+ */
+export async function submitGaijinGsidConfirmation(page: Page): Promise<boolean> {
+  if (URL.parse(page.url())?.origin !== GAIJIN_ORIGIN) return false
+  if (await hasGaijinVerificationPrompt(page)) return false
+  if (await page.locator(LOGIN_FORM).isVisible().catch(() => false)) return false
+  const submit = page.locator(SUBMIT)
+  if (await submit.count() !== 1) return false
+  const trusted = await submit.evaluate((element, origin) => {
+    const button = element as unknown as {
+      getAttribute(name: string): string | null
+      form: { getAttribute(name: string): string | null; querySelector(s: string): unknown } | null
+      ownerDocument: { baseURI: string; location: { origin: string } }
+    }
+    const form = button.form
+    if (!form) return false
+    if (form.querySelector('input[type=password]')) return false
+    const action = button.getAttribute('formaction') ?? form.getAttribute('action') ?? button.ownerDocument.baseURI
+    const destination = new URL(action, button.ownerDocument.baseURI)
+    if (button.ownerDocument.location.origin !== origin || destination.origin !== origin) return false
+    if (/logout|signout/i.test(destination.pathname)) return false
+    return true
+  }, GAIJIN_ORIGIN, { timeout: 5_000 }).catch(() => false)
+  if (!trusted) return false
+  await submit.click({ timeout: 5_000 }).catch(() => undefined)
+  return true
 }
 
 async function loginForm(page: Page): Promise<{ form: Locator; submit: Locator } | null> {

@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, readdir, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, readdir, rm, stat, utimes, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
@@ -8,6 +8,7 @@ import test from 'node:test'
 import { closeDb, getBattleIngestState, hasBattle, initDb, saveItems } from '../db/index.js'
 import { closeWorkerPool } from '../workers/pool.js'
 import { getIngestTelemetrySnapshot, startIngestWorker, stopIngestWorker, wakeIngestWorker } from './ingest.js'
+import { findArchivedReplayParts, invalidateReplayPart } from './replay-cache.js'
 import { parseWrplHeader } from './replay.js'
 
 test('an ECS outage keeps the replay queued and a failed tail probe does not block its cached final result', async (t) => {
@@ -19,7 +20,7 @@ test('an ECS outage keeps the replay queued and a failed tail probe does not blo
   const root = await mkdtemp(path.join(tmpdir(), 'wtbot-ecs-dependency-'))
   const previous = process.cwd()
   const dbPath = path.join(root, 'test.db')
-  const url = `https://cdn.auditbot.com/${sessionIdHex}/`
+  const url = 'https://cdn.auditbot.com/server-replay/'
   const realNow = Date.now.bind(Date)
   let offset = 0
   let available = false
@@ -31,6 +32,14 @@ test('an ECS outage keeps the replay queued and a failed tail probe does not blo
   const probes: string[] = []
   try {
     process.chdir(root)
+    const archivedDirectory = 'data/replays/0000000000000001'
+    const expiredDirectory = 'data/replays/0000000000000002'
+    const old = new Date(realNow() - 8 * 24 * 60 * 60_000)
+    await mkdir(archivedDirectory, { recursive: true })
+    await writeFile(path.join(archivedDirectory, 'archive.json'), '{"partCount":1}\n')
+    await utimes(archivedDirectory, old, old)
+    await mkdir(expiredDirectory)
+    await utimes(expiredDirectory, old, old)
     t.mock.method(Date, 'now', () => realNow() + offset)
     t.mock.method(globalThis, 'fetch', async (input: string, options?: RequestInit) => {
       if (input.endsWith('ecshashes.json')) {
@@ -65,7 +74,7 @@ test('an ECS outage keeps the replay queued and a failed tail probe does not blo
         const current = getBattleIngestState(sessionId)
         if (current?.status === status) {
           if (status === 'download_error') return current
-          // Successful commit cleanup finishes after the row becomes visible.
+          // Wait for ingest to finish after the row becomes visible.
           const completed = getIngestTelemetrySnapshot().outcomes.ok
           if (completed > completedRuns) {
             completedRuns = completed
@@ -78,6 +87,9 @@ test('an ECS outage keeps the replay queued and a failed tail probe does not blo
     }
     assert.equal((await state('download_error')).attempts, 0)
     assert.equal(fullDownloads, parts.size)
+    assert.equal(await findArchivedReplayParts(sessionId), null)
+    assert.ok((await stat(archivedDirectory)).isDirectory())
+    await assert.rejects(stat(expiredDirectory), { code: 'ENOENT' })
     available = true
     offset = 120_000
     wakeIngestWorker()
@@ -85,6 +97,11 @@ test('an ECS outage keeps the replay queued and a failed tail probe does not blo
     assert.ok(hasBattle(sessionId))
     assert.equal(fullDownloads, parts.size)
     assert.equal(dictionaryRequests, 2)
+    const archivedParts = await findArchivedReplayParts(sessionId)
+    assert.deepEqual(archivedParts, names.map(name => path.join(root, 'data', 'replays', sessionIdHex, name)))
+    for (const [index, file] of archivedParts!.entries()) {
+      assert.deepEqual(await readFile(file), parts.get(names[index]!))
+    }
 
     offset = 3_600_000
     missingTailStatus = 404
@@ -106,17 +123,19 @@ test('an ECS outage keeps the replay queued and a failed tail probe does not blo
     await t.test('an archived replay with a verified final part skips the tail probe', async () => {
       await retryArchive(parts.size - 1)
       assert.deepEqual(probes, [])
-      assert.equal(fullDownloads, parts.size)
+      assert.equal(fullDownloads, 0)
     })
 
     await t.test('an incomplete archive listing finds the tail and reuses downloaded parts', async () => {
       await retryArchive(0)
       assert.deepEqual(probes, [...names.slice(1), `${String(parts.size).padStart(4, '0')}.wrpl`])
-      assert.equal(fullDownloads, parts.size)
+      assert.equal(fullDownloads, 0)
     })
 
     await t.test('a throttled replay waits outside the download window until its durable retry is due', async () => {
       offset = 0
+      await invalidateReplayPart(sessionIdHex, 0)
+      assert.equal(await findArchivedReplayParts(sessionId), null)
       rateLimitFirstPart = true
       assert.equal((await retryArchive(parts.size - 1, 'download_error')).attempts, 0)
       assert.ok(hasBattle(sessionId))
@@ -126,6 +145,7 @@ test('an ECS outage keeps the replay queued and a failed tail probe does not blo
       offset = 120_000
       wakeIngestWorker()
       assert.equal((await state('ok')).attempts, 1)
+      assert.deepEqual(await findArchivedReplayParts(sessionId), archivedParts)
     })
   } finally {
     await stopIngestWorker()

@@ -33,6 +33,7 @@ const CROSS_PRIOR_LIMIT = 0.35
 const CROSS_PRIOR_BR_WINDOW = 15
 export const SETUP_PRIOR_REFRESH_SEC = 15 * 60
 export const SETUP_OPPONENT_REFRESH_SEC = 60 * 60
+export const setupOpponentSampleAt = (at: number): number => Math.floor(at / SETUP_OPPONENT_REFRESH_SEC) * SETUP_OPPONENT_REFRESH_SEC
 
 /** The sampler only uses games finished and ingested before this UTC quarter hour. */
 export function setupPriorSampleAt(startsAt: number, now: number): number | null {
@@ -230,7 +231,8 @@ class StageHistory {
       const sum = (side: readonly string[]) => side.reduce((total, account) => total + this.lineupRating(account, startTime), 0)
       lineupExpected = 1 / (1 + Math.exp(-(LINEUP_CLAN_WEIGHT * clanLogit + sum(accounts[0]) - sum(accounts[1]))))
     }
-    const lineup = accounts && lineupExpected !== undefined ? { sides: accounts, residual: Number(winner === 1) - lineupExpected } : undefined
+    const lineup = accounts && lineupExpected !== undefined ? { sides: accounts,
+      residual: (Number(winner === 1) - lineupExpected) * 2 ** (-Math.max(0, availableAt - startTime) / LINEUP_HALF_LIFE_SEC) } : undefined
     this.pending.push({ availableAt, clans, probability, residual, day: Math.floor(startTime / DAY_SEC),
       ...(deltas ? { deltas } : {}), ...(lineup ? { lineup } : {}) })
     if (clans.every(clan => (this.completed.get(clan) ?? 0) >= MIN_RATED_GAMES)) {
@@ -343,6 +345,7 @@ interface PendingCrossSeat {
 interface PendingCrossVehicleResult {
   availableAt: number
   day: number
+  weight: number
   capCode: number
   residual: number
   variance: number
@@ -385,9 +388,11 @@ class PendingCrossResults {
   }
 }
 
+const crossDecay = (days: number): number => CROSS_PRIOR_DECAY[Math.min(Math.max(0, days), CROSS_PRIOR_DECAY.length - 1)]!
+
 function decayedCell(cell: DecayedPriorCell | undefined, day: number): readonly [number, number] {
   if (!cell) return [0, 0]
-  const factor = CROSS_PRIOR_DECAY[Math.min(Math.max(0, day - cell.day), CROSS_PRIOR_DECAY.length - 1)]!
+  const factor = crossDecay(day - cell.day)
   return [cell.res * factor, cell.info * factor]
 }
 
@@ -397,12 +402,12 @@ function makeMetaCell(day: number): DecayedMetaCell {
 
 function decayedMetaCell(cell: DecayedMetaCell | undefined, day: number): SetupCrossMetaCell {
   if (!cell) return EMPTY_META_CELL
-  const f = CROSS_PRIOR_DECAY[Math.min(Math.max(0, day - cell.day), CROSS_PRIOR_DECAY.length - 1)]!
+  const f = crossDecay(day - cell.day)
   return [cell.w * f, cell.winRes * f, cell.winInfo * f, cell.eloSum * f, cell.relSum * f, cell.comSum * f, cell.airSum * f, cell.survSum * f]
 }
 
 function decayMetaInPlace(cell: DecayedMetaCell, day: number): void {
-  const f = CROSS_PRIOR_DECAY[Math.min(Math.max(0, day - cell.day), CROSS_PRIOR_DECAY.length - 1)]!
+  const f = crossDecay(day - cell.day)
   if (f < 1) {
     cell.w *= f
     cell.winRes *= f
@@ -416,14 +421,14 @@ function decayMetaInPlace(cell: DecayedMetaCell, day: number): void {
   }
 }
 
-function addSeatMeta(cell: DecayedMetaCell, day: number, seat: PendingCrossSeat): void {
+function addSeatMeta(cell: DecayedMetaCell, day: number, weight: number, seat: PendingCrossSeat): void {
   decayMetaInPlace(cell, day)
-  cell.w += 1
-  cell.eloSum += seat.teamElo
-  cell.relSum += seat.relScore
-  cell.comSum += seat.combat
-  cell.airSum += seat.airKills
-  cell.survSum += seat.surv
+  cell.w += weight
+  cell.eloSum += weight * seat.teamElo
+  cell.relSum += weight * seat.relScore
+  cell.comSum += weight * seat.combat
+  cell.airSum += weight * seat.airKills
+  cell.survSum += weight * seat.surv
 }
 
 function computeCrossVehicleMeta(
@@ -561,7 +566,7 @@ export class CrossStageVehicleHistory {
 
   advance(before: number): void {
     for (let result = this.pending.takeBefore(before); result; result = this.pending.takeBefore(before)) {
-      const { day, capCode, residual, variance, deltas, baseDeltas, seats } = result
+      const { day, weight, capCode, residual, variance, deltas, baseDeltas, seats } = result
       for (const [vehicle, delta] of deltas) {
         if (delta === 0) continue
         const res = delta * residual
@@ -589,19 +594,19 @@ export class CrossStageVehicleHistory {
         this.roleByCap.set(capCode, rCap)
       }
       for (const seat of seats) {
-        addSeatMeta(this.roleGlobal[seat.roleIdx]!, day, seat)
-        addSeatMeta(rCap[seat.roleIdx]!, day, seat)
+        addSeatMeta(this.roleGlobal[seat.roleIdx]!, day, weight, seat)
+        addSeatMeta(rCap[seat.roleIdx]!, day, weight, seat)
         let g = this.metaGlobal.get(seat.vehKey)
         if (!g) { g = makeMetaCell(day); this.metaGlobal.set(seat.vehKey, g) }
-        addSeatMeta(g, day, seat)
+        addSeatMeta(g, day, weight, seat)
         let b = this.metaBase.get(seat.vehId)
         if (!b) { b = makeMetaCell(day); this.metaBase.set(seat.vehId, b) }
-        addSeatMeta(b, day, seat)
+        addSeatMeta(b, day, weight, seat)
         let cm = this.metaByCap.get(seat.vehKey)
         if (!cm) { cm = new Map(); this.metaByCap.set(seat.vehKey, cm) }
         let c = cm.get(capCode)
         if (!c) { c = makeMetaCell(day); cm.set(capCode, c) }
-        addSeatMeta(c, day, seat)
+        addSeatMeta(c, day, weight, seat)
       }
       for (const [vk, delta] of deltas) {
         if (delta === 0) continue
@@ -626,9 +631,11 @@ export class CrossStageVehicleHistory {
   ): void {
     this.advance(startTime)
     const residual = Number(winner === 1) - probability
+    const day = Math.floor(availableAt / DAY_SEC)
+    const weight = crossDecay(day - Math.floor(startTime / DAY_SEC))
     this.pending.push({
-      availableAt, day: Math.floor(availableAt / DAY_SEC), capCode: Math.round(cap * 10),
-      residual, variance: probability * (1 - probability), deltas,
+      availableAt, day, weight, capCode: Math.round(cap * 10),
+      residual: weight * residual, variance: weight * probability * (1 - probability), deltas,
       ...(baseDeltas ? { baseDeltas } : {}),
       ...(seats ? { seats } : {}),
     })
@@ -767,13 +774,19 @@ function spawnMetaSeats(
 }
 
 /** Replay the same stage warmup and delayed outcomes in training and serving. */
-export function setupMatchHistory(stages: readonly Stage[], earliest: number, now: number, prior?: { vehicles: VehicleDict; from: number }) {
+export function setupMatchHistory(stages: readonly Stage[], earliest: number, now: number,
+  prior?: { vehicles: VehicleDict; from: number; sampleVehicleEvidence?: boolean },
+) {
   const windows = stages.map(stage => ({
     from: stage.startsAt + STAGE_SWITCH_DELAY_SEC, until: stage.endsAt + STAGE_SWITCH_DELAY_SEC, cap: stage.maxBr,
     history: new StageHistory(), sample: 0, values: undefined as Record<string, number> | undefined,
   })).filter(stage => stage.from < now && stage.until > earliest).sort((a, b) => a.from - b.from)
   const cores = new Map<string, string>()
   const crossHistory = prior ? new CrossStageVehicleHistory() : undefined
+  const crossSamplingFrom = prior?.sampleVehicleEvidence ? setupOpponentSampleAt(prior.from) : Infinity
+  let crossSampleAt = -1
+  let crossPriors: SetupCrossVehicleTable | undefined
+  let crossMeta: SetupCrossVehicleMetaTable | undefined
   return (startsAt: number, availableAt: number, winner: 1 | 2, slots: readonly Slot[], gameVersion?: string | null, brOf?: VehicleBrOf) => {
     while (windows[0] && startsAt >= windows[0].until) windows.shift()
     const first = windows[0]
@@ -786,16 +799,17 @@ export function setupMatchHistory(stages: readonly Stage[], earliest: number, no
       current.values = current.history.values()
       current.sample = sample
     }
-    if (crossHistory) crossHistory.advance(startsAt)
+    if (crossHistory && current && startsAt >= crossSamplingFrom) {
+      const sampleAt = setupOpponentSampleAt(startsAt)
+      if (sampleAt !== crossSampleAt) {
+        // Capture the hourly view before any decision or result later in that hour advances it.
+        crossPriors = crossHistory.snapshot(sampleAt)
+        crossMeta = crossHistory.snapshotMeta(sampleAt)
+        crossSampleAt = sampleAt
+      }
+    }
     const match = matchSides(slots, cores)
     let opponents: readonly [SetupPreviousOpponent, SetupPreviousOpponent] | undefined
-    let crossPrior: ((vehicleId: string, br: number | undefined) => number) | undefined
-    let crossMeta: ((vehicleId: string, role: NeuralRole, br: number | undefined) => SetupCrossVehicleMeta) | undefined
-    if (current && crossHistory) {
-      const cap = current.cap
-      crossPrior = (vehicleId, br) => crossHistory.estimate(vehicleRatingKey(vehicleId, br), cap, startsAt)
-      crossMeta = (vehicleId, role, br) => crossHistory.estimateMeta(vehicleId, role, cap, startsAt, br)
-    }
     if (match) {
       const resolvedBrOf = current && prior ? (brOf ?? vehicleBrOf(prior.vehicles, startsAt, gameVersion)) : undefined
       const deltas = current && prior && resolvedBrOf ? spawnDeltas(match.sides, current.cap, prior.vehicles, resolvedBrOf) : null
@@ -814,7 +828,7 @@ export function setupMatchHistory(stages: readonly Stage[], earliest: number, no
         crossHistory.observe(startsAt, availableAt, current.cap, winner, probability, deltas, meta?.baseDeltas, meta?.seats)
       }
     }
-    return current ? { vehiclePrior: current.values, opponents, crossPrior, crossMeta, crossHistory } : undefined
+    return current ? { vehiclePrior: current.values, opponents, crossPriors, crossMeta, crossHistory } : undefined
   }
 }
 

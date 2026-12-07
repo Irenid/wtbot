@@ -113,6 +113,22 @@ test('an eight with legal equipment wins over an unsupported fit, while confirme
   }
 })
 
+test('required seats stay visible with incompatible confirmed loadouts and aliases respect equipment restrictions', () => {
+  const setup = { air: 0, spaa: 0, drone: 0, tank: 8 }
+  const equipped = Array.from({ length: 8 }, (_, key) => player(key + 2, [replay('improvedTank')]))
+  const experienced = player(0, [replay('improvedTank')])
+  const restricted = player(1, [], { accountId: experienced.accountId, confirmedVehicles: [{ id: 'jet' }] })
+  const [optional] = recommendSquadronSetups({ ...context, setup, players: [experienced, restricted, ...equipped] }).recommendations
+  assert.deepEqual(optional?.assignments.map(seat => seat.key), [2, 3, 4, 5, 6, 7, 8, 9])
+  const [required] = recommendSquadronSetups({
+    ...context, setup, players: [experienced, { ...restricted, required: true }, ...equipped],
+  }).recommendations
+  const seat = required?.assignments.find(assignment => assignment.key === restricted.key)
+  assert.equal(required?.assignments.length, 8)
+  assert.equal(seat?.vehicle, null)
+  assert.equal(seat?.confirmed, undefined)
+})
+
 test('a popular composition cannot move a lower-scoring role assignment ahead of the best setup', () => {
   const locked = Array.from({ length: 7 }, (_, key) => player(key, [replay('tank')], { required: true }))
   const flexible = ['tank', 'fighter', 'tank', 'fighter', 'tank', 'fighter'].map((id, index) => replay(id, index))
@@ -441,6 +457,10 @@ test('opening synergy finds a joint change without replacing the selected eight 
   const input: SetupContext = { ...context, setup, players, vehicles: { a_tank: vehicles.improvedTank, z_tank: vehicles.improvedTank } }
   const established = prepareSquadronSetups(input)()
   assert.ok(established.response.recommendations[0]?.assignments.every(seat => seat.vehicleId === 'a_tank'))
+  const neutral = prepareSquadronSetups({ ...input, equipmentFor: () => ({ maxDelta: 0, pairScore: () => 0 }) })()
+  assert.deepEqual(neutral.response.recommendations[0]?.assignments, established.response.recommendations[0]?.assignments)
+  assert.equal(neutral.response.recommendations[1]?.nearTie, true)
+  assert.deepEqual(neutral.equipment, { affinity: 0, maxDelta: 0 })
   const equipmentFor: NonNullable<SetupContext['equipmentFor']> = (accounts) => {
     assert.deepEqual(accounts, ['1', '2', '3', '4', '5', '6', '7', '8'])
     return { maxDelta: 0.2, pairScore: (a, b) => {
@@ -494,6 +514,26 @@ test('equipment search prioritizes a coordinated eight-player loadout over broad
   })()
   assert.deepEqual(response.recommendations[0]?.assignments.map(seat => seat.vehicleId), Array(8).fill('z_tank'))
   assert.ok(Math.abs(equipment!.affinity - 28 * 0.006) < 1e-9)
+})
+
+test('equipment search considers jointly stronger replay-backed starters beyond the first three per role', () => {
+  const starters = ['main', 'second', 'third', 'fourth', 'joint']
+  const players = Array.from({ length: 8 }, (_, key) => player(key, starters.map((id, index) => replay(id, index))))
+  const input: SetupContext = {
+    ...context, players, setup: { air: 0, spaa: 0, drone: 0, tank: 8 },
+    vehicles: Object.fromEntries(starters.map(id => [id, vehicles.improvedTank])),
+  }
+  const established = prepareSquadronSetups(input)()
+  assert.ok(established.response.recommendations[0]?.assignments.every(seat => seat.vehicleId === 'main'))
+  const fit = prepareSquadronSetups({
+    ...input,
+    equipmentFor: () => ({ maxDelta: 0.2, pairScore: ({ vehicleId: a }, { vehicleId: b }) => {
+      if (a === 'joint' && b === 'joint') return 0.006
+      return a === 'joint' || b === 'joint' ? -0.003 : 0
+    } }),
+  })()
+  assert.ok(fit.response.recommendations[0]?.assignments.every(seat => seat.vehicleId === 'joint'))
+  assert.ok(Math.abs(fit.equipment!.affinity - 0.168) < 1e-9)
 })
 
 test('a near tie can require changing three vehicles together and keeps all locked seats', () => {
@@ -596,6 +636,24 @@ test('upgrading to a confirmed new-BR vehicle preserves the player role skill fr
   assert.deepEqual(byKey.get(1), ['tank', 'improvedTank'])
 })
 
+test('a confirmed lineup sighting ranks at least as well as an unseen confirmed vehicle', () => {
+  for (const opening of ['fighter', 'improvedTank']) {
+    const [rec] = recommendSquadronSetups({
+      ...context, vehicleAlternatives: true,
+      vehicles: { ...vehicles, a_unseen: vehicles.improvedTank, z_seen: vehicles.improvedTank },
+      players: [player(0, [replay(opening, 1, { lineup: [opening, 'z_seen'] })], {
+        confirmedVehicles: [{ id: 'a_unseen' }, { id: 'z_seen' }],
+      })],
+      setup: { air: 0, spaa: 0, drone: 0, tank: 8 },
+    }).recommendations
+    const seat = rec!.assignments[0]!
+    assert.equal(seat.vehicleId, 'z_seen')
+    assert.equal(seat.evidence, 'lineup')
+    assert.equal(seat.confirmed, true)
+    assert.deepEqual(seat.alternatives?.map(({ vehicleId, scoreDifference }) => [vehicleId, scoreDifference]), [['a_unseen', 0]])
+  }
+})
+
 test('confirmed near-cap vehicles outrank severely undertiered vehicles played in earlier stages', () => {
   const earlier = START + STAGE_SWITCH_DELAY_SEC + 3_600
   const oldStart = replay('tank', 0, { startTime: earlier, endTime: earlier + 300 })
@@ -643,6 +701,31 @@ test('equipment synergy updates the reported base score when it chooses a lower-
   assert.ok(fit.score !== null && established.score !== null)
   assert.ok(fit.score < established.score - 0.05)
   assert.ok(fit.score + fit.equipment!.affinity > established.score + 0.05)
+})
+
+test('backup vehicles share the same bounded teammate adjustment as the main setup', () => {
+  const starters = ['a_tank', 'b_tank', 'c_tank']
+  const players = Array.from({ length: 8 }, (_, key) => {
+    const available = key === 0 ? starters : starters.slice(0, 1)
+    return player(key, available.map((id, index) => replay(id, index)), {
+      confirmedVehicles: available.map(id => ({ id })),
+    })
+  })
+  const { recommendations } = recommendSquadronSetups({
+    ...context, players, vehicleAlternatives: true,
+    setup: { air: 0, spaa: 0, drone: 0, tank: 8 },
+    vehicles: Object.fromEntries(starters.map(id => [id, vehicles.improvedTank])),
+    vehiclePrior: { a_tank: 0.24, b_tank: 0.2 },
+    equipmentFor: () => ({ maxDelta: 0.2, pairScore: (a, b) => {
+      if (a.accountId !== '1' || b.accountId !== '2') return 0
+      return a.vehicleId === 'b_tank' ? 0.3 : a.vehicleId === 'c_tank' ? 0.6 : 0
+    } }),
+  })
+  const seat = recommendations[0]?.assignments[0]
+  assert.equal(seat?.vehicleId, 'b_tank')
+  assert.deepEqual(seat.alternatives?.map(alternative => alternative.vehicleId), ['c_tank', 'a_tank'])
+  assert.ok(Math.abs(seat.alternatives![0]!.scoreDifference + 0.05) < 1e-9)
+  assert.ok(Math.abs(seat.alternatives![1]!.scoreDifference + 0.19) < 1e-9)
 })
 
 test('decomposed v9 hybrid model applies player score uniformly and ranks vehicles via cross-stage prior', () => {
@@ -766,15 +849,50 @@ test('decomposed model keeps severe-gap safety penalty past LARGE_CAP_GAP so und
   assert.ok(seat.alternatives!.every(alt => alt.scoreDifference < 0))
 })
 
+test('a hybrid assignment with no player history retains the ordinary BR-gap penalty', () => {
+  const component = {
+    columns: [0], means: [0], scales: [1], mlps: [], blend: 1, maxAdjustment: 0.3,
+    gbdts: [{ maxAdjustment: 0.3, trees: [{ feature: [-1], threshold: [0], left: [-1], right: [-1], value: [0] }] }],
+  }
+  const neuralModel: SetupNeuralModel = {
+    version: SETUP_NEURAL_HYBRID_VERSION, scope: 'decomposed',
+    means: [], scales: [], hiddenBias: [], inputWeights: [], outputWeights: [],
+    blend: 1, caps: [107], trainedThrough: START, validatedThrough: NOW,
+    hybrid: { width: SETUP_NEURAL_FEATURES.length, player: component, assignment: component },
+  }
+  const [rec] = recommendSquadronSetups({
+    ...context, neuralModel, vehicleAlternatives: true,
+    vehicles: {
+      near: vehicles.improvedTank,
+      lower: { ...vehicles.improvedTank, groundRbBr: 9.3 },
+    },
+    players: [player(0, [], { confirmedVehicles: [{ id: 'near' }, { id: 'lower' }] })],
+    setup: { air: 0, spaa: 0, drone: 0, tank: 8 },
+  }).recommendations
+  const seat = rec!.assignments[0]!
+  assert.equal(seat.vehicleId, 'near')
+  assert.ok(Math.abs(seat.alternatives![0]!.scoreDifference + 0.021) < 1e-9)
+})
+
+test('confirmed aircraft BR narrows the cap gap while preserving catalog headroom', () => {
+  const catalog = { aircraft: { ...vehicles.fighter, groundRbBr: 9.3, groundRbMaxBr: 11.0 } }
+  const seat = prepareSetupNeuralSeats([], stages, catalog, 10.7, null, NOW)
+  const base = seat('air', 'aircraft')
+  const loadout = seat('air', 'aircraft', 10.3)
+  const gap = SETUP_NEURAL_FEATURES.indexOf('brGap')
+  const headroom = SETUP_NEURAL_FEATURES.indexOf('brHeadroom')
+  assert.ok(Math.abs(loadout.features[gap]! - 0.4) < 1e-6)
+  assert.ok(Math.abs(base.features[headroom]! - 1.7) < 1e-6)
+  assert.equal(loadout.features[headroom], base.features[headroom])
+})
+
 test('complete eight-player setups emit lowest-cost reserve flex players and BR-gated counter-swaps', () => {
   const flexVehicles: VehicleDict = {
     ...vehicles,
     lowSpaa: { name: 'Low-tier SPAA', country: 'b', cls: 'AA', groundRbBr: 1.3 },
     arcadeAir: { name: 'Arcade jet', country: 'a', cls: 'F', groundRbBr: 10.3 },
   }
-  // 2 air (keys 0,1), 1 spaa (key 2), 5 tanks (keys 3..7).
-  // Key 2 (SPAA) can cleanly flex to tank on 0 enemy air; key 3 (tank) can cleanly flex to fighter on 0 enemy SPAA;
-  // key 0 (air) can cleanly flex to improvedTank on 2+ enemy SAMs at BR 10.7.
+  // The three triggers need different players. A two-person reserve covers the two higher-priority conditions.
   const players = [
     player(0, [replay('fighter', 0), replay('fighter', 1), replay('improvedTank', 2)]),
     player(1, [replay('fighter', 0), replay('fighter', 1)]),
@@ -793,11 +911,14 @@ test('complete eight-player setups emit lowest-cost reserve flex players and BR-
   assert.equal(byTrigger.get('noEnemyAir')?.[0]?.vehicleId, 'improvedTank')
   assert.equal(byTrigger.get('noEnemySpaa')?.[0]?.key, 3)
   assert.equal(byTrigger.get('noEnemySpaa')?.[0]?.vehicleId, 'fighter')
-  assert.equal(byTrigger.get('heavyEnemySpaa')?.[0]?.key, 0)
-  assert.equal(byTrigger.get('heavyEnemySpaa')?.[0]?.vehicleId, 'improvedTank')
+  assert.equal(byTrigger.has('heavyEnemySpaa'), false)
   assert.equal(byTrigger.has('heavyEnemyAir'), false, 'already has 1 SPAA')
-  assert.ok((samBr!.reserveKeys?.length ?? 0) >= 1 && (samBr!.reserveKeys?.length ?? 0) <= 2)
-  // Must never suggest AB/SB-only arcadeAir or BR 1.3 lowSpaa as counter-swaps.
+  assert.deepEqual(samBr!.reserveKeys, [2, 3])
+  const [withBackups] = recommendSquadronSetups({
+    ...context, vehicles: flexVehicles, players, vehicleAlternatives: true, setup: { air: 2, spaa: 1, drone: 0, tank: 5 },
+  }).recommendations
+  assert.deepEqual(withBackups?.counterPlans, samBr!.counterPlans)
+  // AB/SB-only aircraft and severely undertiered SPAA cannot support a counter.
   const allSwapIds = samBr!.counterPlans!.flatMap(plan => plan.swaps.map(swap => swap.vehicleId))
   assert.ok(!allSwapIds.includes('arcadeAir'))
   assert.ok(!allSwapIds.includes('lowSpaa'))
@@ -810,13 +931,22 @@ test('complete eight-player setups emit lowest-cost reserve flex players and BR-
   }
   const [gunBr] = recommendSquadronSetups({
     ...context, cap: 8.7, vehicles: gunBrVehicles,
-    players: players.map(({ accountVehicles: _a, accountOtherModeVehicles: _o, ...rest }) => rest),
+    players: players.map((candidate, key) => key === 3 ? player(3, [replay('improvedTank')]) : candidate),
     setup: { air: 2, spaa: 1, drone: 0, tank: 5 },
   }).recommendations
   assert.equal(gunBr!.counterPlans?.some(plan => plan.trigger === 'heavyEnemySpaa'), false)
   assert.equal(gunBr!.counterPlans?.some(plan => plan.trigger === 'noEnemyAir'), true)
+  const [airCounter] = recommendSquadronSetups({
+    ...context, vehicles: flexVehicles, players: players.map((candidate, key) => key === 3 ? player(3, [replay('improvedTank')]) : candidate),
+    setup: { air: 2, spaa: 1, drone: 0, tank: 5 },
+  }).recommendations
+  assert.equal(airCounter!.counterPlans?.find(plan => plan.trigger === 'heavyEnemySpaa')?.swaps[0]?.key, 0)
 
-  const noSpaaPlayers = players.map((p, i) => i === 2 ? player(2, [replay('improvedTank', 0), replay('spaa', 1)]) : p)
+  const noSpaaPlayers = players.map((candidate, key) => {
+    if (key === 2) return player(2, [replay('improvedTank'), replay('spaa', 1)])
+    if (key === 3) return player(3, [replay('improvedTank')])
+    return candidate
+  })
   const [zeroSpaa] = recommendSquadronSetups({
     ...context, cap: 10.7, vehicles: flexVehicles, players: noSpaaPlayers, setup: { air: 2, spaa: 0, drone: 0, tank: 6 },
   }).recommendations
@@ -846,4 +976,78 @@ test('counter plans keep air defense against enemy air and replace SPAA with tan
   }).recommendations
   assert.equal(unfilled!.assignments.filter(seat => seat.role === 'spaa' && seat.vehicleId).length, 1)
   assert.equal(unfilled!.counterPlans?.some(plan => plan.trigger === 'noEnemySpaa'), false)
+})
+
+test('a second reserve waits only if its joint equipment change fits the counter budget', () => {
+  const players = [
+    ...[0, 1].map(key => player(key, [replay('spaa'), replay('improvedTank', 1)])),
+    ...Array.from({ length: 6 }, (_, index) => player(index + 2, [replay('improvedTank')])),
+  ]
+  const [rec] = recommendSquadronSetups({
+    ...context, players, setup: { air: 0, spaa: 2, drone: 0, tank: 6 },
+    equipmentFor: () => ({ maxDelta: 0.3, pairScore: (a, b) =>
+      a.accountId === '1' && b.accountId === '2' && a.role === 'tank' && b.role === 'tank' ? -0.3 : 0 }),
+  }).recommendations
+  const noEnemyAir = rec!.counterPlans?.find(plan => plan.trigger === 'noEnemyAir')
+  assert.equal(noEnemyAir?.swaps.length, 1)
+  assert.deepEqual(rec!.reserveKeys, noEnemyAir?.swaps.map(swap => swap.key))
+  assert.ok(noEnemyAir!.swaps[0]!.scoreDifference >= -0.22)
+})
+
+test('a marginal second reserve becomes feasible after the lead reserve changes equipment', () => {
+  const players = [
+    ...[0, 1].map(key => player(key, [replay('spaa'), replay('improvedTank', 1)])),
+    ...Array.from({ length: 6 }, (_, index) => player(index + 2, [replay('improvedTank')])),
+  ]
+  const [rec] = recommendSquadronSetups({
+    ...context, players, setup: { air: 0, spaa: 2, drone: 0, tank: 6 },
+    equipmentFor: () => ({ maxDelta: 0.3, pairScore: (a, b) => {
+      if (a.accountId !== '1' || b.accountId !== '2' || b.role !== 'tank') return 0
+      return a.role === 'spaa' ? -0.28 : 0.07
+    } }),
+  }).recommendations
+  const swaps = rec!.counterPlans?.find(plan => plan.trigger === 'noEnemyAir')?.swaps
+  assert.deepEqual(swaps?.map(({ key }) => key), [0, 1])
+  assert.ok(swaps!.every(swap => swap.scoreDifference >= -0.22))
+})
+
+test('two reserves can choose different vehicles when their individually preferred pair fits poorly', () => {
+  const players = [
+    ...[0, 1].map(key => player(key, [replay('spaa'), replay('improvedTank', 1), replay('secondTank', 2)])),
+    ...Array.from({ length: 6 }, (_, index) => player(index + 2, [replay('improvedTank')])),
+  ]
+  const [rec] = recommendSquadronSetups({
+    ...context, vehicles: { ...vehicles, secondTank: vehicles.improvedTank },
+    players, setup: { air: 0, spaa: 2, drone: 0, tank: 6 },
+    equipmentFor: () => ({ maxDelta: 0.3, pairScore: (a, b) => {
+      if (a.accountId !== '1' || b.accountId !== '2') return 0
+      if (a.vehicleId === 'improvedTank' && b.vehicleId === 'improvedTank') return -0.3
+      return a.vehicleId === 'improvedTank' && b.vehicleId === 'secondTank' ? 0.07 : 0
+    } }),
+  }).recommendations
+  const swaps = rec!.counterPlans?.find(plan => plan.trigger === 'noEnemyAir')?.swaps
+  assert.deepEqual(swaps?.map(({ key, vehicleId }) => [key, vehicleId]), [[0, 'improvedTank'], [1, 'secondTank']])
+  assert.deepEqual(rec!.reserveKeys, [0, 1])
+})
+
+test('validated matchup effects choose the reserve with the greater expected gain and avoid idle reserves', () => {
+  const players = [
+    player(0, [replay('spaa'), replay('improvedTank', 1)]),
+    player(1, [replay('improvedTank'), replay('fighter', 1)]),
+    ...Array.from({ length: 6 }, (_, index) => player(index + 2, [replay('improvedTank')])),
+  ]
+  const input: SetupContext = { ...context, players, setup: { air: 0, spaa: 1, drone: 0, tank: 7 } }
+  const [unmodeled] = recommendSquadronSetups(input).recommendations
+  assert.deepEqual(unmodeled?.reserveKeys, [0, 1])
+  const adjustments = Array<number>(SETUP_ROLE_MIX_SIZE).fill(0)
+  adjustments[setupRoleMixKey(1, 1)] = 0.25
+  const [modeled] = recommendSquadronSetups({ ...input,
+    counterScenarios: [{ air: 0, spaa: 0, weight: 1, adjustments }],
+  }).recommendations
+  assert.deepEqual(modeled?.reserveKeys, [1])
+  assert.deepEqual(modeled?.counterPlans?.map(plan => plan.trigger), ['noEnemySpaa'])
+  const [noGain] = recommendSquadronSetups({ ...input,
+    counterScenarios: [{ air: 2, spaa: 1, weight: 1, adjustments }],
+  }).recommendations
+  assert.equal(noGain?.reserveKeys, undefined)
 })

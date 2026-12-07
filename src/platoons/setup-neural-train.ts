@@ -17,7 +17,7 @@ import {
   fitOpeningResidual, fitSetupOpeningTargets, fitSetupOpeningTargetsParallel, openingPredictorColumns,
   type OpeningResidualObservation, type SetupOpeningFit, type SetupOpeningFitInput,
 } from './setup-neural-opening-fit.js'
-import { frozenPairIndices, teamWon } from './setup-neural-pairs.js'
+import { fitSetupPairOrderIntercept, frozenPairIndices, setupPairLogit, teamWon } from './setup-neural-pairs.js'
 import { runSetupTrainingWorker, setupTrainingWorkerUrl } from './setup-neural-workers.js'
 import { fitSetupRoleMix, type RoleMixObservation } from './setup-role-mix.js'
 
@@ -138,32 +138,6 @@ interface PairLocations {
   baseline: Float32Array
   /** Frozen feature rows start after the ordinary match-team rows. */
   teamOffset: number
-}
-
-function pairReference(pairs: PairLocations, first: number, calibration: Calibration, orderIntercept = 0): number {
-  const sideDifference = 2 * (pairs.teams[first + 1]! % 2 - pairs.teams[first]! % 2)
-  return orderIntercept + sideDifference * calibration.intercept + calibration.slope * (pairs.baseline[first]! - pairs.baseline[first + 1]!)
-}
-
-/** Estimate the win-stay/lose-shift pair order intercept on earlier pairs before fitting or scoring. */
-function fitPairOrderIntercept(data: FitData, pairs: PairLocations, indices: Uint32Array, calibration: Calibration): number {
-  if (indices.length < 20) return 0
-  let intercept = 0
-  for (let iteration = 0; iteration < 12; iteration++) {
-    let gradient = -0.5 * intercept
-    let curvature = 0.5
-    for (let i = 0; i < indices.length; i++) {
-      const offset = 2 * indices[i]!
-      const target = teamWon(data.winner, pairs.teams[offset]!)
-      const prob = sigmoid(pairReference(pairs, offset, calibration, intercept))
-      gradient += target - prob
-      curvature += prob * (1 - prob)
-    }
-    const step = clamp(gradient / curvature, -0.5, 0.5)
-    intercept = clamp(intercept + step, -1.5, 1.5)
-    if (Math.abs(step) < 1e-6) break
-  }
-  return intercept
 }
 
 interface Network {
@@ -433,7 +407,7 @@ function trainNetwork(input: FitInput, config: FitConfig): Network {
         const second = first + 1
         const correction = forwardTeam(network, normalized, data.support, first, 0)
           - forwardTeam(network, normalized, data.support, second, PLATOON_SIZE)
-        const logit = pairReference(input.pairs, offset, calibration, input.pairOrderIntercept) + calibration.slope * correction
+        const logit = setupPairLogit(input.pairs, offset, calibration, input.pairOrderIntercept) + calibration.slope * correction
         const weight = pairWeight * matchWeights[Math.floor(input.pairs.teams[offset + 1]! / 2)]!
         const error = weight * calibration.slope * (sigmoid(logit) - teamWon(data.winner, input.pairs.teams[offset]!))
         backpropagate(network, normalized, data.support, first, 0, error, batch.gradient)
@@ -519,7 +493,7 @@ function tuningCohort(input: FitInput, reference: Calibration) {
   const pairs = []
   for (let i = 0; tuningPairs.length >= MIN_CAP_PAIRS && i < tuningPairs.length; i++) {
     const offset = 2 * tuningPairs[i]!
-    const base = pairReference(input.pairs, offset, reference, input.pairOrderIntercept)
+    const base = setupPairLogit(input.pairs, offset, reference, input.pairOrderIntercept)
     const target = teamWon(data.winner, input.pairs.teams[offset]!)
     const later = Math.floor(input.pairs.teams[offset + 1]! / 2)
     const day = dayIndex.get(Math.floor(data.startsAt[later]! / DAY))!
@@ -595,7 +569,7 @@ function tuneRoleMix(data: SetupNeuralExamples, input: FitInput, selection: Sele
     const match = Math.floor(first / 2)
     // Frozen scores already control for the two opponents as of the first match.
     paired.push({ first: roles.mixes[first]!, second: roles.mixes[second]!, firstClan: roles.clans[first]!, secondClan: roles.clans[second]!,
-      start: data.startsAt[match]!, won: teamWon(data.winner, first), baselineLogit: pairReference(input.pairs, 2 * pair, input.trainingCalibration, input.pairOrderIntercept),
+      start: data.startsAt[match]!, won: teamWon(data.winner, first), baselineLogit: setupPairLogit(input.pairs, 2 * pair, input.trainingCalibration, input.pairOrderIntercept),
       opposition: 0, weight: relevance(match) })
   }
   const candidates: RoleMixObservation[][] = [samples]
@@ -960,7 +934,7 @@ NonNullable<SetupNeuralTrainingResult['evaluation']> {
     const later = Math.floor(second / 2)
     const timestamp = data.startsAt[later]!
     const target = teamWon(data.winner, first)
-    const base = pairReference(input.pairs, a, baseline, input.pairOrderIntercept)
+    const base = setupPairLogit(input.pairs, a, baseline, input.pairOrderIntercept)
     // Both assignments and their opponent controls were reconstructed before the first battle started.
     const difference = frozenDifference(candidate.model, data, a, width)
     const referenceLoss = logLoss(target, base)
@@ -1153,7 +1127,7 @@ function prepareTraining(
     const fitData = { baseline: data.baseline, winner: data.winner, startsAt: data.startsAt, support, caps: data.caps }
     const trainingPairs = comparisons ? frozenPairIndices(data, training) : new Uint32Array()
     const tuningPairs = comparisons ? frozenPairIndices(data, tuning) : new Uint32Array()
-    const pairOrderIntercept = fitPairOrderIntercept(fitData, pairs, trainingPairs, trainingCalibration)
+    const pairOrderIntercept = fitSetupPairOrderIntercept(fitData.winner, pairs, trainingPairs, trainingCalibration)
     const input = { data: fitData, normalized, width: columns.length, training, tuning, pairs, tuningStartsAt,
       cap: transfer ? 0 : cap, trainingCalibration, pairOrderIntercept, trainingPairs, tuningPairs }
     variants.set(scope, { input, norm, columns, width: storedWidth })

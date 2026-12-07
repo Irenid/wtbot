@@ -1,5 +1,8 @@
 {
   "version": 1,
+  "rejectedCaps": [
+    { "cap": 8.7, "checkedThrough": 1796590200 }
+  ],
   "adaptive": {
     "trainedThrough": 1796248683,
     "validatedThrough": 1796248800,

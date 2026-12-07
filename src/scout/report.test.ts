@@ -23,6 +23,7 @@ import {
   type ScoutTeamRow,
 } from '../db/index.js'
 import type { VehicleDict } from '../wrpl/vehicles.js'
+import { attachVehicleRatingHistory, recordVehicleRatingSnapshot } from '../wrpl/vehicle-ratings.js'
 import {
   SCOUT_COLOR_GUESS,
   SCOUT_COLOR_SESSION,
@@ -32,11 +33,12 @@ import {
   plainVehicleName,
   squadronLabel,
 } from './format.js'
-import { predictScout, setupFromPlayers, type KnownTeamPrediction, type ScoutBattle } from './model.js'
+import { predictKnownTeam, predictScout, setupFromPlayers, type KnownTeamPrediction, type ScoutBattle } from './model.js'
 import { IN_VEHICLE_WITH_ICON, IN_VEHICLE_WITHOUT_ICON } from './flag-evidence.js'
 import { recentScoutReplay, waitForScoutReplay } from './replay-refresh.js'
 import {
   allyAir,
+  enemyPredictionUnreadRows,
   enemySeats,
   findRecentRematch,
   findSquadrons,
@@ -45,6 +47,7 @@ import {
   refreshScoutImage,
   scoutBattlesFromRows,
   scoutPredictionRecord,
+  scoutVehicleRatings,
   summarizeEnemySquadronCap,
   summarizeSessionRosters,
   waitForStatShark,
@@ -58,7 +61,7 @@ function player(userId: string, nick: string, team: number, clanTag: string, veh
     userId, nick, clanTag, team,
     kills: 0, groundKills: 0, navalKills: 0, aiKills: 0, aiGroundKills: 0, assists: 0, deaths: 0,
     captureZone: 0, damageZone: 0, score: 0, awardDamage: 0, teamKills: 0, squadId: 4095 + team,
-    vehicle: vehicles[0] ?? null, vehicles, disconnected: false, slot: null, title: null, autoSquad: null,
+    vehicle: vehicles[0] ?? null, vehicles, playedVehicles: vehicles.slice(0, 1), disconnected: false, slot: null, title: null, autoSquad: null,
   }
 }
 
@@ -128,13 +131,49 @@ test('late replay waits are bounded and cancel on shutdown', async () => {
   assert.equal(waitForScoutReplay(userIds, now, abort.signal), null)
 })
 
+test('a late prior replay retains its old rating without restoring an over-cap vehicle to the forecast', async () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'wtbot-scout-ratings-'))
+  const now = 1_800_000_000
+  const catalog: VehicleDict = {
+    aircraft: { name: 'Aircraft', cls: 'F', country: 'ussr', groundRbBr: 8.3 },
+    tank: { name: 'Tank', cls: 'T', country: 'ussr', groundRbBr: 8 },
+  }
+  try {
+    await recordVehicleRatingSnapshot({
+      revision: 'a'.repeat(40), gameVersion: '2.61.0.60', observedAt: now - 1_200, ratings: { aircraft: 8, tank: 8 },
+    }, directory)
+    await recordVehicleRatingSnapshot({
+      revision: 'b'.repeat(40), gameVersion: '2.61.0.61', observedAt: now - 60, ratings: { aircraft: 8.3, tank: 8 },
+    }, directory)
+    await attachVehicleRatingHistory(catalog, directory)
+    const earlier: ScoutBattle = {
+      sessionId: 'earlier', gameVersion: '2.61.0.60', startTime: now - 360, endTime: now - 70, availableAt: now,
+      players: [{ userId: 'p1', nick: 'one', vehicle: 'aircraft', lineup: ['aircraft', 'tank'] }],
+    }
+    const ratings = scoutVehicleRatings(catalog, now)
+    assert.equal(ratings.battleBrOf(earlier)('aircraft'), 8)
+    const prediction = predictKnownTeam({
+      players: [{ userId: 'p1', nick: 'one' }], unknownPlayers: 0, battles: [earlier], now,
+      stages: [{ startsAt: now - 86_400, endsAt: now + 86_400, maxBr: 8 }],
+      classOf: id => catalog[id]?.cls ?? '?', nationOf: id => catalog[id]?.country ?? '?',
+      capSpawns: new Map([['aircraft', 200], ['tank', 100]]), ...ratings,
+    })
+    const seat = prediction.players[0]!
+    assert.equal(seat.battlesAtCap, 1)
+    assert.deepEqual(seat.vehicles.map(({ vehicleId }) => vehicleId), ['tank'])
+    assert.ok(!seat.newVehicles.some(({ vehicleId }) => vehicleId === 'aircraft'))
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
 test('squadron lookup by tag or name, decorations ignored; the history reader returns its rows', () => {
   initDb(':memory:')
   try {
     upsertClans([{ tag: '=WLILY=', name: 'White Lily' }, { tag: '[WLX]', name: 'Other' }])
-    const squad = (team: number, tag: string, prefix: string) =>
-      Array.from({ length: 5 }, (_, i) => player(`${prefix}${i}`, `${prefix}nick${i}`, team, tag, ['tank_a', 'plane_b']))
-    saveBattle(battle('100', 1_000_000, [...squad(1, '╀WLILY╀', 'w'), ...squad(2, '[ENEMY]', 'e')]))
+    const squad = (team: number, tag: string) =>
+      Array.from({ length: 5 }, (_, i) => player(String(team * 10 + i), `nick${team}-${i}`, team, tag, ['tank_a', 'plane_b']))
+    saveBattle(battle('100', 1_000_000, [...squad(1, '╀WLILY╀'), ...squad(2, '[ENEMY]')]))
     assert.deepEqual(findSquadrons('wlily').map((s) => s.core), ['wlily'])
     const [wlily] = findSquadrons('WLILY')
     assert.ok(wlily)
@@ -305,8 +344,10 @@ test('a screenshot reply keeps the method out: a tip for a later screenshot only
           side: 'A',
           horizons: [{
             seconds: 90, referenceTeams: 25, referenceSquadronTeams: 0, confidence: 'medium',
-            sectors: [{ bounds: { x0: 0, z0: 0, x1: 250, z1: 250 }, atLeastOne: 0.5, atLeastTwo: 0.1 }],
-            players: [], air: [], airPlayers: [],
+              sectors: [{ point: [125, 125], atLeastOne: 0.5, atLeastTwo: 0.1 }],
+              players: [{ nick: 'A', groundChance: .9, referenceTracks: 150, referencePlayerTracks: 5,
+                points: [{ vehicleId: 'de_tank', point: [125, 125], chance: 0.4 }] }],
+              air: [], airPlayers: [],
           }],
         }],
       },
@@ -314,7 +355,10 @@ test('a screenshot reply keeps the method out: a tip for a later screenshot only
     },
   }
   assert.deepEqual(formatScoutImageReport(withPositions, undefined, false, false), used)
-  assert.match(formatScoutImageReport(withPositions).fields.map(field => field.value).join('\n'), /Test map/)
+  const positionText = formatScoutImageReport(withPositions).fields.map(field => field.value).join('\n')
+  assert.match(positionText, /Test map/)
+  assert.match(positionText, /chance within 100 m/)
+  assert.match(positionText, /`1` A — Leopard 2K · D5 \(125, 125\) 40%/)
   assert.deepEqual(formatScoutImageReport({ ...report, positionContextMissing: true }, undefined, false, false), used)
   assert.equal(formatScoutImageReport({ ...report, enemyFlags: { read: 4, rowsWithout: 1 } }).description, air)
   const none = { ...report, prediction: { ...prediction, flags: null } }
@@ -342,6 +386,25 @@ test('enemy rows as flag seats: the game\'s order is the user ids as text, the s
   // A score moved '87' up: the ids give the order, the unrecognised row stands anywhere; no icon column, nothing known.
   const scored = enemySeats([{ userId: '87', row: 0 }, { userId: '120', row: 1 }], [2], null)
   assert.deepEqual(scored, [{ place: 1, inVehicle: null }, { place: 0, inVehicle: null }, { place: null, inVehicle: null }])
+})
+
+test('a visually occupied enemy row counts in the setup even without an OCR name', () => {
+  const enemies = Array.from({ length: 5 }, (_, row) => ({ row, userId: String(100 + row), nick: `n${row}` }))
+  const columns = { score: 0, air: 0, ground: 0, assists: null, captures: null, deaths: null }
+  const icons: ('parachute' | null)[] = [null, null, null, null, null, null, 'parachute', null]
+  const read = { rows: 8, enemyIcons: icons, enemyColumns: [null, null, null, null, null, null, null, columns] }
+  const unreadRows = enemyPredictionUnreadRows(enemies, [5], read)
+  assert.deepEqual(unreadRows, [5, 6, 7])
+  assert.deepEqual(enemyPredictionUnreadRows(enemies, [5], { ...read, rows: 7 }), [5])
+  const singleCell = { ...columns, air: null, ground: null }
+  assert.deepEqual(enemyPredictionUnreadRows(enemies, [5], {
+    ...read, enemyColumns: [null, null, null, null, null, null, null, singleCell],
+  }), [5, 6])
+  const prediction = predictKnownTeam({
+    players: enemies, unknownPlayers: unreadRows.length, stages: [], battles: [], now: 0, classOf: () => '?',
+  })
+  assert.ok(Math.abs(Object.values(prediction.setup.expected).reduce((sum, value) => sum + value, 0) - 8) < 1e-9)
+  assert.equal(prediction.players.length, enemies.length)
 })
 
 function refreshReport(maxBr: number, players = 0, pending = false): ScoutImageReport {
@@ -492,6 +555,16 @@ test('a screenshot reply names guessed vehicles like seen ones and says when Sta
     { name: 'Anti-air · 1', value: 'Fresh — **WZ305** (70%) · Leopard I (20%)' },
     { name: 'Unclear · 1', value: 'Cold — no battles at this BR yet' },
   ])
+  const groupedByClass = formatScoutImageReport({
+    ...report,
+    prediction: { ...prediction, players: prediction.players.map(player => player.userId === 'b' ? {
+      ...player, newVehicles: [{ vehicleId: 'fr_jet', chance: 0.44 }, { vehicleId: 'cn_spaa', chance: 0.05 }],
+      classChances: { F: 0.44, H: 0, T: 0.51, L: 0, AA: 0.05 },
+    } : player) },
+  })
+  assert.deepEqual(groupedByClass.fields[0], {
+    name: 'Tanks · 1', value: 'Regular — **Vautour IIN(C)** (44%) · Leopard I (35%) · WZ305 (5%)',
+  })
   const updated = formatScoutImageReport({ ...report, statShark: { players: 2, pending: false } }).description
   assert.doesNotMatch(updated, /StatShark/)
   // The record keeps each player's three likeliest, new ones marked, for scoring against the battle later.

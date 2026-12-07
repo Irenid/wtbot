@@ -18,9 +18,11 @@ channels) and on the site (`/`; the bot dashboard is `/statistics`).
 | [docs/database.md](docs/database.md) | database: measurements, blob format, data errors, migration rollback |
 | [docs/performance.md](docs/performance.md) | performance measurements, gates, rollback |
 | [docs/wt-access.md](docs/wt-access.md) | warthunder.com parsers, cookies, SSO, Cloudflare and ingest pipeline |
+| [docs/war-thunder-api.md](docs/war-thunder-api.md) | War Thunder data sources by task, access requirements, `wt:char` commands and response fields |
 | [docs/bot-and-site.md](docs/bot-and-site.md) | Discord bot, media/maps, web API security and player stats providers |
 | [docs/squadron-reports.md](docs/squadron-reports.md) | format and methodology for squadron battle statistics reports |
 | [docs/replay-data-quality.md](docs/replay-data-quality.md) | what replays can and cannot tell |
+| [docs/replay-agent-learning.md](docs/replay-agent-learning.md) | training data, vehicle agents, team coordination and opening forecasts |
 | [docs/opponent-scouting.md](docs/opponent-scouting.md) | naming the enemy squadron; the `/scout` model and its accuracy |
 | [docs/nick-search.md](docs/nick-search.md) | typo-tolerant player search, ranking and benchmarks |
 | [docs/tactical-maps.md](docs/tactical-maps.md) | tactical map rendering from game client files |

@@ -13,6 +13,7 @@ import { runParserNow } from './index.js'
 import { startParserRpcServer, type ParserRpcReply } from './service-rpc.js'
 import { getWtTransportStatus, type ParserServiceStatus } from './service-status.js'
 import { closeWtBrowser } from './sources/wt-browser.js'
+import { isServiceCharReadAction, readCharService } from './sources/wt-char-service.js'
 import { requestFullClanCrawl, requestSquadronLeaderboardRefresh } from './sources/wt-clans.js'
 import { collectPlayerItem, fetchPlayerProfileHtml, findReplayAccounts } from './sources/wt-player.js'
 
@@ -83,6 +84,15 @@ async function handle(action: string, input: unknown, signal: AbortSignal): Prom
       if (typeof cachedOnly === 'boolean') request.cachedOnly = cachedOnly
       if (typeof freshAfter === 'number' && Number.isFinite(freshAfter)) request.freshAfter = freshAfter
       return { value: [...await fetchRatingsForTags(tagList(tags), request)] }
+    }
+    case 'char-read': {
+      const { action: charAction, target } = record(input)
+      const actionName = stringInput(charAction, 96)
+      if (!isServiceCharReadAction(actionName)) {
+        throw new Error('CHAR action is not allowed in parser service')
+      }
+      const targetValue = target === undefined || target === null ? undefined : stringInput(target, 2_048)
+      return { value: await readCharService(actionName, targetValue) }
     }
     case 'replay-part':
     case 'replay-exists': {

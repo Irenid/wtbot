@@ -1,7 +1,10 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
+import { botText } from '../i18n/index.js'
 import type { ReplayKill, ReplayUnitPath, SpaceTime } from '../wrpl/replay-events.js'
 import type { VehicleClass } from '../wrpl/vehicles.js'
+import { SCOUT_GROUND_RADIUS_M } from './ground-position-grid.js'
+import { scoutPositionMapSvg } from './position-map.js'
 import {
   extractScoutPositionHistory,
   inferScoutReplaySide,
@@ -101,7 +104,11 @@ test('estimates joint team occupancy from complete cohorts, with two explicit si
   assert.deepEqual(alternatives.map(side => side.side), ['A', 'B'])
   const [primary, sparse] = alternatives.map(side => side.horizons[0]!)
   assert.equal(primary!.referenceTeams, 40)
-  assert.deepEqual(primary!.sectors, [{ bounds: { x0: -600, z0: -200, x1: -200, z1: 200 }, atLeastOne: .75, atLeastTwo: .5 }])
+  const leading = primary!.sectors[0]!
+  assert.equal(leading.atLeastOne, .75)
+  assert.equal(leading.atLeastTwo, .5)
+  assert.ok(Math.hypot(leading.point[0] + 500, leading.point[1] - 100) <= SCOUT_GROUND_RADIUS_M)
+  assert.ok(Math.hypot(leading.point[0] + 450, leading.point[1] - 100) <= SCOUT_GROUND_RADIUS_M)
   assert.equal(sparse!.referenceTeams, 1)
   assert.deepEqual(sparse!.sectors, [])
 
@@ -136,7 +143,7 @@ test('adjusts occupancy mildly when the first-spawn forecast covers the whole te
   assert.equal(more.atLeastOne, more.atLeastTwo)
 })
 
-test('uses conditional vehicle weights and leaves air directions independent of ground cells', () => {
+test('predicts a location conditional on each vehicle model and leaves air directions independent', () => {
   const history = Array.from({ length: 60 }, () => historical({
     side: 'A', clanTag: null,
     players: [
@@ -153,10 +160,32 @@ test('uses conditional vehicle weights and leaves air directions independent of 
   assert.equal(player.groundChance, .8)
   assert.equal(player.referenceTracks, 120)
   assert.equal(player.referencePlayerTracks, 0)
-  assert.equal(player.cells[0]!.bounds.x0, -600)
-  assert.ok(Math.abs(player.cells.reduce((sum, cell) => sum + cell.chance, 0) - 1) < 1e-12)
-  assert.equal(scout(.1, .7).alternatives[0]!.horizons[0]!.players[0]!.cells[0]!.bounds.x0, 400)
+  assert.deepEqual(player.points.map(option => option.vehicleId), ['tank_left', 'tank_right'])
+  const [left, right] = player.points
+  assert.ok(Math.hypot(left!.point[0] + 500, left!.point[1] - 100) < 25)
+  assert.ok(Math.hypot(right!.point[0] - 500, right!.point[1] - 100) < 25)
+  assert.ok(Math.abs(left!.chance - 77.5 / 95) < 1e-12)
+  assert.deepEqual(scout(.1, .7).alternatives[0]!.horizons[0]!.players[0]!.points, [right, left])
   assert.deepEqual(horizon.air, [{ cls: 'F', referenceTracks: 60, expectedPlayers: .2, sectors: [{ sector: 'approach', chance: 1 }] }])
+})
+
+test('a ground point combines tracks across a map grid line while keeping off-map probability', () => {
+  const history = Array.from({ length: 60 }, (_, i) => historical({
+    side: 'A', clanTag: null,
+    players: [historyPlayer('1', 'tank', [i % 2 === 0 ? -605 : -595, 100]), historyPlayer('2', 'tank', [2000, 0])],
+  }))
+  const forecast = predictScoutPositions({
+    history, groundMap, br: 9.7, enemySide: 'A', classOf,
+    players: [{ userId: '7', nick: 'Driver', classChances: { T: 1, L: 0, AA: 0, F: 0, H: 0 }, vehicles: [] }],
+  })
+  const middle = forecast.alternatives[0]!.horizons[1]!
+  const point = middle.players[0]!.points[0]!
+  assert.deepEqual(middle.sectors, [])
+  assert.equal(point.vehicleId, null)
+  assert.equal(point.chance, .5)
+  assert.ok(Math.hypot(point.point[0] + 600, point.point[1] - 100) < 25)
+  const image = scoutPositionMapSvg(forecast, groundMap, {}, botText('en').scout.positions)
+  assert.match(image ?? '', /fill="#a4edff"[^>]*>1<\/text>/u)
 })
 
 test('names likely aircraft with weighted directions and only supported same-side personal history', () => {

@@ -51,13 +51,24 @@ function useDbPath(dbPath: string): void {
   cache.clear()
 }
 
+function restrictHybridToCap(model: SetupNeuralModel, cap: number): SetupNeuralModel {
+  const { transfer: _transfer, brHistory: _brHistory, ...weights } = model
+  return { ...weights, caps: [Math.round(cap * 10)] }
+}
+
 function load(clan: string): StoredModel {
   try {
     const raw = getBotState(KEY + clan)
     if (!raw || raw.length > MAX_STATE_CHARS) return { checkedAt: 0, model: null }
     const { checkedAt, model } = JSON.parse(raw) as Partial<StoredModel>
     if (typeof checkedAt === 'number' && Number.isSafeInteger(checkedAt) && checkedAt > 0
-      && (model === null || compatibleSetupNeuralModel(model, SETUP_NEURAL_FEATURES.length))) return { checkedAt, model }
+      && (model === null || compatibleSetupNeuralModel(model, SETUP_NEURAL_FEATURES.length))) {
+      if (model?.version === SETUP_NEURAL_HYBRID_VERSION && (model.transfer || model.brHistory)) {
+        // Earlier nightly fits kept their training BRs and could pass without any games from this squadron.
+        return { checkedAt, model: null }
+      }
+      return { checkedAt, model }
+    }
   } catch {
     // A malformed or older model is replaced on the next successful fit.
   }
@@ -158,8 +169,8 @@ export async function refreshSetupNeuralModel(clanTag: string, now: number, sche
   // The incumbent must receive the same replay evidence in validation as in recommendations.
   if (firstSortie && (trainingMb < OPENING_WORKING_MB || now - previous.validatedThrough < OPENING_FRESH_SECONDS)) return
   training = true
-  const firstSortieTargets = trainingMb >= OPENING_WORKING_MB
   const hybrid = previous?.version === SETUP_NEURAL_HYBRID_VERSION
+  const firstSortieTargets = !hybrid && trainingMb >= OPENING_WORKING_MB
   try {
     console.info('[platoons] starting nightly setup model training')
     const result = await runWorkerTask({ kind: 'train-setup-neural', input: { dbPath, clan, now, fullHistory, firstSortie, firstSortieTargets,
@@ -167,7 +178,8 @@ export async function refreshSetupNeuralModel(clanTag: string, now: number, sche
       ...(previous ? { previous } : {}) } },
       { priority: 'background', timeoutMs: 10 * 60_000 })
     if (getDbWorkerPath() !== dbPath || cache.get(clan) !== current) return
-    const model = result.model
+    // The nightly comparison validates the requesting squadron at its current BR.
+    const model = result.model && hybrid && result.adopted ? restrictHybridToCap(result.model, cap) : result.model
     if (model !== null && (!compatibleSetupNeuralModel(model, SETUP_NEURAL_FEATURES.length) || model.validatedThrough > now)) {
       throw new Error('Training returned invalid setup weights')
     }

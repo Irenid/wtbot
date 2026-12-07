@@ -327,15 +327,18 @@ export function PlayerPage({ kind }: { kind: PlayerKind }) {
   const vehiclesAccount = accounts.find((account) => account.vehicles.length > 0) ?? null
   const nationsAccount = accounts.find((account) => account.countries.length > 0) ?? null
   const topNationVehicles = Math.max(1, ...(nationsAccount?.countries ?? []).map((row) => row.vehicles ?? 0))
+  const charUserstat = accounts.find((account) => account.source === 'char-userstat')?.account ?? null
   const companion = accounts.find((account) => account.source === 'companion-profile')?.account ?? null
   const statShark = accounts.find((account) => account.source === 'statshark')?.account ?? null
   const official = accounts.find((account) => account.source === 'official-profile')?.account ?? null
+  const ranksAccount = (charUserstat && charUserstat.ranks.length > 0 ? charUserstat : null)
+    ?? (statShark && statShark.ranks.length > 0 ? statShark : null)
   // Gaijin's sources first; StatShark only for what they lack (the last login).
   const heroAccount = {
-    level: companion?.level ?? official?.level ?? statShark?.level ?? null,
-    title: companion?.title ?? statShark?.title ?? null,
-    registeredAt: official?.registeredAt ?? statShark?.registeredAt ?? null,
-    lastOnlineAt: statShark?.lastOnlineAt ?? null,
+    level: charUserstat?.level ?? companion?.level ?? official?.level ?? statShark?.level ?? null,
+    title: charUserstat?.title ?? companion?.title ?? statShark?.title ?? null,
+    registeredAt: charUserstat?.registeredAt ?? official?.registeredAt ?? statShark?.registeredAt ?? null,
+    lastOnlineAt: charUserstat?.lastOnlineAt ?? statShark?.lastOnlineAt ?? null,
   }
   const updatedAt = primaryAccount ? primaryAccount.sourceUpdatedAt ?? primaryAccount.checkedAt : null
   // Nicks: local aliases and the StatShark nick history in one table.
@@ -369,7 +372,7 @@ export function PlayerPage({ kind }: { kind: PlayerKind }) {
   const sections: PageSection[] = [
     ...(primaryAggregate ? [{ id: 'overview', label: t('player.nav.overview') }] : []),
     { id: 'clan', label: t('player.nav.clan') },
-    ...(statShark && statShark.ranks.length > 0 ? [{ id: 'ranks', label: t('player.nav.ranks') }] : []),
+    ...(ranksAccount ? [{ id: 'ranks', label: t('player.nav.ranks') }] : []),
     ...(vehiclesAccount ? [{ id: 'vehicles', label: t('player.nav.vehicles') }] : []),
     ...(nationsAccount ? [{ id: 'nations', label: t('player.nav.nations') }] : []),
     { id: 'replays', label: t('player.nav.replays') },
@@ -493,9 +496,9 @@ export function PlayerPage({ kind }: { kind: PlayerKind }) {
         />
       </section>
 
-      {statShark && statShark.ranks.length > 0 && (
+      {ranksAccount && (
         <section id="ranks" className="player-section">
-          <PlayerRanks account={statShark} />
+          <PlayerRanks account={ranksAccount} />
         </section>
       )}
 

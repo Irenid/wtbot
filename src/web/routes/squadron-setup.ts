@@ -1,8 +1,14 @@
 import type { FastifyPluginAsync, FastifyReply } from 'fastify'
 import { MAX_BATTLE_RATING, validBattleRating } from '../../clan-season.js'
 import type { SetupDecisionRequest } from '../../db/setup-decisions.js'
+import {
+  LocalMatchTelemetryStore,
+  type LocalTelemetryUpdateInput,
+} from '../../platoons/local-client-8111.js'
 import { PLATOON_SIZE } from '../../platoons/plan.js'
+import type { SetupScoringContext } from '../../platoons/setup-data.js'
 import type { SetupRevisionRequest } from '../../platoons/setup-decision-service.js'
+import type { SetupMatchObservation } from '../../platoons/setup-match-context.js'
 import {
   MAX_SETUP_AIR, MAX_SETUP_LOADOUTS, SETUP_COUNTER_TRIGGERS, SETUP_ROLES, validSetup, type SetupRequest,
 } from '../../platoons/setup.js'
@@ -17,7 +23,10 @@ const BODY_LIMIT = 1_024 * 1_024
 const CLOCK_TOLERANCE_SEC = 120
 const path = '/api/squadron-setup'
 const decisionsPath = `${path}/decisions`
+const telemetryPath = `${path}/telemetry`
 const clanTag = { type: 'string', minLength: 1, maxLength: 32 } as const
+const missionPath = { type: 'string', pattern: '^gamedata/missions/(?:[a-z0-9_-]+/)*[a-z0-9_-]+\\.blk$', maxLength: 200 } as const
+const spawnSide = { enum: ['A', 'B'] } as const
 const wtUserId = { type: 'string', pattern: '^[1-9][0-9]{0,19}$' } as const
 const vehicleId = { type: 'string', pattern: '^[a-zA-Z0-9_-]{1,160}$' } as const
 const decisionId = { type: 'string', pattern: '^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$' } as const
@@ -93,6 +102,7 @@ export const squadronSetupRoutes: FastifyPluginAsync<{
   recommend: NonNullable<WebDeps['requestSquadronSetup']>
   decisions: WebDeps['setupDecisions']
 }> = async (app, { recommend, decisions }) => {
+  const telemetry = new LocalMatchTelemetryStore()
   let active = 0
   let requests = 0
   let windowStart = 0
@@ -117,7 +127,7 @@ export const squadronSetupRoutes: FastifyPluginAsync<{
     }
   }
 
-  app.post<{ Body: SetupRequest }>(path, {
+  app.post<{ Body: SetupRequest & { observation?: SetupMatchObservation } }>(path, {
     bodyLimit: BODY_LIMIT,
     schema: {
       body: {
@@ -138,13 +148,23 @@ export const squadronSetupRoutes: FastifyPluginAsync<{
             },
           },
           setup: roles,
+          observation: {
+            type: 'object',
+            additionalProperties: false,
+            properties: {
+              mission: missionPath,
+              side: spawnSide,
+              opponent: clanTag,
+              enemyVehicles: { type: 'array', maxItems: PLATOON_SIZE, items: vehicleId },
+            },
+          },
         },
       },
       response: { 200: setupResponse },
     },
   }, async (request, reply) => {
     const now = Math.floor(Date.now() / 1_000)
-    const { candidates, setup, at, br } = request.body
+    const { candidates, setup, at, br, observation } = request.body
     const clan = plainClanTag(request.body.clan)
     const keys = new Set(candidates.map(({ key }) => key))
     if (!clan || keys.size !== candidates.length || candidates.some(({ nick, confirmedVehicles }) => !nick.trim()
@@ -154,8 +174,68 @@ export const squadronSetupRoutes: FastifyPluginAsync<{
       || (at !== undefined && at < now - CLOCK_TOLERANCE_SEC) || (br !== undefined && !validBattleRating(br))) {
       return reply.code(400).send({ ok: false, code: 'INVALID_SETUP', error: 'Invalid gathering, candidates or setup' })
     }
-    const body = { ...request.body, clan, candidates: candidates.map(candidate => ({ ...candidate, nick: candidate.nick.trim() })) }
-    return run(now, reply, () => recommend(body, now))
+    const { observation: _ignored, ...rest } = request.body
+    const body: SetupRequest = { ...rest, clan, candidates: candidates.map(candidate => ({ ...candidate, nick: candidate.nick.trim() })) }
+    const storedTelemetry = telemetry.toObservation(clan, now)
+    const mergedObservation: SetupMatchObservation | undefined = storedTelemetry || observation
+      ? {
+          ...(storedTelemetry?.observation ?? {}),
+          ...(observation ?? {}),
+        }
+      : undefined
+    const scoring: SetupScoringContext | undefined = mergedObservation && Object.keys(mergedObservation).length > 0
+      ? { observation: mergedObservation, observedAt: storedTelemetry?.observedAt ?? now }
+      : undefined
+    return run(now, reply, () => recommend(body, now, scoring))
+  })
+
+  app.post<{ Body: LocalTelemetryUpdateInput }>(telemetryPath, {
+    bodyLimit: 16 * 1_024,
+    schema: {
+      body: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['clan', 'inBattle'],
+        properties: {
+          clan: clanTag,
+          inBattle: { type: 'boolean' },
+          mapGeneration: { type: ['integer', 'null'], minimum: 0, maximum: 1_000_000_000 },
+          mission: { anyOf: [missionPath, { type: 'null' }] },
+          side: { anyOf: [spawnSide, { type: 'null' }] },
+          opponent: { anyOf: [clanTag, { type: 'null' }] },
+          enemyVehicles: { type: 'array', maxItems: PLATOON_SIZE, items: vehicleId },
+          objectives: { type: 'array', maxItems: 16, items: { type: 'string', maxLength: 200 } },
+          observedAt: key,
+        },
+      },
+    },
+  }, async (request, reply) => {
+    const now = Math.floor(Date.now() / 1_000)
+    const clan = plainClanTag(request.body.clan)
+    if (!clan) {
+      return reply.code(400).send({ ok: false, code: 'INVALID_TELEMETRY', error: 'A valid squadron tag is required' })
+    }
+    const stored = telemetry.update(request.body, now)
+    return { ok: true, active: stored !== null, telemetry: stored }
+  })
+
+  app.get<{ Querystring: { clan: string } }>(telemetryPath, {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['clan'],
+        properties: { clan: clanTag },
+      },
+    },
+  }, async (request, reply) => {
+    const clan = plainClanTag(request.query.clan)
+    if (!clan) {
+      return reply.code(400).send({ ok: false, code: 'INVALID_TELEMETRY', error: 'A valid squadron tag is required' })
+    }
+    const now = Math.floor(Date.now() / 1_000)
+    const stored = telemetry.get(clan, now)
+    return { ok: true, active: stored !== null, telemetry: stored }
   })
 
   if (!decisions) return

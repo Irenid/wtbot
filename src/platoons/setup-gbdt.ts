@@ -53,6 +53,8 @@ export interface SetupGbdtTrainInput {
   startsAt: Uint32Array
   baseOffset: Float64Array
   trainIndices: ArrayLike<number>
+  /** Optional weight for an original match index, multiplied by recency on the train split. */
+  matchWeights?: Float32Array
   tuneIndices: ArrayLike<number>
   tuneStartsAt: number
   calibration: { intercept: number; slope: number }
@@ -148,7 +150,8 @@ function materializeTree(tree: SetupGbdtTree, columns: readonly number[], edges:
       value[i] = round6(tree.value[i]!)
     } else {
       feature[i] = columns[col]!
-      threshold[i] = round6(edges[col]![tree.threshold[i]!]!)
+      // The binner includes the cut itself in the left child. Keep the exact Float32 cut on disk.
+      threshold[i] = edges[col]![tree.threshold[i]!]!
       value[i] = 0
     }
   }
@@ -162,7 +165,7 @@ function materializeTree(tree: SetupGbdtTree, columns: readonly number[], edges:
  * optional leaf-wise growth, and exact per-seat `maxAdjustment` clamping during boosting.
  */
 export function trainSetupGbdt(input: SetupGbdtTrainInput, options: SetupGbdtTrainOptions): SetupGbdtTrainResult {
-  const { features, width, columns, support, winner, startsAt, baseOffset, trainIndices, tuneIndices, tuneStartsAt, calibration } = input
+  const { features, width, columns, support, winner, startsAt, baseOffset, trainIndices, matchWeights, tuneIndices, tuneStartsAt, calibration } = input
   const d = columns.length
   const numMatches = winner.length
   const nTrain = trainIndices.length
@@ -171,21 +174,23 @@ export function trainSetupGbdt(input: SetupGbdtTrainInput, options: SetupGbdtTra
   const nTuneSeats = nTune * SEATS
   const maxAdj = options.maxAdjustment
 
-  // Build quantile bin edges from a strided sample of supported training seats.
-  const stride = Math.max(1, Math.floor(nTrainSeats / 65_536))
+  // Sample whole matches across the training span so every seat and both sides contribute to the bins.
+  const sampledMatches = Math.min(nTrain, Math.floor(65_536 / SEATS))
   const edges: Float32Array[] = []
   const nBinsArr = new Int32Array(d)
   const featOff = new Int32Array(d)
   let totalBins = 0
-  const sample = new Float32Array(Math.ceil(nTrainSeats / stride))
+  const sample = new Float32Array(sampledMatches * SEATS)
   for (let j = 0; j < d; j++) {
     const col = columns[j]!
     let count = 0
-    for (let idx = 0; idx < nTrainSeats; idx += stride) {
-      const seat = trainIndices[Math.floor(idx / SEATS)]! * SEATS + (idx % SEATS)
-      if (!support[seat]) continue
-      const val = features[seat * width + col]!
-      if (Number.isFinite(val)) sample[count++] = val
+    for (let i = 0; i < sampledMatches; i++) {
+      const start = trainIndices[Math.floor((i + 0.5) * nTrain / sampledMatches)]! * SEATS
+      for (let seat = start; seat < start + SEATS; seat++) {
+        if (!support[seat]) continue
+        const val = features[seat * width + col]!
+        if (Number.isFinite(val)) sample[count++] = val
+      }
     }
     const sorted = sample.subarray(0, count).sort()
     const cuts: number[] = []
@@ -244,7 +249,8 @@ export function trainSetupGbdt(input: SetupGbdtTrainInput, options: SetupGbdtTra
   const mWeights = new Float64Array(nTrain)
   for (let i = 0; i < nTrain; i++) {
     const m = trainIndices[i]!
-    mWeights[i] = options.halfLifeDays === null ? 1 : 2 ** ((startsAt[m]! - tuneStartsAt) / (DAY * options.halfLifeDays))
+    const recency = options.halfLifeDays === null ? 1 : 2 ** ((startsAt[m]! - tuneStartsAt) / (DAY * options.halfLifeDays))
+    mWeights[i] = (matchWeights?.[m] ?? 1) * recency
   }
   const trainPred = new Float64Array(nTrain)
   const trainSeatRaw = new Float64Array(nTrainSeats)
@@ -548,13 +554,19 @@ export function trainSetupGbdt(input: SetupGbdtTrainInput, options: SetupGbdtTra
   const usedTrees = binnedTrees.slice(0, kept).map(tree => materializeTree(tree, columns, edges))
   const model: SetupGbdtModel = { trees: usedTrees, maxAdjustment: maxAdj }
   const tuneSeatPredictions = new Float32Array(nTuneSeats)
+  let materializedTuneLoss = 0
   for (let i = 0; i < nTune; i++) {
-    const first = tuneIndices[i]! * SEATS
+    const match = tuneIndices[i]!
+    const first = match * SEATS
     const outBase = i * SEATS
+    let difference = 0
     for (let s = 0; s < SEATS; s++) {
       if (!support[first + s]) continue
-      tuneSeatPredictions[outBase + s] = evaluateSetupGbdt(model, features, (first + s) * width)
+      const value = evaluateSetupGbdt(model, features, (first + s) * width)
+      tuneSeatPredictions[outBase + s] = value
+      difference += (s < PLATOON_SIZE ? 1 : -1) * value
     }
+    materializedTuneLoss += logLoss(winner[match]!, calibration.intercept + calibration.slope * (baseOffset[match]! + difference))
   }
   const predictions = new Float64Array(options.skipAllMatchPredictions ? 0 : numMatches)
   if (!options.skipAllMatchPredictions) {
@@ -568,5 +580,5 @@ export function trainSetupGbdt(input: SetupGbdtTrainInput, options: SetupGbdtTra
       predictions[m] = diff
     }
   }
-  return { model, predictions, tuneSeatPredictions, bestTrees: kept, bestTuneLoss }
+  return { model, predictions, tuneSeatPredictions, bestTrees: kept, bestTuneLoss: nTune ? materializedTuneLoss / nTune : bestTuneLoss }
 }

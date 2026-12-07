@@ -18,6 +18,7 @@ import { startParserBackground, stopParserBackground } from './parsers/backgroun
 import { runParserNow } from './parsers/index.js'
 import { ParserServiceClient } from './parsers/service-client.js'
 import { requestFullClanCrawl, requestSquadronLeaderboardRefresh } from './parsers/sources/wt-clans.js'
+import { isCharServiceConfigured, setCharReadService } from './parsers/sources/wt-char-service.js'
 import { setWtPlayerService } from './parsers/sources/wt-player.js'
 import { setClanRatingsService, setClanTagLookup } from './wrpl/clan-info.js'
 import { getIngestRuntime } from './wrpl/ingest-runtime.js'
@@ -34,6 +35,12 @@ import {
   OFFICIAL_PROFILE_SOURCE,
 } from './player-stats/normalizer.js'
 import { OfficialProfileProvider } from './player-stats/providers/official-profile.js'
+import {
+  CHAR_USERSTAT_PARSER_VERSION,
+  CHAR_USERSTAT_SOURCE,
+  CharProfileProvider,
+} from './player-stats/providers/char-profile.js'
+import { fetchAndStoreCharHangar } from './player-stats/char-hangar.js'
 import {
   COMPANION_PROFILE_PARSER_VERSION,
   COMPANION_PROFILE_SOURCE,
@@ -78,6 +85,7 @@ const parserService = config.parserSocket ? new ParserServiceClient(config.parse
 const stopWatchingReplayTunnels = configureReplayRuntime(parserService === null)
 if (parserService) {
   setWtPlayerService(parserService)
+  setCharReadService(parserService)
   setClanRatingsService((tags, opts) => parserService.fetchRatings(tags, opts ?? {}))
   setReplayPartService(parserService)
 }
@@ -152,6 +160,14 @@ function refreshOfficialNickname(identityId: number): void {
   }).catch((error: unknown) => console.warn('[player-stats] official nickname refresh unavailable:', error))
 }
 
+// Browser-free CHAR userstat provider runs when WT_CHAR_SESSION_FILE (or parser socket) is active.
+const charUserstatPlayerStatsService = config.charPlayerStatsEnabled && isCharServiceConfigured()
+  ? new PlayerStatsService({
+      provider: new CharProfileProvider(),
+      parserVersion: CHAR_USERSTAT_PARSER_VERSION,
+      onNicknameChanged: refreshOfficialNickname,
+    })
+  : null
 // Gaijin's companion API answers a profile only to a logged-in session.
 const companionCookieSet = config.companionCookie.trim() !== ''
 const companionProfilePlayerStatsService = config.companionProfilePlayerStatsEnabled && companionCookieSet
@@ -168,9 +184,10 @@ const statSharkPlayerStatsService = config.statSharkPlayerStatsEnabled
       onNicknameChanged: refreshOfficialNickname,
     })
   : null
-// Precedence (src/web/AGENTS.md): Gaijin's companion first, the warthunder.com
-// profile next, StatShark for what neither publishes or when they fail.
+// Precedence: CHAR userstat (browser-free) when configured, Gaijin's companion next,
+// warthunder.com profile, then StatShark fallback.
 const playerStatsServices = [
+  charUserstatPlayerStatsService,
   companionProfilePlayerStatsService,
   officialPlayerStatsService,
   statSharkPlayerStatsService,
@@ -192,6 +209,11 @@ const refreshSetupSources: SetupAccountRefresh = (userIds, missingRosterNicks, o
         void pending.then((updated) => {
           if (updated && !shuttingDown) onUpdated()
         }).catch((error: unknown) => console.warn('[player-stats] account refresh failed:', error))
+      }
+      if (charUserstatPlayerStatsService !== null) {
+        void fetchAndStoreCharHangar(userId).catch((error: unknown) => {
+          console.warn('[player-stats] hangar snapshot unavailable:', error)
+        })
       }
     } catch (error) {
       console.warn('[player-stats] account refresh unavailable:', error)
@@ -227,15 +249,16 @@ function refreshLinkedAccounts(): void {
   }
   refreshSetupSources([...new Set(userIds)], [])
 }
-// /scout pictures queue StatShark refreshes for the enemies they read: per-vehicle battles name a
-// player's likely new vehicle (model.ts newVehicleChances). One at a time, ~5 s each, 24 h TTL.
-const scoutStatShark: ScoutStatSharkSource | null = statSharkPlayerStatsService === null
+// /scout pictures queue per-vehicle refreshes for the enemies they read: CHAR userstat when
+// configured (browser-free), otherwise StatShark. One at a time, 24 h TTL.
+const scoutAccountService = charUserstatPlayerStatsService ?? statSharkPlayerStatsService
+const scoutStatShark: ScoutStatSharkSource | null = scoutAccountService === null
   ? null
   : {
       refresh(userId) {
         const resolution = resolveKnownPlayer(userId)
         if (resolution.status !== 'ok') return null
-        return statSharkPlayerStatsService.queueScoutRefresh(resolution.identity)
+        return scoutAccountService.queueScoutRefresh(resolution.identity)
       },
     }
 const playerStatsCoordinator = new PlayerStatsCoordinator({
@@ -243,6 +266,12 @@ const playerStatsCoordinator = new PlayerStatsCoordinator({
   externalSource: playerStatsServices[0]?.source ?? OFFICIAL_PROFILE_SOURCE,
 })
 playerStats = playerStatsCoordinator
+const charState = charUserstatPlayerStatsService !== null
+  ? 'on (lazy, primary)'
+  : !config.charPlayerStatsEnabled
+    ? 'off'
+    : 'off: WT_CHAR_SESSION_FILE is empty'
+console.log(`[player-stats] ${CHAR_USERSTAT_SOURCE}: ${charState}`)
 const companionState = companionProfilePlayerStatsService !== null
   ? 'on (lazy, primary)'
   : !config.companionProfilePlayerStatsEnabled
@@ -253,7 +282,7 @@ console.log(`[player-stats] warthunder.com profile: ${officialPlayerStatsService
 console.log(`[player-stats] ${STATSHARK_SOURCE}: ${statSharkPlayerStatsService === null ? 'off' : 'on (lazy, fallback)'}`)
 if (playerStatsServices.length > 0 && config.playerIdLookupEnabled) {
   const withReplayApi = config.wtCookie.trim() !== ''
-  const steps = defaultWtUserIdLookupSteps(withReplayApi, statSharkPlayerStatsService !== null)
+  const steps = defaultWtUserIdLookupSteps(withReplayApi, statSharkPlayerStatsService !== null, isCharServiceConfigured())
   playerIdLookup = new WtUserIdResolver({ steps })
   console.log(`[player-id] WT user id lookup: ${steps.map((step) => step.source).join(', ')}`)
 } else {
@@ -394,11 +423,11 @@ async function startServices(): Promise<void> {
         ? (core) => parserService.refreshLeaderboard(core)
         : requestSquadronLeaderboardRefresh,
       ...(parserService ? { getParserServiceStatus: () => parserService.status() } : {}),
-      requestSquadronSetup: (request, now) => {
+      requestSquadronSetup: (request, now, observation) => {
         if (!shuttingDown) void ensureUpdatedVehicleDict('background').catch((error: unknown) => {
           console.warn('[platoons] vehicle dictionary unavailable:', error)
         })
-        return requestSquadronSetup(request, now, 'interactive', refreshSetupSources)
+        return requestSquadronSetup(request, now, 'interactive', refreshSetupSources, observation)
       },
       setupDecisions: { record: writeSetupDecision, receipt: setupDecisionReceipt, report: setupDecisionReport, revise: reviseSetupDecision },
       refreshVoice: () => startedVoiceTracker.refresh(),

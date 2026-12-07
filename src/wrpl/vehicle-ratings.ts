@@ -6,9 +6,10 @@ import { validBattleRating } from '../clan-season.js'
 import type { VehicleDict, VehicleInfo } from './vehicles.js'
 
 // Ground RB base BR, or [base BR, highest aircraft loadout BR].
-type Rating = number | readonly [number, number]
-type Ratings = Readonly<Record<string, Rating>>
+export type VehicleRating = number | readonly [number, number]
+type Ratings = Readonly<Record<string, VehicleRating>>
 export type VehicleBrOf = (id: string) => number | undefined
+export type VehicleRatingOf = (id: string) => VehicleRating | undefined
 export type VersionedVehicleRatings = Readonly<Record<string, Ratings>>
 
 export const VEHICLE_RATING_DIRECTORY = './data/wt-vehicle-ratings'
@@ -134,6 +135,18 @@ export function vehicleBrOf(vehicles: VehicleDict, at?: number, gameVersion?: st
   }
 }
 
+/** Use the replay patch's loadout ceiling where the source records one. */
+export function vehicleRatingOf(vehicles: VehicleDict, at?: number, gameVersion?: string | null): VehicleRatingOf {
+  const ratings = ratingsAt(vehicles, at, gameVersion)
+  if (ratings !== undefined) return id => Object.hasOwn(ratings, id) ? ratings[id] : undefined
+  return id => {
+    const info = Object.hasOwn(vehicles, id) ? vehicles[id] : undefined
+    const base = info?.groundRbBr
+    const maximum = info?.groundRbMaxBr
+    return base === undefined || maximum === undefined ? base : [base, maximum]
+  }
+}
+
 export function hasVehicleRatingVersion(vehicles: VehicleDict, gameVersion: string): boolean {
   const history = historyOf.get(vehicles)
   return history !== undefined && (history.byVersion.has(gameVersion) || Object.hasOwn(history.archive, gameVersion))
@@ -167,7 +180,7 @@ export function vehicleBrSimilarity(before: number | undefined, current: number 
 }
 
 export function snapshotVehicleRatings(vehicles: VehicleDict): Ratings {
-  const ratings: Record<string, Rating> = Object.create(null) as Record<string, Rating>
+  const ratings: Record<string, VehicleRating> = Object.create(null) as Record<string, VehicleRating>
   for (const [id, { groundRbBr, groundRbMaxBr }] of Object.entries(vehicles)) {
     if (!validBr(groundRbBr)) continue
     ratings[id] = validBr(groundRbMaxBr) && groundRbMaxBr >= groundRbBr

@@ -109,7 +109,7 @@ export async function prepareBattleData(
   signal?: AbortSignal,
   onPhase?: (event: BattleLoadPhaseEvent) => void,
   replayPriority: ReplayFetchPrioritySource = 'normal',
-  options: Pick<ReplayPartsFetchOptions, 'retryRateLimited' | 'reusePartRedirect'> = {},
+  options: Pick<ReplayPartsFetchOptions, 'retryRateLimited' | 'reusePartRedirect' | 'fallbackSessionId'> = {},
 ): Promise<PreparedBattleData> {
   if (partUrls.length === 0) throw new Error('No replay parts to download')
   const startedAtMs = Date.now()

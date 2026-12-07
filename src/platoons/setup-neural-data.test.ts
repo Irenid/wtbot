@@ -7,8 +7,9 @@ import test from 'node:test'
 import { STAGE_SWITCH_DELAY_SEC } from '../clan-season.js'
 import { getPlatoonSetupTeamScores, recoverPlatoonNeuralAvailability } from '../db/index.js'
 import { encodeEventsJson } from '../wrpl/events-codec.js'
+import { attachVehicleRatingHistory, recordVehicleRatingSnapshot, type VehicleRating } from '../wrpl/vehicle-ratings.js'
 import type { VehicleDict } from '../wrpl/vehicles.js'
-import { readSetupOpponentHistory, setupPreviousOpponent } from './setup-meta.js'
+import { readSetupOpponentHistory, SETUP_OPPONENT_REFRESH_SEC, setupOpponentSampleAt, setupPreviousOpponent } from './setup-meta.js'
 import { collectSetupTrainingExamples, readSetupNeuralExamples, setupNeuralArchiveFrom } from './setup-neural-data.js'
 import {
   SETUP_NEURAL_FEATURES, SETUP_NEURAL_PLAYER_INPUTS, SETUP_NEURAL_V6_FEATURE_COUNT, prepareSetupNeuralSeats, setupNeuralPlayerSupported,
@@ -17,6 +18,7 @@ import {
   compatibleSetupNeuralModel, SETUP_NEURAL_VERSION, setupNeuralAdjustment, usesSetupOpening, validSetupNeuralModel, type SetupNeuralModel,
 } from './setup-neural-model.js'
 import { buildSetupTrainingFeatures, loadSetupTrainingOpenings } from './setup-neural-seats.js'
+import { setupFrozenPairControls } from './setup-neural-pairs.js'
 import { setupHistoryScore, type ReplayAtCap } from './setup.js'
 
 const START = Date.UTC(2026, 10, 23) / 1_000
@@ -86,7 +88,7 @@ test('training and serving use identical pre-battle inputs and replay-backed inc
   using db = new DatabaseSync(':memory:')
   const add = schema(db)
   const old = battleTime + 100
-  const target = battleTime + 500
+  const target = battleTime + SETUP_OPPONENT_REFRESH_SEC + 500
   add({ start: old, winner: 2, stats: [2, 1, 1, 2, 1, 1], scores: [900] })
   // The start is earlier, but a late ingest keeps these kills and captures out of the target's history.
   add({ start: old + 100, ingested: target, stats: [100, 0, 100, 100, 10, 1] })
@@ -102,7 +104,7 @@ test('training and serving use identical pre-battle inputs and replay-backed inc
     airKills: 2, score: 900, teamScore: teams[0]!.score,
     captures: 2, teamKills: 1, disconnected: true, vehicle: 'tank', lineup: ['tank'], played: ['tank'],
   } }]
-  const opponents = readSetupOpponentHistory(target - 1, db, vehicles)
+  const opponents = readSetupOpponentHistory(setupOpponentSampleAt(target) - 1, db, vehicles)
   const live = prepareSetupNeuralSeats(rows, [stage], vehicles, stage.maxBr, 1670, target, false,
     opponents.crossVehiclePriors, vehicles, opponents.crossVehicleMeta)('tank', 'tank')
   const historical = readSetupNeuralExamples('TEST', NOW, vehicles, db)
@@ -116,6 +118,12 @@ test('training and serving use identical pre-battle inputs and replay-backed inc
   for (const metric of ['airKills', 'scorePerMinute', 'relativeScore', 'vehicleUse', 'sessionStarts'] as const)
     assert.ok(live.features[SETUP_NEURAL_FEATURES.indexOf(metric)]! > 0, metric)
   assert.ok(Math.abs(live.baseline - setupHistoryScore(rows, [stage], vehicles, stage.maxBr, 1670, 'tank')) < 1e-12)
+
+  const equipment = collectSetupTrainingExamples('TEST', NOW, vehicles, db, false, false, undefined, 0,
+    undefined, { recordHistoryRows: true })
+  assert.deepEqual([...equipment.work.matchHistoryRows!], [0, 16, 32])
+  assert.equal(equipment.data.openingTargets, undefined)
+  assert.deepEqual(equipment.openingBatches, [])
 })
 
 test('opening targets and features respect their separate availability cutoffs', async () => {
@@ -186,6 +194,55 @@ test('training labels require a human eight per side with legal first vehicles a
   assert.deepEqual([...data.targetSide], [-1])
   assert.deepEqual([...data.winner], [1])
   assert.ok(data.support.every(value => value === 0))
+  assert.deepEqual(data.coverage?.excluded, { outsideStage: 0, invalidRoster: 2, invalidAssignment: 3 })
+})
+
+test('reports lost supervision when the replay patch lacks a BR catalog, and accepts an exact override', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'setup-training-ratings-'))
+  const knownVersion = '2.61.0.59'
+  const missingVersion = '2.61.0.60'
+  try {
+    await recordVehicleRatingSnapshot({ revision: 'a'.repeat(40), gameVersion: knownVersion,
+      observedAt: battleTime, ratings: { tank: 9.7 } }, directory)
+    const catalog = await attachVehicleRatingHistory({ ...vehicles }, directory)
+    using db = new DatabaseSync(':memory:')
+    const add = schema(db)
+    add({ start: battleTime + 100, gameVersion: knownVersion })
+    add({ start: battleTime + 200, gameVersion: missingVersion })
+    const without = readSetupNeuralExamples('TEST', NOW, catalog, db)
+    assert.deepEqual([...without.startsAt], [battleTime + 100])
+    assert.deepEqual(without.coverage?.missingRatingVersions, { [missingVersion]: 1 })
+    assert.deepEqual(without.coverage?.excluded, { outsideStage: 0, invalidRoster: 0, invalidAssignment: 1 })
+    const exactRatings = new Map([[missingVersion, new Map<string, VehicleRating>([['tank', 9.7]])]])
+    const withRatings = readSetupNeuralExamples('TEST', NOW, catalog, db, false, false, exactRatings)
+    assert.deepEqual([...withRatings.startsAt], [battleTime + 100, battleTime + 200])
+    assert.deepEqual(withRatings.coverage?.missingRatingVersions, {})
+    assert.equal(withRatings.coverage?.versionedMatches, 2)
+  } finally {
+    rmSync(directory, { recursive: true, force: true })
+  }
+})
+
+test('frozen assignment pairs require the earlier battle to end before the next start', () => {
+  using db = new DatabaseSync(':memory:')
+  const add = schema(db)
+  add({ start: battleTime + 100, duration: 150 })
+  add({ start: battleTime + 200, duration: 80, winner: 2, team1: ['scout'] })
+  add({ start: battleTime + 280 })
+  const data = readSetupNeuralExamples('TEST', NOW, vehicles, db)
+  assert.equal(data.startsAt.length, 3)
+  assert.deepEqual([...data.frozenPairs!.teams], [2, 4])
+})
+
+test('pair controls count both perspectives once and accept unchanged opponents across a side swap', () => {
+  const data = {
+    assignments: Uint32Array.of(10, 20, 11, 21, 30, 40, 40, 31),
+    frozenPairs: { teams: Uint32Array.of(0, 2, 1, 3, 4, 7), features: new Float32Array(),
+      support: new Uint8Array(), baseline: new Float32Array() },
+  }
+  const { unchangedOpponents, distinctMatchPairs } = setupFrozenPairControls(data, Uint32Array.of(0, 1, 2))
+  assert.deepEqual([...unchangedOpponents], [2])
+  assert.equal(distinctMatchPairs, 2)
 })
 
 test('prior opponent features match serving and ignore results still pending at the historical start', () => {
@@ -194,11 +251,13 @@ test('prior opponent features match serving and ignore results still pending at 
   const warmup = Array.from({ length: 5 }, (_, i) => battleTime + (i + 1) * 100)
   for (const start of warmup) add({ start })
   const target = battleTime + 700
-  const following = battleTime + 800
+  const sameHour = target + 100
+  const following = battleTime + SETUP_OPPONENT_REFRESH_SEC + 800
   add({ start: battleTime + 600, winner: 2, ingested: NOW - 1 })
   add({ start: target })
+  add({ start: sameHour, ingested: following + 1 })
   add({ start: following })
-  add({ start: following, firstTeamAccountOffset: 100 })
+  add({ start: following + 1, firstTeamAccountOffset: 100 })
   const odds = readSetupOpponentHistory(NOW, db)
   assert.equal(setupPreviousOpponent(odds, '5', 1), undefined)
   const opponent = setupPreviousOpponent(odds, '7', 1)!
@@ -212,27 +271,30 @@ test('prior opponent features match serving and ignore results still pending at 
   const otherSide = setupPreviousOpponent(odds, '7', 2)!
   assert.ok(otherSide.expected < 0.5)
   assert.equal(otherSide.lineupExpected, Math.fround(1 - opponent.lineupExpected!))
-  const next = setupPreviousOpponent(odds, '8', 1)!
+  const next = setupPreviousOpponent(odds, '9', 1)!
   assert.ok(next.expected > opponent.expected)
   assert.ok(next.lineupExpected! > opponent.lineupExpected!)
-  const changed = setupPreviousOpponent(odds, '9', 1)!
+  const changed = setupPreviousOpponent(odds, '10', 1)!
   assert.equal(changed.expected, next.expected)
   assert.ok(changed.lineupExpected! < next.lineupExpected!)
 
   const output = readSetupNeuralExamples('TEST', NOW, vehicles, db)
+  assert.equal(output.matchRoles?.lineupExpected?.[0], 0.5)
+  assert.equal(output.matchRoles?.lineupExpected?.[output.startsAt.indexOf(target)], opponent.lineupExpected)
   const width = SETUP_NEURAL_FEATURES.length
   const rated = SETUP_NEURAL_FEATURES.indexOf('ratedStarts')
   assert.equal(output.features[6 * 16 * width + rated], 0)
-  assert.ok(output.features[7 * 16 * width + rated]! > 0)
+  assert.equal(output.features[7 * 16 * width + rated], 0)
+  assert.ok(output.features[8 * 16 * width + rated]! > 0)
   const rows: ReplayAtCap[] = [target, ...warmup.reverse()].map(start => ({
     stage, row: { startTime: start, endTime: start + 50, won: true, kills: 2, deaths: 1, assists: 1,
       captures: 1, airKills: 2, score: 300, teamScore: 2400, vehicle: 'tank', played: ['tank'], lineup: ['tank'],
       ...(start === target ? { opponent } : {}) },
   }))
-  const metaAtFollowing = readSetupOpponentHistory(following - 1, db, vehicles)
+  const metaAtFollowing = readSetupOpponentHistory(setupOpponentSampleAt(following) - 1, db, vehicles)
   const seat = prepareSetupNeuralSeats(rows, [stage], vehicles, stage.maxBr, null, following, false,
     metaAtFollowing.crossVehiclePriors, vehicles, metaAtFollowing.crossVehicleMeta)('tank', 'tank')
-  assert.deepEqual(output.features.slice(7 * 16 * width, (7 * 16 + 1) * width), seat.features)
+  assert.deepEqual(output.features.slice(8 * 16 * width, (8 * 16 + 1) * width), seat.features)
   assert.ok(seat.features[SETUP_NEURAL_FEATURES.indexOf('lineupExpectationDelta')]! > 0)
 })
 
@@ -241,22 +303,27 @@ test('replay client versions govern historical eligibility and seat features', (
   const add = schema(db)
   const oldVersion = '2.59.0.37'
   const newVersion = '2.61.0.44'
-  add({ start: battleTime + 100, gameVersion: oldVersion, team1: ['over'] })
+  add({ start: battleTime + 100, gameVersion: oldVersion, team1: ['over', 'plane'] })
   add({ start: battleTime + 200, gameVersion: newVersion, team1: ['over'] })
   add({ start: battleTime + 300, gameVersion: oldVersion, team1: ['scout'] })
   add({ start: battleTime + 400 })
 
   const ratings = new Map([
-    [oldVersion, new Map([['tank', 9.7], ['over', 9.3]])],
-    [newVersion, new Map([['tank', 9.7], ['over', 10]])],
+    [oldVersion, new Map<string, VehicleRating>([['tank', 9.7], ['over', 9.3], ['plane', [9.3, 9.7]]])],
+    [newVersion, new Map<string, VehicleRating>([['tank', 9.7], ['over', 10]])],
   ])
-  const data = readSetupNeuralExamples('TEST', NOW, vehicles, db, false, false, ratings)
+  const catalog = { ...vehicles, plane: { ...vehicles['plane']!, groundRbMaxBr: 11.0 } }
+  const data = readSetupNeuralExamples('TEST', NOW, catalog, db, false, false, ratings)
   assert.deepEqual([...data.startsAt], [battleTime + 100, battleTime + 400])
   assert.equal(data.coverage?.versionedMatches, 1)
   const historical = { ...vehicles, over: { ...vehicles['over']!, groundRbBr: 9.3 } }
   const opening = prepareSetupNeuralSeats([], [stage], historical, stage.maxBr, null, battleTime + 100)('tank', 'over')
   const gap = SETUP_NEURAL_FEATURES.indexOf('brGap')
   assert.equal(data.features[gap], opening.features[gap])
+  const historicPlane = { ...catalog, plane: { ...catalog.plane, groundRbBr: 9.3, groundRbMaxBr: 9.7 } }
+  const earlier = prepareSetupNeuralSeats([], [stage], historicPlane, stage.maxBr, null, battleTime + 100)('air', 'plane')
+  const headroom = SETUP_NEURAL_FEATURES.indexOf('brHeadroom')
+  assert.equal(data.features[SETUP_NEURAL_FEATURES.length + headroom], earlier.features[headroom])
 })
 
 test('class effects compare a player across prior openings within a role and transfer identically to live seats', () => {
@@ -272,11 +339,11 @@ test('class effects compare a player across prior openings within a role and tra
     rows.unshift({ stage, row: { startTime: start, endTime: start + 50, won, vehicle: id, played: [id], lineup: [id],
       kills, airKills: kills, deaths: 1, assists: 0, score, teamScore: 7 * 300 + score } })
   }
-  const target = battleTime + 1000
+  const target = battleTime + SETUP_OPPONENT_REFRESH_SEC + 1000
   // Both targets begin before either match ends.
   add({ start: target, team1: ['plane'] })
   add({ start: target + 1, team1: ['helo'] })
-  const opponents = readSetupOpponentHistory(target - 1, db, vehicles)
+  const opponents = readSetupOpponentHistory(setupOpponentSampleAt(target) - 1, db, vehicles)
   rows[0]!.row.opponent = setupPreviousOpponent(opponents, '6', 1)!
   const historical = readSetupNeuralExamples('TEST', NOW, vehicles, db)
   const metric = (name: typeof SETUP_NEURAL_FEATURES[number]) => SETUP_NEURAL_FEATURES.indexOf(name)
@@ -313,10 +380,11 @@ test('v10 vehicle meta and catalog features match bit-for-bit between training a
     rows.unshift({ stage, row: { startTime: start, endTime: start + 50, won: true, vehicle: id, played: [id], lineup: [id],
       kills: 4, airKills: 4, deaths: 0, assists: 1, captures: 1, score: 900, teamScore: 3000 } })
   }
-  const target = battleTime + 1000
+  const target = battleTime + SETUP_OPPONENT_REFRESH_SEC + 1000
   add({ start: target, team1: ['premLight'] })
   add({ start: target + 1, team1: ['casJet'] })
-  const opponents = readSetupOpponentHistory(target - 1, db, richCatalog)
+  add({ start: target + 100, team1: ['premLight'] })
+  const opponents = readSetupOpponentHistory(setupOpponentSampleAt(target) - 1, db, richCatalog)
   rows[0]!.row.opponent = setupPreviousOpponent(opponents, '6', 1)!
   const historical = readSetupNeuralExamples('TEST', NOW, richCatalog, db)
   const idx = (name: typeof SETUP_NEURAL_FEATURES[number]) => SETUP_NEURAL_FEATURES.indexOf(name)
@@ -327,6 +395,11 @@ test('v10 vehicle meta and catalog features match bit-for-bit between training a
   const w = SETUP_NEURAL_FEATURES.length
   assert.deepEqual(historical.features.subarray(6 * 16 * w, (6 * 16 + 1) * w), liveLight.features)
   assert.deepEqual(historical.features.subarray(7 * 16 * w, (7 * 16 + 1) * w), liveJet.features)
+  const crossColumns = ['crossVehiclePrior', 'crossVehicleWinBridged', 'crossVehicleMetaElo', 'crossVehiclePickShare',
+    'crossVehicleRelScore', 'crossVehicleCombat', 'crossVehicleAirKills', 'crossVehicleSurvival'] as const
+  for (const column of crossColumns) {
+    assert.equal(historical.features[8 * 16 * w + idx(column)], liveLight.features[idx(column)], column)
+  }
   assert.equal(liveLight.features[idx('isPremium')], 1)
   assert.equal(liveLight.features[idx('hasScoutDrone')], 1)
   assert.ok(Math.abs(liveLight.features[idx('brGapLight')]! - 0.7) < 1e-5)
@@ -456,10 +529,12 @@ test('shared player training keeps same-BR evidence on the same feature projecti
   const readTransfer = (brHistory: boolean) => readSetupNeuralExamples('TEST', NOW, vehicles, db,
     false, false, undefined, 0, undefined, { transfer: true, brHistory })
   const shared = readTransfer(true)
+  const cold = readTransfer(false)
   const seat = (name: 'br' | 'capExperience') => 16 * SETUP_NEURAL_FEATURES.length + SETUP_NEURAL_FEATURES.indexOf(name)
   assert.deepEqual(shared.transfer, { brHistory: true })
   assert.deepEqual(shared.features, exact.features)
-  assert.ok(shared.features[seat('capExperience')]! > readTransfer(false).features[seat('capExperience')]!)
+  assert.ok(shared.features[seat('capExperience')]! > cold.features[seat('capExperience')]!)
+  assert.deepEqual(cold.baseline, exact.baseline)
   assert.equal(shared.features[seat('br')], exact.features[seat('br')])
 })
 

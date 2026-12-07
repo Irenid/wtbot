@@ -5,6 +5,10 @@ from [src/parsers/AGENTS.md](../src/parsers/AGENTS.md) and
 [src/wrpl/AGENTS.md](../src/wrpl/AGENTS.md). Constants live in their source
 files under `src/parsers/sources/` and `src/wrpl/`.
 
+For the local `wt:char` CLI, its separate Gaijin session, and the CHAR,
+Assistant, tournament and Steam request contracts, see
+[War Thunder upstream APIs](war-thunder-api.md).
+
 ## Parser sources and scheduler
 
 - **`wt-replays`** — every 10 s, up to `PLANNED_REPLAYS_MAX_PAGES` (50),
@@ -143,14 +147,15 @@ files under `src/parsers/sources/` and `src/wrpl/`.
 ## Replay ingest pipeline details
 
 - Downloads start ≥ 500 ms apart (`PAUSE_MS`) into a bounded ready queue →
-  worker `parse-battle` → `persist-ingested-battle` serialized on the ingest
+  worker `parse-battle` → archive final WRPL parts in `data/replays/` →
+  `persist-ingested-battle` serialized on the ingest
   connection (one transaction writes `battles`, `battle_events`,
   `battle_players`, `battle_kills`, `battle_chat`, `battle_ingest`). That
   connection sets `wal_autocheckpoint = 0` and runs a PASSIVE checkpoint every
   32 commits or 60 s, plus `checkpoint-ingest-database` on shutdown.
 - Post-commit order: drop old session artifacts in `data/battles/` → emit
   synchronous `committed` (`battle-lifecycle.ts`, waking the announcer and
-  `psr-page-reader.ts`) → drop cached replay parts. `psr-page-reader.ts` reads
+  `psr-page-reader.ts`). `psr-page-reader.ts` reads
   team squadron pages for battles ended within 30 min (≤ 64 queued, 2 min
   cooldown) regardless of channel squadron filters so PSR columns stay warm.
 - **Unlisted tail parts & upload grace**: the Replay API may list a battle

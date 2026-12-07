@@ -42,22 +42,22 @@ function outcomeStats(count: OutcomeCount | undefined, day: number): readonly [n
   return [count.mass * decay, count.residual * decay]
 }
 
-function increment(map: Map<number, Count>, key: number, day: number): void {
+function increment(map: Map<number, Count>, key: number, day: number, weight: number): void {
   const count = map.get(key)
   if (count) {
-    count.mass = 1 + mass(count, day)
+    count.mass = weight + mass(count, day)
     count.day = day
-  } else map.set(key, { mass: 1, day })
+  } else map.set(key, { mass: weight, day })
 }
 
-function incrementOutcome(map: Map<number, OutcomeCount>, key: number, day: number, residual: number): void {
+function incrementOutcome(map: Map<number, OutcomeCount>, key: number, day: number, weight: number, residual: number): void {
   const count = map.get(key)
   if (count) {
     const [oldMass, oldRes] = outcomeStats(count, day)
-    count.mass = 1 + oldMass
-    count.residual = residual + oldRes
+    count.mass = weight + oldMass
+    count.residual = weight * residual + oldRes
     count.day = day
-  } else map.set(key, { mass: 1, residual, day })
+  } else map.set(key, { mass: weight, residual: weight * residual, day })
 }
 
 function intern(keys: Map<string | number, number>, id: string | number, range: number): number {
@@ -80,27 +80,27 @@ class EquipmentCounts {
   private readonly pairedRoleOutcomes = new Map<number, OutcomeCount>()
   private readonly pairedVehicleOutcomes = new Map<number, OutcomeCount>()
 
-  add(day: number, seats: readonly IndexedSeat[], outcomeResidual?: number): void {
+  add(day: number, weight: number, seats: readonly IndexedSeat[], outcomeResidual?: number): void {
     const trackOutcome = outcomeResidual !== undefined && Number.isFinite(outcomeResidual)
     for (const [position, own] of seats.entries()) {
       const account = own.account!
       const vehicle = own.vehicle!
-      increment(this.ownRoles, 3 * account + own.role, day)
-      increment(this.ownVehicles, account * VEHICLE_RANGE + vehicle, day)
+      increment(this.ownRoles, 3 * account + own.role, day, weight)
+      increment(this.ownVehicles, account * VEHICLE_RANGE + vehicle, day, weight)
       for (let other = position + 1; other < seats.length; other++) {
         const teammate = seats[other]!
         const opposite = teammate.account!
         const [first, second] = account < opposite ? [own, teammate] : [teammate, own]
         const roleKey = 9 * accountPair(first.account!, second.account!) + 3 * first.role + second.role
-        increment(this.pairedRoles, roleKey, day)
+        increment(this.pairedRoles, roleKey, day, weight)
         const vehKeyA = unitPair(account, opposite, vehicle)
         const vehKeyB = unitPair(opposite, account, teammate.vehicle!)
-        increment(this.pairedVehicles, vehKeyA, day)
-        increment(this.pairedVehicles, vehKeyB, day)
+        increment(this.pairedVehicles, vehKeyA, day, weight)
+        increment(this.pairedVehicles, vehKeyB, day, weight)
         if (trackOutcome) {
-          incrementOutcome(this.pairedRoleOutcomes, roleKey, day, outcomeResidual)
-          incrementOutcome(this.pairedVehicleOutcomes, vehKeyA, day, outcomeResidual)
-          incrementOutcome(this.pairedVehicleOutcomes, vehKeyB, day, outcomeResidual)
+          incrementOutcome(this.pairedRoleOutcomes, roleKey, day, weight, outcomeResidual)
+          incrementOutcome(this.pairedVehicleOutcomes, vehKeyA, day, weight, outcomeResidual)
+          incrementOutcome(this.pairedVehicleOutcomes, vehKeyB, day, weight, outcomeResidual)
         }
       }
     }
@@ -175,10 +175,11 @@ export class SetupEquipmentHistory {
   private readonly caps = new Map<number, EquipmentCounts>()
   private latest = -Infinity
 
-  add(availableAt: number, cap: number, seats: readonly SetupEquipmentSeat[], outcomeResidual?: number): void {
+  add(availableAt: number, cap: number, seats: readonly SetupEquipmentSeat[], outcomeResidual?: number, startsAt = availableAt): void {
     if (!Number.isSafeInteger(availableAt) || availableAt < this.latest || !Number.isFinite(cap) || cap <= 0) {
       throw new RangeError('Setup equipment history requires ordered availability and a scheduled BR')
     }
+    if (!Number.isSafeInteger(startsAt) || startsAt > availableAt) throw new RangeError('Setup equipment evidence begins at the battle start')
     if (!seats.length || seats.length > PLATOON_SIZE || new Set(seats.map(seat => seat.accountId)).size !== seats.length) return
     this.latest = availableAt
     const key = Math.round(10 * cap)
@@ -187,8 +188,9 @@ export class SetupEquipmentHistory {
     const indexed = seats.map(seat => ({ account: intern(this.accounts, seat.accountId, ACCOUNT_RANGE),
       role: ROLE_INDEX[seat.role], vehicle: intern(this.vehicles, vehicleRatingKey(seat.vehicleId, seat.groundRbBr), VEHICLE_RANGE) }))
     const day = Math.floor(availableAt / DAY)
-    this.all.add(day, indexed, outcomeResidual)
-    atCap.add(day, indexed, outcomeResidual)
+    const weight = DECAY[Math.min(day - Math.floor(startsAt / DAY), DECAY.length - 1)]!
+    this.all.add(day, weight, indexed, outcomeResidual)
+    atCap.add(day, weight, indexed, outcomeResidual)
   }
 
   /** Decayed mean starts by a pair from this roster at the requested BR. */

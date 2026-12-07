@@ -37,8 +37,9 @@ and [src/web/AGENTS.md](../src/web/AGENTS.md). Read the relevant section before 
   UI) → game font → scripts → symbols. Pass only `symbols_skyquake.ttf`
   (`clanFontFiles`); never include `map-icons.ttf` (family `indicators`), which
   maps digits and letters to icons.
-- **`data/` layout**: `wtbot.db` (source of truth), `replays/<sid>/` (TTL part
-  cache), `battles/` (LRU up to `WT_BATTLE_CACHE_MB`, per revision & locale
+- **`data/` layout**: `wtbot.db` (source of truth), `replays/<session-hex>/`
+  (downloaded WRPL parts and completed replays), `battles/` (LRU up to
+  `WT_BATTLE_CACHE_MB`, per revision & locale
   `<hex>-media-r<revision>-<kind>.<locale>.png`, `*-meta.json` published last
   as commit marker; eviction removes the whole session set;
   `WT_BATTLE_CACHE_ENABLED=false` skips reuse but still saves),
@@ -49,6 +50,14 @@ and [src/web/AGENTS.md](../src/web/AGENTS.md). Read the relevant section before 
   built-in flags / no-flag `/scout` OCR if absent). `benchmarks/fixtures/replays/`
   holds the permanent WRPL corpus (recover missing parts from the Git commit
   recording their manifest hashes).
+- **Original replay parts** live in `data/replays/<16-digit-session-hex>/` as
+  numbered `0000.wrpl`, `0001.wrpl`, etc. Ingest writes `archive.json` with
+  the verified part count before committing final battle results. The
+  seven-day cache cleanup skips archived sessions. Bot code can call
+  `findArchivedReplayParts(sessionId)` in `src/wrpl/replay-cache.ts` with a
+  decimal battle session ID to get ordered absolute paths, or `null` if a
+  complete replay is unavailable. The Docker bot and parser share this
+  directory through the data mount. The offsite backup excludes `data/replays/`.
 
 ## Discord bot
 

@@ -4,7 +4,7 @@ import type { VehicleDict, VehicleInfo } from '../wrpl/vehicles.js'
 import { vehicleBrOf, vehicleBrSimilarity, vehicleRatingKey } from '../wrpl/vehicle-ratings.js'
 import { PLATOON_SIZE } from './plan.js'
 import { playerStrength, STRENGTH, type Stage, type StrengthRow } from './strength.js'
-import { prepareSetupNeuralSeats, setupNeuralRole } from './setup-neural-features.js'
+import { prepareSetupNeuralSeats, setupNeuralPlayerSupported, setupNeuralRole } from './setup-neural-features.js'
 import {
   setupNeuralAssignmentAdjustment, setupNeuralPlayerAdjustment, supportsSetupNeuralCap, usesSetupNeuralBrHistory,
   type SetupNeuralModel,
@@ -103,6 +103,7 @@ export interface SetupContext {
   crossVehicleMeta?: SetupCrossVehicleMetaTable
   neuralModel?: SetupNeuralModel
   contextRoleMix?: readonly number[]
+  counterScenarios?: readonly SetupCounterScenario[]
   equipmentFor?: (accounts: readonly string[]) => SetupEquipmentScoring | undefined
   vehicleAlternatives?: true
 }
@@ -126,13 +127,21 @@ export interface SetupCounterSwapOption {
   toRole: SetupRole
   vehicleId: string
   vehicle: string
-  /** Estimated score change of switching this seat to the counter-pick vehicle. */
+  /** Incremental score change in the listed swap order, including teammate equipment effects. */
   scoreDifference: number
 }
 
 export interface SetupCounterPlan {
   trigger: SetupCounterTrigger
   swaps: SetupCounterSwapOption[]
+}
+
+export interface SetupCounterScenario {
+  air: number
+  spaa: number
+  weight: number
+  /** Matchup correction by friendly role mix against this enemy opening. */
+  adjustments: readonly number[]
 }
 
 export interface SetupAssignment {
@@ -181,7 +190,7 @@ export const SETUP_NEAR_TIE_SCORE_GAP = 0.35
 const NEAR_CAP_GAP = 7
 const LARGE_CAP_GAP = 17
 const MIN_RB_BATTLES = 30
-const MAX_ADDITIONAL_STARTERS = 2
+const MAX_HISTORICAL_SEARCH_STARTERS = 12
 const MAX_EQUIPMENT_SEARCH_NODES = 24_000
 const MAX_EQUIPMENT_ALTERNATE_NODES = 8_000
 const WIDE_EQUIPMENT_SEARCH_NODES = 12_000
@@ -254,7 +263,7 @@ interface Observation {
   kills: number
   deaths: number
 }
-interface Option { assignment: SetupAssignment; score: number }
+interface Option { assignment: SetupAssignment; score: number; counterEligible: boolean }
 type PlayerOptions = Partial<Record<SetupRole, Option[]>>
 interface VehicleCandidate {
   unit: UsableVehicle
@@ -499,8 +508,10 @@ function playerOptions(player: SetupPlayer, rows: readonly ReplayAtCap[], stages
       selectionCatalog, crossVehicleMeta)
     : undefined
   const playerOnly = neuralModel?.scope === 'player'
-  const decomposed = neuralModel?.scope === 'decomposed'
-  const playerAdjustment = neuralModel && seatFor ? setupNeuralPlayerAdjustment(neuralModel, seatFor().features, cap) : 0
+  const playerFeatures = seatFor?.().features
+  const decomposedAssignment = neuralModel?.hybrid?.assignment !== undefined
+    && playerFeatures !== undefined && setupNeuralPlayerSupported(playerFeatures)
+  const playerAdjustment = neuralModel && playerFeatures ? setupNeuralPlayerAdjustment(neuralModel, playerFeatures, cap) : 0
   const choices = new Map<SetupRole, VehicleChoice>()
   const nearCap = new Map<SetupRole, VehicleChoice>()
   const confirmed = player.confirmedVehicles && new Map(player.confirmedVehicles.map(loadout => {
@@ -514,6 +525,7 @@ function playerOptions(player: SetupPlayer, rows: readonly ReplayAtCap[], stages
   }
   const option = (role: SetupRole, choice: VehicleCandidate | undefined): Option => {
     const count = roles[role]
+    const confirmedReady = confirmed !== undefined && choice !== undefined
     // Historical use can confirm a vehicle at the same fit as a lineup sighting.
     const evidence = !choice ? 'none' : choice.value.played ? 'played' : choice.value.accountBattles ? 'account'
       : choice.value.lineup || choice.historyFallback ? 'lineup' : 'confirmed'
@@ -530,16 +542,19 @@ function playerOptions(player: SetupPlayer, rows: readonly ReplayAtCap[], stages
       const rbFamiliarity = evidence === 'account'
         ? 0.035 * (choice.value.accountBattles / (choice.value.accountBattles + 60)) + 0.01 * Math.max(-0.5, Math.min(0.5, rbCombat))
         : 0
-      const basePenalty = evidence === 'account' ? -0.055 : evidence === 'confirmed' ? -0.05 : -0.075
-      adjustment = roleScores[role] + Math.min(-0.01, basePenalty + rbFamiliarity)
+      const penalty = evidence === 'account' ? -0.055 + rbFamiliarity : -0.075
+      // Weaker inferred evidence cannot lower the score of an explicitly ready loadout.
+      adjustment = roleScores[role] + Math.min(-0.01, confirmedReady ? Math.max(-0.05, penalty) : penalty)
     } else {
-      adjustment = (evidence === 'account' ? -0.12 : evidence === 'lineup' ? -0.19 : evidence === 'confirmed' ? -0.17 : -0.37)
+      const unknownRole = evidence === 'account' ? -0.12 : choice ? -0.19 : -0.37
+      adjustment = (confirmedReady ? Math.max(-0.17, unknownRole) : unknownRole)
         + accountFit + profileRoleFit(player.accountRespawns, role)
     }
     // Penalize undertiered vehicles with no demonstrated starts at this cap.
-    // Decomposed models handle normal BR gaps directly; keep the safety floor only past LARGE_CAP_GAP.
-    const severeGap = choice !== undefined && Math.round(10 * (cap - choice.unit.br)) >= LARGE_CAP_GAP
-    const brGapPenalty = choice && choice.value.comparableCapStarts === 0 && (!decomposed || severeGap)
+    // Keep the BR penalty when the assignment head has no supported player inputs.
+    const gap = choice ? Math.round(10 * (cap - choice.unit.br)) : Infinity
+    const severeGap = gap >= LARGE_CAP_GAP
+    const brGapPenalty = choice && choice.value.comparableCapStarts === 0 && (!decomposedAssignment || severeGap)
       ? -(role === 'air' ? 0.05 : 0.03) * Math.min(3, Math.max(0, cap - choice.unit.br - 0.7))
       : 0
     return {
@@ -549,10 +564,12 @@ function playerOptions(player: SetupPlayer, rows: readonly ReplayAtCap[], stages
         ...(choice ? { vehicleId: choice.unit.id, vehicleCapStarts: choice.value.capStarts } : {}),
         ...(choice?.value.formerRatingCapStarts ? { formerRatingCapStarts: choice.value.formerRatingCapStarts } : {}),
           ...(recordedUse === 'otherMode' ? { otherModeUse: true } : {}),
-        ...(confirmed ? { confirmed: true } : {}),
+          ...(confirmedReady ? { confirmed: true } : {}),
         ...(player.locked ? { locked: true } : {}),
       },
       score: 0.74 * (strength + adjustment) + brGapPenalty + playerAdjustment + (choice?.contribution ?? 0),
+      counterEligible: choice !== undefined && recordedUse !== 'otherMode'
+        && (confirmed !== undefined || (gap < COUNTER_MAX_BR_GAP && (!severeGap || choice.value.comparableCapStarts > 0))),
     }
   }
   for (const [id, value] of units) {
@@ -567,9 +584,9 @@ function playerOptions(player: SetupPlayer, rows: readonly ReplayAtCap[], stages
     const prior = setupVehicleEffect(vehiclePrior, id, vehicle.baseBr)
     // The replay observes the opening vehicle. Assigning its scout UAV keeps the same ground start.
     // Decomposed v9 models score every eligible vehicle cleanly on top of the invariant player score.
-    const seat = !playerOnly && (decomposed || value.started) ? seatFor?.(vehicle.roles[0]!, id, vehicle.br) : undefined
+    const seat = !playerOnly && (decomposedAssignment || value.started) ? seatFor?.(vehicle.roles[0]!, id, vehicle.br) : undefined
     const neural = neuralModel && seat ? setupNeuralAssignmentAdjustment(neuralModel, seat.features, seat.supported, cap) : 0
-    const modeled = decomposed || (neuralModel?.scope === 'assignment' && seat?.supported === true)
+    const modeled = decomposedAssignment || (neuralModel?.scope === 'assignment' && seat?.supported === true)
     // Match training parity: add the stage prior only when the vehicle has a same-rating prior start.
     const priorSupported = seat ? seat.supported : value.comparableStarted
     const contribution = neural + (priorSupported ? prior : 0)
@@ -608,6 +625,9 @@ function playerOptions(player: SetupPlayer, rows: readonly ReplayAtCap[], stages
       .sort((a, b) => b.score - a.score || b.tie - a.tie || a.assignment.vehicleId!.localeCompare(b.assignment.vehicleId!))
     if (confirmed) {
       if (ranked?.length) result[role] = equipment ? ranked : ranked.slice(0, 2)
+      else if (player.required && !player.locked && (role === 'tank' || (custom && role !== 'drone'))) {
+        result[role] = [option(role, undefined)]
+      }
       continue
     }
     // A demonstrated start at this cap can support a lower-BR specialist vehicle.
@@ -615,7 +635,7 @@ function playerOptions(player: SetupPlayer, rows: readonly ReplayAtCap[], stages
       ? nearCap.get(role) ?? best : best
     if (!choice && role !== 'tank' && (!custom || role === 'drone')) continue
     const primary = choice ? choice.option : option(role, undefined)
-    result[role] = [primary, ...(ranked ?? []).filter(item => item.assignment.vehicleId !== primary.assignment.vehicleId).slice(0, MAX_ADDITIONAL_STARTERS)]
+    result[role] = [primary, ...(ranked ?? []).filter(item => item.assignment.vehicleId !== primary.assignment.vehicleId)]
   }
   return result
 }
@@ -669,6 +689,7 @@ interface PlayerChoices {
   key: number
   accountId: string | null
   required: boolean
+  restricted: boolean
   locked?: SetupLockedAssignment
   options: PlayerOptions
   comparison?: PlayerOptions
@@ -712,12 +733,14 @@ function assign(states: readonly State[], players: readonly PlayerChoices[], exc
   return picks
 }
 
-function distinctPlayers<T extends { key: number; accountId: string | null; required: boolean }>(players: readonly T[]): T[] {
-  const byAccount = new Map<string, T>()
+function distinctPlayers(players: readonly PlayerChoices[]): PlayerChoices[] {
+  const byAccount = new Map<string, PlayerChoices>()
   for (const player of players) {
     const id = player.accountId === null ? `unknown:${player.key}` : player.accountId
     const previous = byAccount.get(id)
-    if (!previous || (player.required && !previous.required)) byAccount.set(id, player)
+    if (!previous || (Number(!!player.locked) - Number(!!previous.locked)
+      || Number(player.required) - Number(previous.required)
+      || Number(player.restricted) - Number(previous.restricted)) > 0) byAccount.set(id, player)
   }
   return [...byAccount.values()]
 }
@@ -774,6 +797,12 @@ interface EquipmentPlan {
 
 type EquipmentEdge = (first: SetupAssignment, second: SetupAssignment) => number
 
+interface EquipmentChange {
+  edge: EquipmentEdge
+  score: (affinityChange: number) => number
+  maxGain: number
+}
+
 interface EquipmentOption extends Option {
   id: number
   roleIndex: number
@@ -785,10 +814,21 @@ function searchEquipmentPlans(seed: EquipmentPlan, proposals: Iterable<Equipment
   states: readonly State[], edge: EquipmentEdge, roleScore: (setup: SetupCounts) => number,
   anchor: number, maxDelta: number): { best: EquipmentPlan; alternate?: EquipmentPlan } {
   const size = PLATOON_SIZE
+  const shortlist = [...proposals]
   const preferred = new Set(seed.plan.assignments)
-  const choices = players.map(player => SETUP_ROLES.flatMap((role, roleIndex) => (player.options[role] ?? [])
-    .filter(option => option.assignment.vehicleId)
-    .map(option => ({ ...option, id: -1, roleIndex, futureAffinity: 0 } satisfies EquipmentOption)))
+  const proposed = new Set(shortlist.flatMap(({ plan }) => plan.assignments))
+  const choices = players.map(player => SETUP_ROLES.flatMap((role, roleIndex) => {
+    const available = (player.options[role] ?? []).filter(option => option.assignment.vehicleId)
+    if (!available.length) return []
+    // Both endpoints of the bounded equipment bonus can differ by at most twice maxDelta.
+    // Keep every proposal so the search and its polishing steps can reproduce that plan.
+    const ranked = available.sort((a, b) => b.score - a.score)
+    const floor = ranked[0]!.score - 2 * maxDelta - SETUP_NEAR_TIE_SCORE_GAP
+    const confirmed = ranked[0]!.assignment.confirmed
+    return ranked.filter((option, index) => proposed.has(option.assignment)
+      || (option.score >= floor && (confirmed || index < MAX_HISTORICAL_SEARCH_STARTERS)))
+      .map(option => ({ ...option, id: -1, roleIndex, futureAffinity: 0 } satisfies EquipmentOption))
+  })
     .sort((a, b) => Number(preferred.has(b.assignment)) - Number(preferred.has(a.assignment)) || b.score - a.score))
     .sort((a, b) => a.length - b.length)
   if (choices.every(options => options.length === 1)) return { best: seed }
@@ -797,7 +837,6 @@ function searchEquipmentPlans(seed: EquipmentPlan, proposals: Iterable<Equipment
   for (const [id, option] of options.entries()) option.id = id
   const width = options.length
   const wide = width >= 96 && choices.filter(available => available.length >= 8).length >= 4
-  const shortlist = [...proposals]
   const edges = new Float64Array(width * width)
   for (let depth = 0; depth < size; depth++) {
     for (const first of choices[depth]!) {
@@ -949,20 +988,20 @@ function searchEquipmentPlans(seed: EquipmentPlan, proposals: Iterable<Equipment
     return best
   }
 
-  const search = (reference: number, budget: number, initial?: EquipmentPlan, differentFrom?: EquipmentPlan): EquipmentPlan | undefined => {
-    const evaluate = (base: number, affinity: number) => base + boundedEquipmentDelta(affinity - reference, maxDelta)
+  const search = (budget: number, initial?: EquipmentPlan, differentFrom?: EquipmentPlan): EquipmentPlan | undefined => {
     const gear = differentFrom && new Map(differentFrom.plan.assignments.map(seat => [seat.key, seat.vehicleId]))
-    const minScore = differentFrom ? differentFrom.base - SETUP_NEAR_TIE_SCORE_GAP : -Infinity
+    const minScore = differentFrom ? anchorScore(differentFrom.base, differentFrom.affinity) - SETUP_NEAR_TIE_SCORE_GAP : -Infinity
     const differentGear = (seat: SetupAssignment) => gear !== undefined && gear.get(seat.key) !== seat.vehicleId
     const comparable = (base: number, affinity: number) => !differentFrom
-      || Math.abs(base - differentFrom.base + boundedEquipmentDelta(affinity - reference, maxDelta)) <= SETUP_NEAR_TIE_SCORE_GAP
+      || (anchorScore(base, affinity) >= minScore - 1e-9
+        && Math.abs(base - differentFrom.base + boundedEquipmentDelta(affinity - differentFrom.affinity, maxDelta)) <= SETUP_NEAR_TIE_SCORE_GAP)
     let best = initial
-    let score = initial ? evaluate(initial.base, initial.affinity) : -Infinity
+    let score = initial ? anchorScore(initial.base, initial.affinity) : -Infinity
     let divided = false
     let limited = false
     if (gear) {
       for (const proposal of shortlist) {
-        const value = evaluate(proposal.base, proposal.affinity)
+        const value = anchorScore(proposal.base, proposal.affinity)
         if (value > score + 1e-9 && comparable(proposal.base, proposal.affinity) && proposal.plan.assignments.some(differentGear)) {
           best = proposal
           score = value
@@ -988,7 +1027,7 @@ function searchEquipmentPlans(seed: EquipmentPlan, proposals: Iterable<Equipment
         const affinityNext = affinity + prefix[option.id]!
         const changed = changedGear || differentGear(option.assignment)
         if (depth + 1 === size) {
-          const total = evaluate(baseUpper, affinityNext)
+          const total = anchorScore(baseUpper, affinityNext)
           if (total > score + 1e-9 && (!gear || changed) && comparable(baseUpper, affinityNext)) {
             if (!gear && best) shortlist.push(best)
             score = total
@@ -1015,7 +1054,7 @@ function searchEquipmentPlans(seed: EquipmentPlan, proposals: Iterable<Equipment
           combinedUpper += bestCombined
         }
         // The lower clamp can raise the joint score to base - maxDelta.
-        const upper = Math.min(evaluate(baseUpper, affinityUpper), Math.max(baseUpper - maxDelta, combinedUpper - reference))
+        const upper = Math.min(anchorScore(baseUpper, affinityUpper), Math.max(baseUpper - maxDelta, combinedUpper - anchor))
         if (upper >= minScore - 1e-9 && upper > score + 1e-9) branches.push({ option, next, affinity: affinityNext, upper })
       }
       branches.sort((a, b) => b.upper - a.upper)
@@ -1052,17 +1091,17 @@ function searchEquipmentPlans(seed: EquipmentPlan, proposals: Iterable<Equipment
   const incumbent = polish(seed)
   const diverseSeed = wide ? seedWideSearch(incumbent) : incumbent
   const primarySeed = diverseSeed !== incumbent ? polish(diverseSeed) : incumbent
-  const best = search(anchor, wide ? WIDE_EQUIPMENT_SEARCH_NODES : MAX_EQUIPMENT_SEARCH_NODES, primarySeed)!
+  const best = search(wide ? WIDE_EQUIPMENT_SEARCH_NODES : MAX_EQUIPMENT_SEARCH_NODES, primarySeed)!
   const alternate = best.plan.assignments.every(seat => seat.confirmed)
-    ? search(best.affinity, wide ? WIDE_EQUIPMENT_ALTERNATE_NODES : MAX_EQUIPMENT_ALTERNATE_NODES, undefined, best) : undefined
+    ? search(wide ? WIDE_EQUIPMENT_ALTERNATE_NODES : MAX_EQUIPMENT_ALTERNATE_NODES, undefined, best) : undefined
   return { best, ...(alternate ? { alternate } : {}) }
 }
 
-function withVehicleAlternatives(result: ScoredSetup, players: readonly PlayerChoices[], edge?: EquipmentEdge): ScoredSetup {
+function withVehicleAlternatives(result: ScoredSetup, players: readonly PlayerChoices[], equipment?: EquipmentChange): ScoredSetup {
   const primary = result.response.recommendations[0]
   if (!primary) return result
   const byKey = new Map(players.map(player => [player.key, player]))
-  const maxDelta = edge ? result.equipment!.maxDelta : 0
+  const { edge, maxGain = 0 } = equipment ?? {}
   primary.assignments = primary.assignments.map(seat => {
     if (!seat.vehicleId || seat.locked) return seat
     const player = byKey.get(seat.key)!
@@ -1073,10 +1112,10 @@ function withVehicleAlternatives(result: ScoredSetup, players: readonly PlayerCh
     for (const { assignment, score } of player.comparison?.[seat.role] ?? []) {
       if (assignment.vehicleId === seat.vehicleId) continue
       const base = score - selected.score
-      if (alternatives.length === 2 && base + maxDelta <= alternatives[1]!.scoreDifference) break
+      if (alternatives.length === 2 && base + maxGain <= alternatives[1]!.scoreDifference) break
       const affinity = edge ? others.reduce((sum, other) => sum + edge(assignment, other), 0) : 0
       alternatives.push({ vehicle: assignment.vehicle!, vehicleId: assignment.vehicleId!,
-        scoreDifference: base + boundedEquipmentDelta(affinity - selectedAffinity, maxDelta) })
+        scoreDifference: base + (equipment?.score(affinity - selectedAffinity) ?? 0) })
       alternatives.sort((a, b) => b.scoreDifference - a.scoreDifference)
       if (alternatives.length > 2) alternatives.pop()
     }
@@ -1085,132 +1124,181 @@ function withVehicleAlternatives(result: ScoredSetup, players: readonly PlayerCh
   return result
 }
 
-/**
- * Compute actionable reserve ("hold before spawn") and role counter-swap advice for a complete
- * eight-player primary recommendation using already-scored player options.
- */
-function withCounterPlans(result: ScoredSetup, players: readonly PlayerChoices[], cap: number,
-  selectionCatalog: VehicleDict, edge?: EquipmentEdge): ScoredSetup {
+interface ScoredCounterSwap {
+  before: SetupAssignment
+  after: SetupAssignment
+  base: number
+  affinity: number
+  score: number
+}
+
+const counterMatches: Record<SetupCounterTrigger, (enemy: SetupCounterScenario) => boolean> = {
+  noEnemyAir: enemy => enemy.air === 0,
+  noEnemySpaa: enemy => enemy.spaa === 0,
+  heavyEnemySpaa: enemy => enemy.spaa >= 2,
+  heavyEnemyAir: enemy => enemy.air >= 3,
+}
+
+function counterPlanGain(shifts: readonly SetupCounterSwapOption[], base: SetupCounts, enemy: SetupCounterScenario): number {
+  let { air, spaa } = base
+  let gain = 0
+  for (const { fromRole, toRole, scoreDifference } of shifts) {
+    air += Number(toRole === 'air') - Number(fromRole === 'air')
+    spaa += Number(toRole === 'spaa') - Number(fromRole === 'spaa')
+    gain += scoreDifference
+  }
+  return gain + (enemy.adjustments[setupRoleMixKey(air, spaa)] ?? 0)
+    - (enemy.adjustments[setupRoleMixKey(base.air, base.spaa)] ?? 0)
+}
+
+/** Choose the two waiting seats across all triggers, then issue only plans those seats can perform. */
+function withCounterPlans(result: ScoredSetup, players: readonly PlayerChoices[], cap: number, equipment?: EquipmentChange,
+  scenarios?: readonly SetupCounterScenario[]): ScoredSetup {
   const primary = result.response.recommendations[0]
   if (!primary || primary.assignments.length !== PLATOON_SIZE) return result
+  const enemyOpenings = primary.assignments.every(seat => seat.vehicleId) ? scenarios : undefined
   const byKey = new Map(players.map(player => [player.key, player]))
-  const maxDelta = edge ? result.equipment!.maxDelta : 0
-  const seatSelected = new Map<number, Option>()
-  const seatAffinity = new Map<number, number>()
-  for (const seat of primary.assignments) {
-    if (!seat.vehicleId) continue
-    const player = byKey.get(seat.key)
-    const selected = player?.options[seat.role]?.find(option => option.assignment.vehicleId === seat.vehicleId)
-    if (!selected) continue
-    seatSelected.set(seat.key, selected)
-    if (edge) {
-      let sum = 0
-      for (const other of primary.assignments) if (other !== seat && other.vehicleId) sum += edge(seat, other)
-      seatAffinity.set(seat.key, sum)
-    }
+  const { edge, maxGain = 0 } = equipment ?? {}
+  const affinityOf = (seat: SetupAssignment, replaced: SetupAssignment): number => {
+    if (!edge) return 0
+    return primary.assignments.reduce((sum, other) => other === replaced ? sum : sum + edge(seat, other), 0)
   }
-  const bestSwapFor = (seat: SetupAssignment, toRole: SetupRole, minScoreDiff: number): SetupCounterSwapOption | undefined => {
-    if (!seat.vehicleId || seat.locked || toRole === seat.role) return undefined
-    const player = byKey.get(seat.key)
-    const selected = seatSelected.get(seat.key)
-    if (!player || !selected) return undefined
-    const selectedAff = seatAffinity.get(seat.key) ?? 0
-    let best: SetupCounterSwapOption | undefined
+  const swapsFor = (seat: SetupAssignment, toRole: SetupRole, limit: number): ScoredCounterSwap[] => {
+    if (!seat.vehicleId || seat.locked || toRole === seat.role) return []
+    const player = byKey.get(seat.key)!
+    const current = player.options[seat.role]!.find(option => option.assignment.vehicleId === seat.vehicleId)!
+    const originalAffinity = affinityOf(seat, seat)
+    const swaps: ScoredCounterSwap[] = []
     for (const option of player.comparison?.[toRole] ?? player.options[toRole] ?? []) {
-      const { vehicleId, vehicle, otherModeUse, confirmed, vehicleCapStarts } = option.assignment
-      if (!vehicleId || !vehicle || otherModeUse) continue
-      const br = selectionCatalog[vehicleId]?.groundRbBr
-      const brGap = br === undefined ? 0 : Math.round(10 * (cap - br))
-      if (!confirmed && br !== undefined && (brGap >= COUNTER_MAX_BR_GAP || (brGap >= LARGE_CAP_GAP && (vehicleCapStarts ?? 0) === 0))) continue
-      let affinityDelta = 0
-      if (edge) {
-        let nextAff = 0
-        for (const other of primary.assignments) if (other !== seat && other.vehicleId) nextAff += edge(option.assignment, other)
-        affinityDelta = boundedEquipmentDelta(nextAff - selectedAff, maxDelta)
-      }
-      const scoreDifference = option.score - selected.score + affinityDelta
-      if (scoreDifference < minScoreDiff) continue
-      if (!best || scoreDifference > best.scoreDifference + 1e-9
-        || (Math.abs(scoreDifference - best.scoreDifference) <= 1e-9 && vehicleId.localeCompare(best.vehicleId) < 0)) {
-        best = { key: seat.key, fromRole: seat.role, toRole, vehicleId, vehicle, scoreDifference }
+      if (!option.counterEligible) continue
+      const base = option.score - current.score
+      if (base + maxGain < limit) continue
+      const affinity = affinityOf(option.assignment, seat) - originalAffinity
+      const score = base + (equipment?.score(affinity) ?? 0)
+      // A marginal second swap can become viable once the first reserve changes equipment.
+      swaps.push({ before: seat, after: option.assignment, base, affinity, score })
+    }
+    return swaps.sort((a, b) => b.score - a.score || a.after.vehicleId!.localeCompare(b.after.vehicleId!))
+  }
+
+  const triggers: { trigger: SetupCounterTrigger; swaps: Map<number, ScoredCounterSwap[]>; limit: number }[] = []
+  const offer = (trigger: SetupCounterTrigger, seats: readonly SetupAssignment[], toRole: SetupRole, limit = 2) => {
+    const swaps = new Map<number, ScoredCounterSwap[]>()
+    for (const seat of seats) {
+      const options = swapsFor(seat, toRole, COUNTER_SWAP_COST_LIMIT[trigger])
+      if (options.length) swaps.set(seat.key, options)
+    }
+    if (swaps.size) triggers.push({ trigger, swaps, limit })
+  }
+
+  const { air } = primary.setup
+  const { assignments } = primary
+  const airDefence = assignments.filter(seat => seat.role === 'spaa' && seat.vehicleId)
+  const spaa = airDefence.length
+  offer('noEnemyAir', airDefence, 'tank')
+  // Leave one equipped SPAA against an enemy that can still bring aircraft.
+  if (air < MAX_SETUP_AIR) {
+    offer('noEnemySpaa', assignments.filter(seat => seat.role !== 'spaa' || spaa > 1), 'air', Math.min(2, MAX_SETUP_AIR - air))
+  }
+  if (cap >= COUNTER_SAM_MIN_BR) offer('heavyEnemySpaa', assignments.filter(seat => seat.role === 'air'), 'tank')
+  if (cap >= COUNTER_SPAA_MIN_BR && spaa === 0) offer('heavyEnemyAir', assignments, 'spaa', 1)
+  if (!triggers.length) return result
+  const byTrigger = new Map(triggers.map(({ trigger }) => [trigger, enemyOpenings?.filter(counterMatches[trigger])]))
+  const conditionalGain = (trigger: SetupCounterTrigger, swaps: readonly SetupCounterSwapOption[]) =>
+    (byTrigger.get(trigger) ?? []).reduce((sum, enemy) => sum + enemy.weight * counterPlanGain(swaps, primary.setup, enemy), 0)
+
+  const jointScore = (a: ScoredCounterSwap, b: ScoredCounterSwap): number => {
+    // Each single swap was scored against the original team. Replace the shared edge exactly once.
+    const shared = edge ? edge(a.after, b.after) + edge(a.before, b.before) - edge(a.before, b.after) - edge(a.after, b.before) : 0
+    return a.base + b.base + (equipment?.score(a.affinity + b.affinity + shared) ?? 0)
+  }
+  const responseSwap = ({ before, after }: ScoredCounterSwap, scoreDifference: number): SetupCounterSwapOption => ({
+    key: before.key, fromRole: before.role, toRole: after.role, vehicleId: after.vehicleId!, vehicle: after.vehicle!, scoreDifference,
+  })
+  const bestPair = (first: readonly ScoredCounterSwap[], second: readonly ScoredCounterSwap[], limit: number): SetupCounterSwapOption[] | undefined => {
+    if (!edge) {
+      const a = first[0]!
+      const b = second[0]!
+      return [responseSwap(a, a.score), responseSwap(b, b.score)]
+    }
+    let best: SetupCounterSwapOption[] | undefined
+    let score = first[0]!.score + limit
+    // Both seats can change equipment at once. A weaker single swap may have the better shared edge.
+    const otherChoices = second.slice(0, MAX_HISTORICAL_SEARCH_STARTERS)
+    for (const a of first.slice(0, MAX_HISTORICAL_SEARCH_STARTERS)) {
+      for (const b of otherChoices) {
+        if (Math.max(a.score, b.score) < limit) continue
+        if (a.base + b.base + maxGain < score) continue
+        const total = jointScore(a, b)
+        const [lead, follow] = a.score >= b.score ? [a, b] as const : [b, a] as const
+        if (total < score || total - lead.score < limit || (best && total <= score + 1e-9)) continue
+        score = total
+        best = [responseSwap(lead, lead.score), responseSwap(follow, total - lead.score)]
       }
     }
     return best
   }
-
-  const counterPlans: SetupCounterPlan[] = []
-  const bySwapScore = (a: SetupCounterSwapOption, b: SetupCounterSwapOption) => b.scoreDifference - a.scoreDifference || a.key - b.key
-  const equippedSpaa = primary.assignments.filter(seat => seat.role === 'spaa' && seat.vehicleId)
-
-  // Against an all-ground opening, use tanks. The enemy may still have air defense.
-  const tankSwaps = equippedSpaa.map(seat => bestSwapFor(seat, 'tank', COUNTER_SWAP_COST_LIMIT.noEnemyAir))
-    .filter(swap => swap !== undefined).sort(bySwapScore).slice(0, 2)
-  if (tankSwaps.length) counterPlans.push({ trigger: 'noEnemyAir', swaps: tankSwaps })
-
-  // An enemy without SPAA can still field aircraft. Keep one of our SPAA if available.
-  if (primary.setup.air < MAX_SETUP_AIR) {
-    const limit = Math.min(2, MAX_SETUP_AIR - primary.setup.air)
-    let spareSpaa = Math.max(0, equippedSpaa.length - 1)
-    const candidates = primary.assignments
-      .filter(seat => seat.role === 'tank' || seat.role === 'drone' || (seat.role === 'spaa' && spareSpaa > 0))
-      .map(seat => bestSwapFor(seat, 'air', COUNTER_SWAP_COST_LIMIT.noEnemySpaa))
-      .filter(swap => swap !== undefined).sort(bySwapScore)
-    const swaps: SetupCounterSwapOption[] = []
-    for (const swap of candidates) {
-      if (swap.fromRole === 'spaa') {
-        if (spareSpaa === 0) continue
-        spareSpaa--
+  const buildFor = (keys: readonly number[]) => {
+    const plans: SetupCounterPlan[] = []
+    let coverage = 0
+    let scoreHeadroom = 0
+    for (const { trigger, swaps, limit } of triggers) {
+      const minimum = COUNTER_SWAP_COST_LIMIT[trigger]
+      const available = keys.flatMap(key => {
+        const options = swaps.get(key)
+        return options ? [options] : []
+      }).sort((a, b) => b[0]!.score - a[0]!.score || a[0]!.before.key - b[0]!.before.key)
+      const [first, second] = available
+      if (!first) continue
+      const lead = first[0]!
+      if (lead.score < minimum) continue
+      let planned = [responseSwap(lead, lead.score)]
+      const choose = (proposal: SetupCounterSwapOption[]) => {
+        if (!enemyOpenings || conditionalGain(trigger, proposal) > conditionalGain(trigger, planned)) planned = proposal
       }
-      swaps.push(swap)
-      if (swaps.length === limit) break
+      if (second && enemyOpenings && second[0]!.score >= minimum) choose([responseSwap(second[0]!, second[0]!.score)])
+      if (second && limit === 2 && (trigger !== 'noEnemySpaa' || spaa !== 2
+        || lead.before.role !== 'spaa' || second[0]!.before.role !== 'spaa')) {
+        const pair = bestPair(first, second, minimum)
+        if (pair) choose(pair)
+      }
+      if (enemyOpenings && conditionalGain(trigger, planned) <= 1e-9) continue
+      const priority = COUNTER_TRIGGER_PRIORITY[trigger]
+      coverage += priority
+      scoreHeadroom += priority * planned.reduce((sum, swap) => sum + swap.scoreDifference - COUNTER_SWAP_COST_LIMIT[trigger], 0)
+      plans.push({ trigger, swaps: planned })
     }
-    if (swaps.length) counterPlans.push({ trigger: 'noEnemySpaa', swaps })
+    // Several triggers can match one enemy opening. Only the strongest response can be used.
+    const reactiveGain = enemyOpenings?.reduce((total, enemy) => {
+      const best = plans.reduce((gain, plan) => counterMatches[plan.trigger](enemy)
+        ? Math.max(gain, counterPlanGain(plan.swaps, primary.setup, enemy)) : gain, 0)
+      return total + enemy.weight * best
+    }, 0) ?? 0
+    return { keys, plans, coverage, scoreHeadroom, reactiveGain }
   }
 
-  // 3. Enemy has 2+ SAM/SPAA at SAM BRs (>= 10.7) -> flex air into tanks (+4.9..+11.3 pp swing).
-  if (cap >= COUNTER_SAM_MIN_BR && primary.setup.air >= 1) {
-    const swaps = primary.assignments
-      .filter(seat => seat.role === 'air')
-      .map(seat => bestSwapFor(seat, 'tank', COUNTER_SWAP_COST_LIMIT.heavyEnemySpaa))
-      .filter(swap => swap !== undefined).sort(bySwapScore).slice(0, 2)
-    if (swaps.length) counterPlans.push({ trigger: 'heavyEnemySpaa', swaps })
-  }
-
-  // 4. Enemy has 3-4 air at radar/SAM BRs (>= 7.0) when our setup has 0 SPAA -> bring 1 SPAA.
-  if (cap >= COUNTER_SPAA_MIN_BR && equippedSpaa.length === 0) {
-    const swaps = primary.assignments
-      .filter(seat => seat.role !== 'spaa')
-      .map(seat => bestSwapFor(seat, 'spaa', COUNTER_SWAP_COST_LIMIT.heavyEnemyAir))
-      .filter(swap => swap !== undefined).sort(bySwapScore).slice(0, 1)
-    if (swaps.length) counterPlans.push({ trigger: 'heavyEnemyAir', swaps })
-  }
-
-  if (!counterPlans.length) return result
-  const flex = new Map<number, { triggers: number; priority: number; primaryHits: number; bestScore: number }>()
-  for (const plan of counterPlans) {
-    const weight = COUNTER_TRIGGER_PRIORITY[plan.trigger]
-    for (const [index, swap] of plan.swaps.entries()) {
-      const entry = flex.get(swap.key) ?? { triggers: 0, priority: 0, primaryHits: 0, bestScore: -Infinity }
-      entry.triggers++
-      entry.priority += weight
-      if (index === 0) entry.primaryHits++
-      if (swap.scoreDifference > entry.bestScore) entry.bestScore = swap.scoreDifference
-      flex.set(swap.key, entry)
+  const flex = [...new Set(triggers.flatMap(({ swaps }) => [...swaps.keys()]))].sort((a, b) => a - b)
+  let best = buildFor([flex[0]!])
+  for (const [index, first] of flex.entries()) {
+    for (const keys of [[first], ...flex.slice(index + 1).map(second => [first, second])]) {
+      const candidate = buildFor(keys)
+      const comparison = enemyOpenings
+        ? candidate.reactiveGain - best.reactiveGain || best.keys.length - keys.length
+        : candidate.coverage - best.coverage || candidate.scoreHeadroom - best.scoreHeadroom || best.keys.length - keys.length
+      if (comparison > 0) best = candidate
     }
   }
-  const reserveKeys = [...flex.entries()]
-    .sort((a, b) => b[1].triggers - a[1].triggers || b[1].primaryHits - a[1].primaryHits
-      || b[1].priority - a[1].priority || b[1].bestScore - a[1].bestScore || a[0] - b[0])
-    .slice(0, 2)
-    .map(([key]) => key)
-  primary.reserveKeys = reserveKeys
-  primary.counterPlans = counterPlans
+  if (best.plans.length) {
+    const used = new Set(best.plans.flatMap(plan => plan.swaps.map(swap => swap.key)))
+    primary.reserveKeys = best.keys.filter(key => used.has(key))
+    primary.counterPlans = best.plans
+  }
   return result
 }
 
 function rankFixedEquipment(result: ScoredSetup, players: readonly PlayerChoices[], { pairScore, maxDelta }: SetupEquipmentScoring,
   solve: (choices: readonly PlayerChoices[]) => ScoredSetup, roleScore: (setup: SetupCounts) => number, states: readonly State[],
-  compareVehicles: boolean, selectionCatalog: VehicleDict, cap: number): ScoredSetup {
+  compareVehicles: boolean, selectionCatalog: VehicleDict, cap: number, scenarios?: readonly SetupCounterScenario[]): ScoredSetup {
   const byKey = new Map(players.map(player => [player.key, player]))
   const seats = new Map<SetupAssignment, SetupEquipmentSeat>()
   const seatOf = (assignment: SetupAssignment): SetupEquipmentSeat => {
@@ -1286,8 +1374,12 @@ function rankFixedEquipment(result: ScoredSetup, players: readonly PlayerChoices
   recommendations.push(...result.response.recommendations.filter(plan => !listed.has(setupAssignmentKey(plan))))
   const optimized: ScoredSetup = { score: best.base, equipment: { affinity: best.affinity, maxDelta },
     response: { ...result.response, recommendations: recommendations.slice(0, 3) } }
-  const withAlts = compareVehicles ? withVehicleAlternatives(optimized, players, edge) : optimized
-  return withCounterPlans(withAlts, players, cap, selectionCatalog, edge)
+  const relative = best.affinity - anchor!
+  const bonus = boundedEquipmentDelta(relative, maxDelta)
+  const change: EquipmentChange = { edge, maxGain: maxDelta - bonus,
+    score: affinityChange => boundedEquipmentDelta(relative + affinityChange, maxDelta) - bonus }
+  const withAlts = compareVehicles ? withVehicleAlternatives(optimized, players, change) : optimized
+  return withCounterPlans(withAlts, players, cap, change, scenarios)
 }
 
 /** Build player options once for all of the eligible pools in a voice pass. */
@@ -1316,9 +1408,10 @@ export function prepareSquadronSetups(context: SetupContext): (group?: SetupGrou
   const limits = setup ?? { air: MAX_SETUP_AIR, spaa: PLATOON_SIZE, drone: Math.max(lockedDrones, Number(droneAvailable)), tank: PLATOON_SIZE }
   const states = setupStates(limits)
   const options: PlayerChoices[] = players.map(({ player, rows }) => {
-    const comparison: PlayerOptions | undefined = context.vehicleAlternatives ? {} : undefined
+    const comparison: PlayerOptions | undefined = context.vehicleAlternatives || (players.length >= PLATOON_SIZE && !player.locked)
+      ? {} : undefined
     return {
-      key: player.key, accountId: player.accountId, required: player.required,
+      key: player.key, accountId: player.accountId, required: player.required, restricted: player.confirmedVehicles !== undefined,
       ...(player.locked ? { locked: player.locked } : {}),
       ...(comparison ? { comparison } : {}),
       options: playerOptions(player, rows, stages, context.vehicles, selectionCatalog, usable, cap, setup !== undefined, context.vehiclePrior,
@@ -1344,7 +1437,7 @@ export function prepareSquadronSetups(context: SetupContext): (group?: SetupGrou
       if (score) return rankFixedEquipment(result, sameEight, score, rank, counts => {
         const mix = setupRoleMixKey(counts.air, counts.spaa)
         return (neuralModel?.roleMix?.[mix] ?? 0) + (context.contextRoleMix?.[mix] ?? 0)
-      }, states, compareVehicles, selectionCatalog, cap)
+        }, states, compareVehicles, selectionCatalog, cap, context.counterScenarios)
     }
     if (best.assignments.every(assignment => assignment.confirmed)) {
       // Re-solve with each flexible seat's vehicle excluded to find an equipment change among the same eight.
@@ -1359,7 +1452,7 @@ export function prepareSquadronSetups(context: SetupContext): (group?: SetupGrou
       }
     }
     const withAlts = compareVehicles ? withVehicleAlternatives(result, distinct) : result
-    return withCounterPlans(withAlts, sameEight, cap, selectionCatalog)
+    return withCounterPlans(withAlts, sameEight, cap, undefined, context.counterScenarios)
   }
 }
 

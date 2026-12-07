@@ -354,7 +354,10 @@ function battlesTableDdl(name: string): string {
       -- при перерисовке из БД, когда самого реплея уже нет)
       mission_settings TEXT,
       ingested_at  INTEGER NOT NULL DEFAULT (unixepoch()),
-      scene_revision TEXT NOT NULL DEFAULT '0'
+      scene_revision TEXT NOT NULL DEFAULT '0',
+      setup_ingested_at INTEGER,
+        events_updated_at INTEGER,
+        player_facts_updated_at INTEGER
     ) WITHOUT ROWID;
   `
 }
@@ -403,10 +406,127 @@ const GUILD_CHANNELS_DDL = `
       guild_id   TEXT    NOT NULL,
       created_at INTEGER NOT NULL DEFAULT (unixepoch()),
       PRIMARY KEY (kind, channel_id, clan),
-      CHECK (kind IN ('battles', 'scout', 'voice')),
+      CHECK (kind IN ('battles', 'scout', 'voice', 'news')),
       CHECK (guild_id <> '' AND channel_id <> ''),
       CHECK (kind = 'battles' OR clan = '')
     ) WITHOUT ROWID;
+`
+
+/**
+ * Squadron creation and rename audit log from CHAR `cln_clan_get_log`, keyed by
+ * immutable `clan_id`, plus an index on `clans.clan_id` for O(log n) lookup.
+ */
+const CLAN_LOG_EVENTS_DDL = `
+    CREATE TABLE IF NOT EXISTS clan_log_events (
+      clan_id    INTEGER NOT NULL,
+      event_time INTEGER NOT NULL,
+      event_type TEXT    NOT NULL,
+      tag        TEXT    NOT NULL DEFAULT '',
+      name       TEXT    NOT NULL DEFAULT '',
+      actor_uid  TEXT,
+      actor_nick TEXT,
+      PRIMARY KEY (clan_id, event_time, event_type, tag, name),
+      CHECK (clan_id > 0 AND event_time > 0 AND event_type <> '')
+    ) WITHOUT ROWID;
+
+    CREATE INDEX IF NOT EXISTS idx_clan_log_events_time
+      ON clan_log_events (clan_id, event_time DESC);
+`
+
+/**
+ * Foreign-account hangar/crew/modification snapshots from CHAR `ano_get_bin`:
+ * owned/crewed vehicles, crew levels/qualifications, unlocked modifications
+ * (e.g. Scout UAV), and custom weapon presets.
+ */
+const PLAYER_HANGAR_SNAPSHOTS_DDL = `
+    CREATE TABLE IF NOT EXISTS player_hangar_snapshots (
+      wt_user_id    TEXT    PRIMARY KEY,
+      fetched_at    INTEGER NOT NULL,
+      clan_id       INTEGER,
+      clan_tag      TEXT,
+      clan_name     TEXT,
+      registered_at INTEGER,
+      hangar_json   TEXT    NOT NULL,
+      CHECK (wt_user_id <> '' AND fetched_at > 0),
+      CHECK (json_valid(hangar_json))
+    ) WITHOUT ROWID;
+`
+
+/**
+ * Observed War Thunder production and dev client version boundaries from
+ * anonymous `get_game_version`, optionally annotated with CHAR config diffs.
+ */
+const GAME_VERSION_HISTORY_DDL = `
+    CREATE TABLE IF NOT EXISTS game_version_history (
+      channel        TEXT    NOT NULL,
+      version        TEXT    NOT NULL,
+      first_seen_at  INTEGER NOT NULL,
+      last_seen_at   INTEGER NOT NULL,
+      config_version INTEGER,
+      diff_json      TEXT,
+      PRIMARY KEY (channel, version),
+      CHECK (channel IN ('production', 'dev') AND version <> '' AND first_seen_at > 0 AND last_seen_at >= first_seen_at),
+      CHECK (diff_json IS NULL OR json_valid(diff_json))
+    ) WITHOUT ROWID;
+
+    CREATE INDEX IF NOT EXISTS idx_game_version_history_channel_time
+      ON game_version_history (channel, first_seen_at DESC);
+`
+
+/**
+ * Anonymous TSS (tss.warthunder.com) tournaments and discovered tournament
+ * battle replays (kept separate from squadron-battle `battles` tables).
+ */
+const TSS_TOURNAMENTS_DDL = `
+    CREATE TABLE IF NOT EXISTS tss_tournaments (
+      tournament_id   TEXT    PRIMARY KEY,
+      name            TEXT    NOT NULL,
+      type            TEXT    NOT NULL,
+      game_mode       TEXT    NOT NULL,
+      statistic_group TEXT    NOT NULL,
+      team_size       INTEGER NOT NULL DEFAULT 0,
+      status          TEXT    NOT NULL,
+      starts_at       INTEGER,
+      ends_at         INTEGER,
+      prize_pool      TEXT,
+      details_json    TEXT,
+      teams_json      TEXT,
+      standings_json  TEXT,
+      schedule_json   TEXT,
+      updated_at      INTEGER NOT NULL,
+      CHECK (tournament_id <> '' AND name <> '' AND updated_at > 0),
+      CHECK (details_json IS NULL OR json_valid(details_json)),
+      CHECK (teams_json IS NULL OR json_valid(teams_json)),
+      CHECK (standings_json IS NULL OR json_valid(standings_json)),
+      CHECK (schedule_json IS NULL OR json_valid(schedule_json))
+    ) WITHOUT ROWID;
+
+    CREATE TABLE IF NOT EXISTS tss_battles (
+      session_id    TEXT    PRIMARY KEY,
+      tournament_id TEXT    NOT NULL REFERENCES tss_tournaments(tournament_id) ON DELETE CASCADE,
+      match_id      TEXT    NOT NULL,
+      bracket_type  TEXT    NOT NULL DEFAULT '',
+      battle_name   TEXT    NOT NULL DEFAULT '',
+      team_a        TEXT    NOT NULL DEFAULT '',
+      team_b        TEXT    NOT NULL DEFAULT '',
+      winner        TEXT,
+      status_replay TEXT,
+      cdn_url       TEXT    NOT NULL,
+      parsed_json   TEXT,
+      ingest_status TEXT    NOT NULL DEFAULT 'pending',
+      ingest_error  TEXT,
+      discovered_at INTEGER NOT NULL,
+      updated_at    INTEGER NOT NULL,
+      CHECK (session_id <> '' AND tournament_id <> '' AND cdn_url <> ''),
+      CHECK (ingest_status IN ('pending', 'done', 'error', 'expired')),
+      CHECK (parsed_json IS NULL OR json_valid(parsed_json))
+    ) WITHOUT ROWID;
+
+    CREATE INDEX IF NOT EXISTS idx_tss_battles_tournament
+      ON tss_battles (tournament_id, discovered_at DESC);
+
+    CREATE INDEX IF NOT EXISTS idx_tss_battles_pending
+      ON tss_battles (ingest_status, discovered_at DESC);
 `
 
 /**
@@ -1175,6 +1295,48 @@ const DB_MIGRATIONS: readonly DbMigration[] = [
       database.exec(SETUP_DECISIONS_DDL)
     },
   },
+  {
+    version: 34,
+    apply(database) {
+      addColumnIfMissing(database, 'battles', 'setup_ingested_at', 'INTEGER')
+      addColumnIfMissing(database, 'battles', 'events_updated_at', 'INTEGER')
+    },
+  },
+    {
+      version: 35,
+      apply(database) {
+        addColumnIfMissing(database, 'battles', 'player_facts_updated_at', 'INTEGER')
+      },
+    },
+    {
+      version: 36,
+      apply(database) {
+        // Rebuild guild_channels to allow kind = 'news' alongside battles/scout/voice.
+        database.exec(`
+          CREATE TABLE guild_channels_v36 (
+            kind       TEXT    NOT NULL,
+            channel_id TEXT    NOT NULL,
+            clan       TEXT    NOT NULL DEFAULT '',
+            guild_id   TEXT    NOT NULL,
+            created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+            PRIMARY KEY (kind, channel_id, clan),
+            CHECK (kind IN ('battles', 'scout', 'voice', 'news')),
+            CHECK (guild_id <> '' AND channel_id <> ''),
+            CHECK (kind = 'battles' OR clan = '')
+          ) WITHOUT ROWID;
+          INSERT INTO guild_channels_v36 (kind, channel_id, clan, guild_id, created_at)
+            SELECT kind, channel_id, clan, guild_id, created_at FROM guild_channels;
+          DROP TABLE guild_channels;
+          ALTER TABLE guild_channels_v36 RENAME TO guild_channels;
+          CREATE INDEX IF NOT EXISTS idx_clans_clan_id
+            ON clans (clan_id) WHERE clan_id IS NOT NULL;
+          ${CLAN_LOG_EVENTS_DDL}
+          ${PLAYER_HANGAR_SNAPSHOTS_DDL}
+          ${GAME_VERSION_HISTORY_DDL}
+          ${TSS_TOURNAMENTS_DDL}
+        `)
+      },
+    },
 ]
 
 export const DB_SCHEMA_VERSION = validateMigrations(DB_MIGRATIONS)
@@ -1709,6 +1871,10 @@ ${PLAYER_EXTERNAL_COUNTRIES_DDL}
       message_id TEXT,
       updated_at INTEGER NOT NULL DEFAULT (unixepoch())
     );
+    ${CLAN_LOG_EVENTS_DDL}
+    ${PLAYER_HANGAR_SNAPSHOTS_DDL}
+    ${GAME_VERSION_HISTORY_DDL}
+    ${TSS_TOURNAMENTS_DDL}
   `)
 
   runDbMigrations(db, DB_MIGRATIONS)
@@ -2801,7 +2967,7 @@ export function disablePlayerStatBoard(guildId: string): boolean {
 
 // ---------- Per-server channels (guild_channels) ----------
 
-export type GuildChannelKind = 'battles' | 'scout' | 'voice'
+export type GuildChannelKind = 'battles' | 'scout' | 'voice' | 'news'
 
 export interface GuildChannel {
   kind: GuildChannelKind
@@ -3129,8 +3295,11 @@ export function saveClanLeaderboard(
       updated_at = unixepoch()
   `)
   const upsertName = database.prepare(`
-    INSERT INTO clans (tag, name) VALUES (?, ?)
-    ON CONFLICT (tag) DO UPDATE SET name = excluded.name, updated_at = unixepoch()
+    INSERT INTO clans (tag, name, clan_id) VALUES (?, ?, ?)
+    ON CONFLICT (tag) DO UPDATE SET
+      name = excluded.name,
+      clan_id = COALESCE(excluded.clan_id, clans.clan_id),
+      updated_at = unixepoch()
   `)
   const lastPoint = database.prepare(`
     SELECT rating, battles, wins, air_kills, ground_kills, deaths FROM clan_rating_history
@@ -3161,7 +3330,7 @@ export function saveClanLeaderboard(
   try {
     for (const entry of entries) {
       if (entry.rating === null) {
-        upsertName.run(entry.tag, entry.name)
+        upsertName.run(entry.tag, entry.name, entry.clanId ?? null)
         continue
       }
       const point = [
@@ -5332,6 +5501,11 @@ export function getBattleClanTags(sessionId: string): string[] {
  * поэтому переразбор боя идемпотентен.
  */
 function saveBattleRows(database: DatabaseSync, b: BattleInput): void {
+    const previousSetup = database.prepare(`
+      SELECT COALESCE(b.setup_ingested_at, b.ingested_at) AS ingestedAt, ${platoonNeuralRoster('main', 'b')} AS roster
+      FROM battles b WHERE b.session_id = ? AND b.start_time = ? AND b.duration_sec = ? AND b.duration_sec > 0
+        AND b.team_won = ? AND b.game_version IS ?
+    `).get(b.sessionId, b.startTime, b.durationSec, b.teamWon, b.gameVersion) as { ingestedAt: number; roster: string } | undefined
     database
       .prepare(`
         INSERT INTO battles (
@@ -5359,7 +5533,10 @@ function saveBattleRows(database: DatabaseSync, b: BattleInput): void {
           chat_count = excluded.chat_count,
           mission_settings = excluded.mission_settings,
           ingested_at = unixepoch(),
-          scene_revision = excluded.scene_revision
+          scene_revision = excluded.scene_revision,
+          setup_ingested_at = NULL,
+          events_updated_at = NULL,
+          player_facts_updated_at = NULL
       `)
       .run(
         b.sessionId, b.sessionHex, b.missionName, b.level, b.gameMode, b.battleType,
@@ -5397,6 +5574,13 @@ function saveBattleRows(database: DatabaseSync, b: BattleInput): void {
         p.playedVehicles == null ? null : JSON.stringify(p.playedVehicles), p.botUserId ?? null, p.slotNick ?? null,
         p.fakeName ?? null,
       )
+    }
+    if (previousSetup) {
+      // Reusing a scoreboard timestamp requires the exact same inputs. Trajectories keep their own revision time.
+      database.prepare(`
+        UPDATE battles AS b SET setup_ingested_at = ?
+        WHERE b.session_id = ? AND b.ingested_at > ? AND ${platoonNeuralRoster('main', 'b')} = ?
+      `).run(previousSetup.ingestedAt, b.sessionId, previousSetup.ingestedAt, previousSetup.roster)
     }
 
     insertBattleKillRows(database, b.sessionId, b.kills)
@@ -5458,7 +5642,8 @@ export function replaceRepairedBattleEvents(
   database
     .prepare(`
       UPDATE battles
-      SET kill_count = ?, chat_count = ?, air_unit_count = ?, scene_revision = lower(hex(randomblob(12)))
+      SET kill_count = ?, chat_count = ?, air_unit_count = ?, scene_revision = lower(hex(randomblob(12))),
+          events_updated_at = unixepoch()
       WHERE session_id = ?
     `)
     .run(input.kills.length, input.chat.length, input.airUnitCount, input.sessionId)
@@ -5523,6 +5708,8 @@ export function updateBattlePlayerFacts(
     .prepare('SELECT 1 FROM battle_events WHERE session_id = ? AND events_blob = ?')
     .get(input.sessionId, input.eventsBlob)
   if (current === undefined) return null
+  const setupRoster = platoonEquipmentRosterReader(database)
+  const before = setupRoster(input.sessionId)
   const update = database.prepare(`
     UPDATE battle_players SET team = ?, vehicle = ?, played_vehicles = ?, bot_user_id = ?, team_kills = ?, slot_nick = ?
     WHERE session_id = ? AND user_id = ?
@@ -5536,8 +5723,14 @@ export function updateBattlePlayerFacts(
     rows += Number(update.run(...values, input.sessionId, p.userId, ...values).changes)
   }
   if (rows > 0) {
-    database.prepare('UPDATE battles SET scene_revision = lower(hex(randomblob(12))) WHERE session_id = ?')
-      .run(input.sessionId)
+    // A later spawn can change the scene while leaving every modeled scoreboard field intact.
+    const setupChanged = before !== setupRoster(input.sessionId)
+    database.prepare(`
+      UPDATE battles SET scene_revision = lower(hex(randomblob(12))),
+        setup_ingested_at = CASE WHEN ? THEN unixepoch() ELSE setup_ingested_at END,
+        player_facts_updated_at = unixepoch()
+      WHERE session_id = ?
+    `).run(Number(setupChanged), input.sessionId)
   }
   return rows
 }
@@ -6246,8 +6439,12 @@ const SITE_IN_FILLER = '\u0000'
 
 const siteInSlots = (count: number): string => Array.from({ length: count }, () => '?').join(', ')
 
-// Слот с ником coop/Bot… и настоящим userId сыграл бот (0 очков, 0 фрагов):
-// в личную статистику, поиск и определение ника игрока он не входит.
+// A coop/Bot slot can carry a human account ID even though AI drove the vehicle.
+// Exclude it from player histories, identity lookup and squadron training.
+export const SCOUT_HUMAN_SQUADRON = `((bp.team = 1 AND bp.squad_id = 4096) OR (bp.team = 2 AND bp.squad_id = 4097))
+  AND bp.user_id GLOB '[1-9]*' AND bp.user_id NOT GLOB '*[^0-9]*' AND length(bp.user_id) <= 20
+  AND bp.bot_user_id IS NULL AND bp.slot_nick IS NULL AND bp.nick NOT GLOB 'coop/*'`
+
 export const SITE_SQL = {
   searchIdentitiesByNick: `
     SELECT id, wt_user_id, canonical_nick, platform, updated_at
@@ -6443,14 +6640,15 @@ export const SITE_SQL = {
   `,
   // /scout: a squadron's player rows with their battles, newest first (src/scout/).
   scoutTeamRows: `
-    SELECT bp.session_id, bp.team, bp.user_id, bp.nick, bp.vehicle, bp.vehicles,
+    SELECT bp.session_id, bp.team, bp.user_id, bp.nick, CASE WHEN bp.played_vehicles IS NOT NULL THEN bp.vehicle END AS vehicle, bp.vehicles,
            bp.kills, bp.ground_kills, bp.deaths, b.team_won,
            b.start_time, b.duration_sec, b.ingested_at, b.game_version
     FROM battle_players bp
     JOIN battles b ON b.session_id = bp.session_id
     WHERE bp.clan_tag IN (${siteInSlots(SITE_IN_SLOTS)})
       AND b.start_time >= ? AND b.start_time < ?
-      AND bp.team > 0 AND bp.user_id NOT LIKE '-%'
+      AND b.duration_sec > 0 AND b.start_time + b.duration_sec < ? AND b.ingested_at < ?
+      AND ${SCOUT_HUMAN_SQUADRON}
     ORDER BY b.start_time DESC
     LIMIT ?
   `,
@@ -6488,7 +6686,8 @@ export const SITE_SQL = {
     FROM battle_players bp INDEXED BY idx_bp_fake_name
     JOIN battles b ON b.session_id = bp.session_id
     WHERE bp.clan_tag IN (${siteInSlots(SITE_IN_SLOTS)}) AND bp.fake_name IS NOT NULL
-      AND bp.user_id NOT LIKE '-%' AND b.start_time >= ?
+      AND b.start_time >= ? AND b.duration_sec > 0 AND b.start_time + b.duration_sec < ? AND b.ingested_at < ?
+      AND ${SCOUT_HUMAN_SQUADRON}
     GROUP BY bp.user_id
   `,
   // The anonymiser names seen (~4,200 rows on 2026-10-15): the first names the game picks from.
@@ -6502,11 +6701,11 @@ export const SITE_SQL = {
     FROM battles b
     CROSS JOIN battle_players bp ON bp.session_id = b.session_id
     WHERE b.start_time >= $from AND b.start_time < $to
-      AND b.duration_sec > 0 AND b.start_time + b.duration_sec < $to AND b.ingested_at < $to
-      AND bp.team > 0 AND bp.vehicle IS NOT NULL AND bp.user_id NOT LIKE '-%'
+      AND b.duration_sec > 0 AND b.start_time + b.duration_sec < $available AND b.ingested_at < $available
+      AND bp.vehicle IS NOT NULL AND bp.played_vehicles IS NOT NULL AND ${SCOUT_HUMAN_SQUADRON}
     GROUP BY bp.vehicle
   `,
-  // /scout by picture: StatShark battles per vehicle (total and Realistic Battles) from each player's latest successful snapshot.
+  // /scout by picture: per-vehicle battles (total and Realistic Battles) from each player's latest CHAR or StatShark snapshot.
   scoutStatSharkBattles: `
     SELECT i.wt_user_id AS user_id, s.fetched_at, v.vehicle_id,
            sum(coalesce(v.victories, 0) + coalesce(v.defeats, 0)) AS battles,
@@ -6514,7 +6713,7 @@ export const SITE_SQL = {
     FROM player_identities i
     JOIN player_external_snapshots s ON s.id = (
       SELECT s2.id FROM player_external_snapshots s2
-      WHERE s2.identity_id = i.id AND s2.source = 'statshark' AND s2.status = 'ok'
+      WHERE s2.identity_id = i.id AND s2.source IN ('char-userstat', 'statshark') AND s2.status = 'ok'
       ORDER BY s2.fetched_at DESC, s2.id DESC
       LIMIT 1
     )
@@ -6524,25 +6723,26 @@ export const SITE_SQL = {
   `,
   // /scout by picture: the recognised players' own rows, newest first.
   scoutPlayerRows: `
-    SELECT bp.session_id, bp.team, bp.user_id, bp.nick, bp.vehicle, bp.vehicles,
+    SELECT bp.session_id, bp.team, bp.user_id, bp.nick, CASE WHEN bp.played_vehicles IS NOT NULL THEN bp.vehicle END AS vehicle, bp.vehicles,
            bp.kills, bp.ground_kills, bp.deaths, b.team_won,
            b.start_time, b.duration_sec, b.ingested_at, b.game_version
     FROM battle_players bp
     JOIN battles b ON b.session_id = bp.session_id
     WHERE bp.user_id IN (${siteInSlots(SITE_ALIAS_IN_SLOTS)})
       AND b.start_time >= ? AND b.start_time < ?
-      AND b.start_time + b.duration_sec < ? AND (b.ingested_at < ? OR b.session_id = ?)
+      AND b.duration_sec > 0 AND b.start_time + b.duration_sec < ? AND (b.ingested_at < ? OR b.session_id = ?)
+      AND ${SCOUT_HUMAN_SQUADRON}
     ORDER BY b.start_time DESC
     LIMIT ?
   `,
   // /scout by picture: compact rosters of up to 16 recent sessions (previous opponent air, rematch, anchor team counts and co-play recovery).
   scoutSessionRosters: `
-    SELECT bp.session_id, bp.team, bp.user_id, COALESCE(bp.slot_nick, bp.nick) AS nick,
-           bp.clan_tag, bp.vehicle, bp.fake_name IS NOT NULL AS is_anon, b.team_won
+    SELECT bp.session_id, bp.team, bp.user_id, bp.nick,
+           bp.clan_tag, CASE WHEN bp.played_vehicles IS NOT NULL THEN bp.vehicle END AS vehicle, bp.fake_name IS NOT NULL AS is_anon, b.team_won
     FROM battle_players bp
     JOIN battles b ON b.session_id = bp.session_id
     WHERE bp.session_id IN (${siteInSlots(SITE_ALIAS_IN_SLOTS)})
-      AND bp.team IN (1, 2) AND bp.user_id NOT LIKE '-%'
+      AND ${SCOUT_HUMAN_SQUADRON}
   `,
   // Every distinct squadron tag in replays: one index seek per tag (~860 tags).
   scoutBattleTags: `
@@ -7693,6 +7893,7 @@ export function getScoutTeamRows(
   fromTs: number,
   toTs: number,
   database?: DatabaseSync,
+  availableBefore = Number.MAX_SAFE_INTEGER,
 ): ScoutTeamRow[] {
   const tags = [...new Set(rawTags.filter((tag) => tag !== ''))].slice(0, SITE_IN_SLOTS)
   if (tags.length === 0) return []
@@ -7700,7 +7901,7 @@ export function getScoutTeamRows(
     throw new RangeError('Invalid /scout period')
   }
   const statement = database ? database.prepare(SITE_SQL.scoutTeamRows) : siteStatement('scoutTeamRows')
-  const rows = statement.all(...padSiteList(tags, SITE_IN_SLOTS), fromTs, toTs, SCOUT_MAX_ROWS) as unknown as {
+  const rows = statement.all(...padSiteList(tags, SITE_IN_SLOTS), fromTs, toTs, availableBefore, availableBefore, SCOUT_MAX_ROWS) as unknown as {
     session_id: string
     team: number
     user_id: string
@@ -7727,7 +7928,7 @@ export function getScoutTeamRows(
     ...(row.game_version ? { gameVersion: row.game_version } : {}),
     durationSec: row.duration_sec,
     ingestedAt: row.ingested_at,
-    won: row.team_won > 0 ? row.team_won === row.team : null,
+    won: row.team_won === 1 || row.team_won === 2 ? row.team_won === row.team : null,
     diedNoKills: row.deaths > 0 && row.kills + row.ground_kills === 0,
     hotHand: row.kills + row.ground_kills >= 2,
     airKill: row.kills > 0,
@@ -7750,7 +7951,7 @@ export function getScoutPlayerRows(
   availableBefore = Number.MAX_SAFE_INTEGER,
   lateSessionId?: string,
 ): ScoutTeamRow[] {
-  const ids = [...new Set(userIds.filter((id) => /^-?\d{1,20}$/.test(id)))].slice(0, SITE_ALIAS_IN_SLOTS)
+  const ids = [...new Set(userIds.filter((id) => /^[1-9]\d{0,19}$/.test(id)))].slice(0, SITE_ALIAS_IN_SLOTS)
   if (ids.length === 0) return []
   if (!Number.isSafeInteger(fromTs) || !Number.isSafeInteger(toTs) || fromTs < 0 || toTs <= fromTs) {
     throw new RangeError('Invalid /scout period')
@@ -7774,7 +7975,7 @@ export function getScoutPlayerRows(
     ...(row.game_version ? { gameVersion: row.game_version } : {}),
     durationSec: row.duration_sec,
     ingestedAt: row.ingested_at,
-    won: row.team_won > 0 ? row.team_won === row.team : null,
+    won: row.team_won === 1 || row.team_won === 2 ? row.team_won === row.team : null,
     diedNoKills: row.deaths > 0 && row.kills + row.ground_kills === 0,
     hotHand: row.kills + row.ground_kills >= 2,
     airKill: row.kills > 0,
@@ -7804,13 +8005,13 @@ export function getScoutSessionRosters(
   }))
 }
 
-/** Spawns per vehicle from squadron battles started at or after fromTs and available before toTs. */
-export function getScoutCapSpawns(fromTs: number, toTs: number, database?: DatabaseSync): [string, number][] {
+/** Observed first spawns in the stage window that were available by the prediction's cutoff. */
+export function getScoutCapSpawns(fromTs: number, toTs: number, database?: DatabaseSync, availableBefore = toTs): [string, number][] {
   if (!Number.isSafeInteger(fromTs) || !Number.isSafeInteger(toTs) || fromTs < 0 || toTs <= fromTs) {
     throw new RangeError('Invalid /scout period')
   }
   const statement = database ? database.prepare(SITE_SQL.scoutCapSpawns) : siteStatement('scoutCapSpawns')
-  return (statement.all({ $from: fromTs, $to: toTs }) as { vehicle: string; spawns: number }[])
+  return (statement.all({ $from: fromTs, $to: toTs, $available: availableBefore }) as { vehicle: string; spawns: number }[])
     .map((row) => [row.vehicle, row.spawns])
 }
 
@@ -7829,11 +8030,12 @@ export function getScoutAnonymousPlayers(
   tags: readonly string[],
   fromTs: number,
   database?: DatabaseSync,
+  availableBefore = Number.MAX_SAFE_INTEGER,
 ): { userId: string; nick: string; lastSeen: number }[] {
   const list = [...new Set(tags)].slice(0, SITE_IN_SLOTS)
   if (list.length === 0) return []
   const statement = database ? database.prepare(SITE_SQL.scoutAnonymousPlayers) : siteStatement('scoutAnonymousPlayers')
-  return (statement.all(...padSiteList(list, SITE_IN_SLOTS), fromTs) as { user_id: string; nick: string; last_seen: number }[])
+  return (statement.all(...padSiteList(list, SITE_IN_SLOTS), fromTs, availableBefore, availableBefore) as { user_id: string; nick: string; last_seen: number }[])
     .map((row) => ({ userId: row.user_id, nick: row.nick, lastSeen: row.last_seen }))
 }
 
@@ -7972,7 +8174,9 @@ export interface PlatoonPlayerRow {
   killCount: number
   startTime: number
   endTime: number
+  /** For setup reads, the availability of the scoreboard and first spawn. */
   ingestedAt: number
+  eventsUpdatedAt?: number
   sceneRevision?: string
   gameVersion?: string
   /** null — no winner stored. */
@@ -8008,53 +8212,65 @@ export function getPlatoonPlayerRows(
 ): PlatoonPlayerRow[] {
   // The original voice ranking accepts all historical rows. Setup advice needs finished squadron battles.
   const finished = options?.finishedSquadronOnly === true
-  const squadronFilter = finished ? `AND b.duration_sec > 0 AND b.start_time + b.duration_sec < ? AND b.ingested_at < ?
+  const recorded = finished ? setupReplayIngest(database, 'main', 'b') : 'b.ingested_at'
+  const events = finished ? setupReplayIngest(database, 'main', 'b', 'events_updated_at') : 'NULL'
+  const playerFacts = finished ? setupReplayPlayerFacts(database, recorded) : 'b.ingested_at'
+  const firstSpawn = finished ? `CASE WHEN ${playerFacts} >= :until AND json_valid(bp.played_vehicles)
+    THEN json_extract(bp.played_vehicles, '$[0]') END` : 'NULL'
+  const squadronFilter = finished ? `AND b.duration_sec > 0 AND b.start_time + b.duration_sec < :until AND ${recorded} < :until
     AND ((bp.team = 1 AND bp.squad_id = 4096) OR (bp.team = 2 AND bp.squad_id = 4097))
     AND bp.bot_user_id IS NULL AND bp.slot_nick IS NULL AND bp.nick NOT GLOB 'coop/*'` : ''
   const statement = database.prepare(`
     SELECT bp.user_id, bp.session_id, b.kill_count, b.start_time, b.start_time + b.duration_sec AS end_time,
-           b.ingested_at, ${finished ? 'b.scene_revision' : 'NULL'} AS scene_revision, b.game_version,
+           ${recorded} AS ingested_at, ${events} AS events_updated_at, ${playerFacts} AS player_facts_at, ${firstSpawn} AS first_spawn,
+           ${finished ? 'b.scene_revision' : 'NULL'} AS scene_revision, b.game_version,
            b.team_won, bp.team, bp.clan_tag, bp.nick_base,
            bp.kills + bp.ground_kills + bp.naval_kills AS kills, bp.kills AS air_kills, bp.score, bp.deaths, bp.assists,
            bp.capture_zone, bp.team_kills, bp.disconnected, bp.vehicle, bp.vehicles, bp.played_vehicles
     FROM battle_players bp JOIN battles b ON b.session_id = bp.session_id
-    WHERE bp.user_id = ? AND b.start_time >= ? AND b.start_time < ?
+    WHERE bp.user_id = :userId AND b.start_time >= :from AND b.start_time < :until
     ${squadronFilter}
-    ORDER BY b.start_time DESC, bp.session_id DESC LIMIT ?
+    ORDER BY b.start_time DESC, bp.session_id DESC LIMIT :limit
   `)
   return [...new Set(userIds.filter((id) => /^[1-9]\d{0,19}$/.test(id)))].flatMap((userId) =>
-    (statement.all(userId, fromTs, toTs, ...(finished ? [toTs, toTs] : []), PLATOON_MAX_PLAYER_ROWS) as {
+    (statement.all({ userId, from: fromTs, until: toTs, limit: PLATOON_MAX_PLAYER_ROWS }) as {
       user_id: string; session_id: string; kill_count: number; start_time: number; end_time: number
-      ingested_at: number; scene_revision: string | null; game_version: string | null
+      ingested_at: number; events_updated_at: number | null; scene_revision: string | null; game_version: string | null
       team_won: number; team: number; clan_tag: string; nick_base: string
       capture_zone: number; team_kills: number; disconnected: number
       kills: number; air_kills: number; score: number; deaths: number; assists: number
+      player_facts_at: number; first_spawn: unknown
       vehicle: string | null; vehicles: string; played_vehicles: string | null
-    }[]).map((row) => ({
-      userId: row.user_id,
-      nick: row.nick_base,
-      sessionId: row.session_id,
-      killCount: row.kill_count,
-      startTime: row.start_time,
-      endTime: row.end_time,
-      ingestedAt: row.ingested_at,
-      ...(row.scene_revision !== null ? { sceneRevision: row.scene_revision } : {}),
-      ...(row.game_version ? { gameVersion: row.game_version } : {}),
-      won: row.team_won === 1 || row.team_won === 2 ? row.team_won === row.team : null,
-      clanTag: row.clan_tag,
-      kills: row.kills,
-      airKills: row.air_kills,
-      score: row.score,
-      team: row.team,
-      deaths: row.deaths,
-      assists: row.assists,
-      captures: row.capture_zone,
-      teamKills: row.team_kills,
-      disconnected: row.disconnected > 0,
-      vehicle: row.vehicle,
-      playedVehicles: row.played_vehicles,
-      lineup: row.vehicles,
-    })))
+    }[]).map((row) => {
+      // The exact scoreboard fingerprint attests to the first spawn and player stats.
+      const full = !finished || row.player_facts_at < toTs
+      return {
+        userId: row.user_id,
+        nick: row.nick_base,
+        sessionId: row.session_id,
+        killCount: row.events_updated_at !== null && row.events_updated_at >= toTs ? 0 : row.kill_count,
+        startTime: row.start_time,
+        endTime: row.end_time,
+        ingestedAt: row.ingested_at,
+        ...(row.events_updated_at !== null ? { eventsUpdatedAt: row.events_updated_at } : {}),
+        ...(row.scene_revision !== null ? { sceneRevision: row.scene_revision } : {}),
+        ...(row.game_version ? { gameVersion: row.game_version } : {}),
+        won: row.team_won === 1 || row.team_won === 2 ? row.team_won === row.team : null,
+        clanTag: row.clan_tag,
+        kills: row.kills,
+        airKills: row.air_kills,
+        score: row.score,
+        team: row.team,
+        deaths: row.deaths,
+        assists: row.assists,
+        captures: row.capture_zone,
+        teamKills: row.team_kills,
+        disconnected: row.disconnected > 0,
+        vehicle: full ? row.vehicle : null,
+        playedVehicles: full ? row.played_vehicles : typeof row.first_spawn === 'string' ? JSON.stringify([row.first_spawn]) : null,
+        lineup: full ? row.vehicles : '[]',
+      }
+    }))
 }
 
 /** Observed spawns across the stored replay archive, including battles outside the strength sample. */
@@ -8063,18 +8279,22 @@ export function getPlatoonSetupPlayedVehicles(
   beforeTs: number,
   database: DatabaseSync = getDb(),
 ): Map<string, string[]> {
+  const recorded = setupReplayIngest(database, 'main', 'b')
+  const playerFacts = setupReplayPlayerFacts(database, recorded)
   const statement = database.prepare(`
     SELECT DISTINCT spawn.value AS vehicle_id
     FROM battle_players bp JOIN battles b ON b.session_id = bp.session_id
     CROSS JOIN json_each(CASE WHEN json_valid(bp.played_vehicles) THEN bp.played_vehicles ELSE '[]' END) AS spawn
-    WHERE bp.user_id = ? AND bp.bot_user_id IS NULL AND bp.slot_nick IS NULL AND bp.nick NOT GLOB 'coop/*'
-      AND b.duration_sec > 0 AND b.start_time + b.duration_sec < ? AND b.ingested_at < ?
+    WHERE bp.user_id = :userId AND bp.bot_user_id IS NULL AND bp.slot_nick IS NULL AND bp.nick NOT GLOB 'coop/*'
+      AND b.duration_sec > 0 AND b.start_time + b.duration_sec < :until AND ${recorded} < :until
+      AND (${playerFacts} < :until OR (spawn.key = 0
+        AND ((bp.team = 1 AND bp.squad_id = 4096) OR (bp.team = 2 AND bp.squad_id = 4097))))
       AND typeof(spawn.key) = 'integer' AND spawn.type = 'text' AND spawn.value <> ''
     ORDER BY vehicle_id
   `)
   const result = new Map<string, string[]>()
   for (const userId of new Set(userIds.filter(id => /^[1-9]\d{0,19}$/.test(id)))) {
-    const rows = statement.all(userId, beforeTs, beforeTs) as { vehicle_id: string }[]
+    const rows = statement.all({ userId, until: beforeTs }) as { vehicle_id: string }[]
     if (rows.length) result.set(userId, rows.map(row => row.vehicle_id))
   }
   return result
@@ -8115,6 +8335,7 @@ export interface PlatoonSetupMetaBattle {
   /** Exact mission and replay revision for the contextual setup scan. */
   mission?: string | null
   level?: string | null
+  missionAvailableAt?: number
   ingestedAt?: number
   /** JSON array of [team, clan tag, first tracked vehicle or null, account ID]. */
   roster: string
@@ -8141,13 +8362,20 @@ export function iteratePlatoonSetupMetaBattles(
 ): Iterable<PlatoonSetupMetaBattle> {
   const combatColumns = includeCombat
     ? ', p.kills + p.ground_kills + p.naval_kills, p.deaths, p.assists, p.kills, p.score' : ''
+  // Physical-side context reads the latest trajectory, whose availability is independent of the scoreboard.
+  const scoreboard = setupReplayIngest(database, 'main', 'b')
+  const events = includeMission ? setupReplayIngest(database, 'main', 'b', 'events_updated_at') : ''
+  const available = `MAX(${scoreboard}, b.start_time + b.duration_sec)`
+  const missionAvailable = `MAX(${available}, b.ingested_at)`
   return database.prepare(`
     SELECT b.session_id AS sessionId, b.start_time AS startTime,
-           MAX(b.ingested_at, b.start_time + MAX(1, b.duration_sec)) AS availableAt,
+           ${available} AS availableAt,
            b.team_won AS winner, b.game_version AS gameVersion,
-           ${includeMission ? 'b.mission_settings AS mission, b.level, b.ingested_at AS ingestedAt,' : ''}
+           ${includeMission ? `CASE WHEN ${missionAvailable} <= :now THEN b.mission_settings END AS mission,
+              CASE WHEN ${missionAvailable} <= :now THEN b.level END AS level,
+              ${missionAvailable} AS missionAvailableAt, ${events} AS ingestedAt,` : ''}
            (SELECT json_group_array(json_array(p.team, p.clan_tag,
-                     CASE WHEN b.start_time >= ? AND json_valid(p.played_vehicles)
+                     CASE WHEN b.start_time >= :stageStartsAt AND json_valid(p.played_vehicles)
                           THEN json_extract(p.played_vehicles, '$[0]') END, p.user_id${combatColumns}))
             FROM battle_players p
             WHERE p.session_id = b.session_id
@@ -8155,10 +8383,10 @@ export function iteratePlatoonSetupMetaBattles(
               AND p.user_id GLOB '[1-9]*' AND p.user_id NOT GLOB '*[^0-9]*' AND length(p.user_id) <= 20
               AND p.bot_user_id IS NULL AND p.slot_nick IS NULL AND p.nick NOT GLOB 'coop/*') AS roster
     FROM battles b INDEXED BY idx_battles_start
-    WHERE b.start_time >= ? AND b.start_time < ? AND b.team_won IN (1, 2) AND b.duration_sec > 0
-      AND MAX(b.ingested_at, b.start_time + MAX(1, b.duration_sec)) <= ?
+    WHERE b.start_time >= :from AND b.start_time < :now AND b.team_won IN (1, 2) AND b.duration_sec > 0
+      AND ${available} <= :now
     ORDER BY b.start_time, b.session_id
-  `).iterate(stageStartsAt, from, now, now) as Iterable<PlatoonSetupMetaBattle>
+  `).iterate({ stageStartsAt, from, now }) as Iterable<PlatoonSetupMetaBattle>
 }
 
 type PlatoonNeuralBattle = Omit<PlatoonSetupMetaBattle, 'winner'> & {
@@ -8168,17 +8396,34 @@ type PlatoonNeuralBattle = Omit<PlatoonSetupMetaBattle, 'winner'> & {
 /** Read the opening evidence from a single replay, with the same human roster used for training. */
 export function platoonOpeningReplayReader(database: DatabaseSync = getDb(), includeRoster = false):
   (sessionId: string, ingestedAt: number) => { blob: Uint8Array; roster?: string } | undefined {
+  const events = setupReplayIngest(database, 'main', 'b', 'events_updated_at')
   const statement = database.prepare(`
     SELECT e.events_blob AS blob ${includeRoster ? `, ${platoonNeuralRoster('main', 'b')} AS roster` : ''}
     FROM battles b CROSS JOIN battle_events e ON e.session_id = b.session_id
-    WHERE b.session_id = ? AND b.ingested_at = ? AND length(e.events_blob) <= 1024 * 1024
+    WHERE b.session_id = ? AND ${events} = ? AND length(e.events_blob) <= 1024 * 1024
   `)
   // The training scan and blob workers use separate connections. Check the ingest time from the scan.
   return (sessionId, ingestedAt) => statement.get(sessionId, ingestedAt) as { blob: Uint8Array; roster?: string } | undefined
 }
 
+type SetupReplaySchema = 'main' | `setup_archive_${number}`
+
+/** Read-only training also supports snapshots taken before the separate availability columns. */
+function setupReplayIngest(database: DatabaseSync, schema: SetupReplaySchema, alias: 'b' | 'old',
+  column: 'setup_ingested_at' | 'events_updated_at' | 'player_facts_updated_at' = 'setup_ingested_at',
+): string {
+  const present = database.prepare("SELECT 1 FROM pragma_table_info('battles', ?) WHERE name = ?").get(schema, column)
+  return present ? `COALESCE(${alias}.${column}, ${alias}.ingested_at)` : `${alias}.ingested_at`
+}
+
+/** Full lineup and later spawns can change independently of the modeled scoreboard. */
+function setupReplayPlayerFacts(database: DatabaseSync, scoreboard: string): string {
+  const repairs = setupReplayIngest(database, 'main', 'b', 'player_facts_updated_at')
+  return `MAX(b.ingested_at, ${scoreboard}, ${repairs})`
+}
+
 /** This exact ordered record defines which player facts an earlier snapshot can attest to. */
-function platoonNeuralRoster(schema: 'main' | `setup_archive_${number}`, battle: 'b' | 'old'): string {
+function platoonNeuralRoster(schema: SetupReplaySchema, battle: 'b' | 'old'): string {
   return `(SELECT json_group_array(json_array(p.user_id, p.team, p.clan_tag, p.nick_base,
               CASE WHEN json_valid(p.played_vehicles) THEN json_extract(p.played_vehicles, '$[0]') END,
               p.kills + p.ground_kills + p.naval_kills, p.deaths, p.assists, p.capture_zone, p.team_kills,
@@ -8199,18 +8444,20 @@ export function platoonEquipmentRosterReader(database: DatabaseSync = getDb()): 
 export function recoverPlatoonNeuralAvailability(paths: string | readonly string[], from: number, before: number, database: DatabaseSync): number {
   const archives = [...new Set((typeof paths === 'string' ? [paths] : paths).map(file => path.resolve(file)))]
   database.exec('CREATE TEMP TABLE setup_available (session_id TEXT PRIMARY KEY, ingested_at INTEGER NOT NULL) WITHOUT ROWID')
+  const currentIngest = setupReplayIngest(database, 'main', 'b')
   for (const [index, file] of archives.entries()) {
     const archive = pathToFileURL(file)
     archive.searchParams.set('mode', 'ro')
     const schema = `setup_archive_${index}` as const
     database.prepare(`ATTACH DATABASE ? AS ${schema}`).run(archive.href)
+    const archivedIngest = setupReplayIngest(database, schema, 'old')
     // A later archive may still attest to an earlier parse than the first one checked.
     database.prepare(`
       INSERT INTO temp.setup_available
-      SELECT b.session_id, old.ingested_at FROM main.battles b INDEXED BY idx_battles_start
+      SELECT b.session_id, ${archivedIngest} FROM main.battles b INDEXED BY idx_battles_start
       CROSS JOIN ${schema}.battles old ON old.session_id = b.session_id
       LEFT JOIN temp.setup_available a ON a.session_id = b.session_id
-      WHERE b.start_time >= ? AND b.start_time < ? AND old.ingested_at < ? AND old.ingested_at < COALESCE(a.ingested_at, b.ingested_at)
+      WHERE b.start_time >= ? AND b.start_time < ? AND ${archivedIngest} < ? AND ${archivedIngest} < COALESCE(a.ingested_at, ${currentIngest})
         AND b.start_time = old.start_time AND b.duration_sec = old.duration_sec AND b.duration_sec > 0
         AND b.team_won = old.team_won AND b.game_version IS old.game_version
         AND ${platoonNeuralRoster('main', 'b')} = ${platoonNeuralRoster(schema, 'old')}
@@ -8220,17 +8467,19 @@ export function recoverPlatoonNeuralAvailability(paths: string | readonly string
   return (database.prepare('SELECT count(*) AS count FROM temp.setup_available').get() as { count: number }).count
 }
 
-function platoonNeuralTimeline(archived: boolean): { from: string; available: string } {
-  const recorded = archived ? 'coalesce(a.ingested_at, b.ingested_at)' : 'b.ingested_at'
+function platoonNeuralTimeline(database: DatabaseSync, archived: boolean): { from: string; available: string } {
+  const ingest = setupReplayIngest(database, 'main', 'b')
+  const recorded = archived ? `COALESCE(a.ingested_at, ${ingest})` : ingest
   const join = archived ? ' LEFT JOIN temp.setup_available a ON a.session_id = b.session_id' : ''
   return { from: 'main.battles b INDEXED BY idx_battles_start' + join, available: `MAX(${recorded}, b.start_time + b.duration_sec)` }
 }
 
 /** Read outcome and human squadron players together, using start-time and session indexes. */
 export function iteratePlatoonNeuralBattles(from: number, before: number, database: DatabaseSync, archived = false): Iterable<PlatoonNeuralBattle> {
-  const timeline = platoonNeuralTimeline(archived)
+  const timeline = platoonNeuralTimeline(database, archived)
+  const events = setupReplayIngest(database, 'main', 'b', 'events_updated_at')
   return database.prepare(`
-    SELECT b.session_id AS sessionId, b.start_time AS startTime, ${timeline.available} AS availableAt, b.ingested_at AS ingestedAt,
+    SELECT b.session_id AS sessionId, b.start_time AS startTime, ${timeline.available} AS availableAt, ${events} AS ingestedAt,
            b.team_won AS winner, b.duration_sec AS duration, b.game_version AS gameVersion, ${platoonNeuralRoster('main', 'b')} AS roster
     FROM ${timeline.from}
     WHERE b.start_time >= ? AND b.start_time < ? AND b.duration_sec > 0
@@ -8243,7 +8492,7 @@ export function iteratePlatoonNeuralBattles(from: number, before: number, databa
 export function platoonNeuralExampleBounds(from: number, before: number, maximum: number, database: DatabaseSync, archived = false): {
   count: number; earliest: number | null
 } {
-  const timeline = platoonNeuralTimeline(archived)
+  const timeline = platoonNeuralTimeline(database, archived)
   return database.prepare(`
     SELECT count(*) AS count, min(start_time) AS earliest FROM (
       SELECT b.start_time FROM ${timeline.from}
@@ -8295,13 +8544,15 @@ export function getPlatoonSetupAccountIds(
   beforeTs: number,
   database: DatabaseSync = getDb(),
 ): Map<string, string> {
+  // The setup fingerprint includes the account and nick. Later trajectory repairs preserve that evidence.
+  const recorded = setupReplayIngest(database, 'main', 'b')
   const statement = database.prepare(`
     WITH replay(user_id) AS (
       SELECT DISTINCT bp.user_id FROM battle_players bp
       CROSS JOIN battles b ON b.session_id = bp.session_id
       WHERE bp.nick_search = $nick AND bp.user_id GLOB '[1-9]*' AND bp.user_id NOT GLOB '*[^0-9]*'
         AND length(bp.user_id) <= 20 AND bp.nick NOT GLOB 'coop/*'
-        AND b.start_time + b.duration_sec <= $before AND b.ingested_at <= $before
+        AND b.start_time + b.duration_sec < $before AND ${recorded} < $before
       LIMIT 2
     ), identity(user_id) AS (
       SELECT wt_user_id FROM player_identities
@@ -8349,7 +8600,7 @@ export function getPlatoonSetupAccountEvidence(
   database: DatabaseSync = getDb(),
 ): Map<string, PlatoonSetupAccountEvidence> {
   const snapshots = database.prepare(`
-    WITH sources(source) AS (VALUES ('companion-profile'), ('statshark'), ('official-profile'))
+    WITH sources(source) AS (VALUES ('char-userstat'), ('companion-profile'), ('statshark'), ('official-profile'))
     SELECT sources.source, (
       SELECT s.id FROM player_external_snapshots s
       WHERE s.identity_id = i.id AND s.source = sources.source AND s.status = 'ok' AND s.fetched_at < ?
@@ -8369,7 +8620,7 @@ export function getPlatoonSetupAccountEvidence(
     FROM player_identities i JOIN player_external_snapshots s ON s.identity_id = i.id
     JOIN player_external_vehicles v ON v.snapshot_id = s.id
     WHERE i.wt_user_id = ? AND s.fetched_at < ? AND s.status = 'ok'
-      AND s.source IN ('companion-profile', 'statshark', 'official-profile')
+      AND s.source IN ('char-userstat', 'companion-profile', 'statshark', 'official-profile')
       AND v.mode IN ('realistic', 'arcade', 'simulator')
       AND (v.flyouts > 0 OR v.victories > 0 OR v.defeats > 0 OR v.deaths > 0
         OR v.air_kills > 0 OR v.ground_kills > 0 OR v.naval_kills > 0 OR v.time_played_sec > 0)
@@ -8381,18 +8632,35 @@ export function getPlatoonSetupAccountEvidence(
            max(CASE WHEN game_type = 'ground' AND category = 'spaa' THEN respawns END) AS spaa
     FROM player_external_totals WHERE snapshot_id = ? AND mode = 'realistic'
   `)
+  const hasHangarTable = database.prepare(
+    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'player_hangar_snapshots'",
+  ).get() !== undefined
+  const hangarQuery = hasHangarTable
+    ? database.prepare('SELECT hangar_json FROM player_hangar_snapshots WHERE wt_user_id = ? AND fetched_at < ?')
+    : null
+
   const result = new Map<string, PlatoonSetupAccountEvidence>()
   for (const userId of new Set(userIds)) {
     const rows = snapshots.all(beforeTs, userId) as { source: string; id: number | null }[]
-    if (rows.every(({ id }) => id === null)) continue
+    const hangarRow = hangarQuery
+      ? (hangarQuery.get(userId, beforeTs) as { hangar_json: string } | undefined)
+      : undefined
+    if (rows.every(({ id }) => id === null) && hangarRow === undefined) continue
     const accountVehicles: PlatoonSetupAccountVehicle[] = []
     let respawns = { air: 0, spaa: 0, tank: 0 }
+    let hasRespawns = false
     for (const { source, id } of rows) {
       if (id === null) continue
-      if (source === 'official-profile') {
+      if (source === 'official-profile' || (source === 'char-userstat' && !hasRespawns)) {
         const profile = official.get(id) as { air: number | null; ground: number | null; spaa: number | null }
-        respawns = { air: profile.air ?? 0, spaa: profile.spaa ?? 0,
-          tank: Math.max(0, (profile.ground ?? 0) - (profile.spaa ?? 0)) }
+        if (profile.air !== null || profile.ground !== null || profile.spaa !== null) {
+          respawns = {
+            air: profile.air ?? 0,
+            spaa: profile.spaa ?? 0,
+            tank: Math.max(0, (profile.ground ?? 0) - (profile.spaa ?? 0)),
+          }
+          hasRespawns = true
+        }
       }
       const vehicleRows = vehicles.all(id) as { vehicle_id: string; battles: number; flyouts: number | null;
         deaths: number | null; air_kills: number | null; ground_kills: number | null }[]
@@ -8409,9 +8677,28 @@ export function getPlatoonSetupAccountEvidence(
     }
     const realisticVehicles: string[] = []
     const otherModeVehicles: string[] = []
+    const seenVehicles = new Set<string>()
     for (const { vehicle_id, realistic } of vehicleUse.all(userId, beforeTs) as { vehicle_id: string; realistic: number }[]) {
       const modes = realistic ? realisticVehicles : otherModeVehicles
       modes.push(vehicle_id)
+      seenVehicles.add(vehicle_id)
+    }
+    if (hangarRow !== undefined) {
+      try {
+        const parsed = JSON.parse(hangarRow.hangar_json) as unknown
+        if (Array.isArray(parsed)) {
+          for (const entry of parsed) {
+            if (!entry || typeof entry !== 'object') continue
+            const id = (entry as { vehicleId?: unknown }).vehicleId
+            if (typeof id === 'string' && id !== '' && !seenVehicles.has(id)) {
+              otherModeVehicles.push(id)
+              seenVehicles.add(id)
+            }
+          }
+        }
+      } catch {
+        // Ignore malformed hangar cache JSON.
+      }
     }
     result.set(userId, { vehicles: accountVehicles, realisticVehicles, otherModeVehicles, respawns })
   }
@@ -8711,4 +8998,594 @@ export function getSiteReplayUserIdsByNick(nicks: readonly string[]): Map<string
     if (ids !== undefined && ids.size > 0) result.set(nick, [...ids])
   }
   return result
+}
+
+// ---------- Immutable clan_id lookups & CHAR clan rename logs ----------
+
+export interface ClanIdentityRow {
+  tag: string
+  name: string
+  clanId: number
+  rating: number | null
+  position: number | null
+}
+
+/** Immutable numeric clan_id by full decorated tag, or null if not yet recorded. */
+export function getClanIdByTag(tag: string): number | null {
+  const row = getDb().prepare('SELECT clan_id FROM clans WHERE tag = ?').get(tag) as { clan_id: number | null } | undefined
+  return typeof row?.clan_id === 'number' && Number.isSafeInteger(row.clan_id) && row.clan_id > 0 ? row.clan_id : null
+}
+
+/** Latest known squadron row for an immutable numeric clan_id. */
+export function getClanByClanId(clanId: number): ClanIdentityRow | null {
+  if (!Number.isSafeInteger(clanId) || clanId <= 0) return null
+  const row = getDb().prepare(`
+    SELECT tag, name, clan_id, rating, position
+    FROM clans
+    WHERE clan_id = ?
+    ORDER BY COALESCE(rating_at, 0) DESC, updated_at DESC
+    LIMIT 1
+  `).get(clanId) as { tag: string; name: string; clan_id: number; rating: number | null; position: number | null } | undefined
+  if (!row) return null
+  return { tag: row.tag, name: row.name, clanId: row.clan_id, rating: row.rating, position: row.position }
+}
+
+/** Known immutable clan_ids whose tag core matches `core` (best-rated first). */
+export function getClanIdsByCore(core: string): number[] {
+  const rows = getDb()
+    .prepare('SELECT tag, clan_id, rating FROM clans WHERE clan_id IS NOT NULL ORDER BY COALESCE(rating, -1) DESC')
+    .all() as { tag: string; clan_id: number; rating: number | null }[]
+  const ids: number[] = []
+  const seen = new Set<number>()
+  for (const row of rows) {
+    if (clanCoreOf(row.tag) !== core || seen.has(row.clan_id)) continue
+    seen.add(row.clan_id)
+    ids.push(row.clan_id)
+  }
+  return ids
+}
+
+export interface ClanLogEventRecord {
+  clanId: number
+  eventTime: number
+  eventType: string
+  tag: string
+  name: string
+  actorUid: string | null
+  actorNick: string | null
+}
+
+export function saveClanLogEvents(clanId: number, events: readonly Omit<ClanLogEventRecord, 'clanId'>[]): number {
+  if (!Number.isSafeInteger(clanId) || clanId <= 0 || events.length === 0) return 0
+  const database = getDb()
+  const stmt = database.prepare(`
+    INSERT INTO clan_log_events (clan_id, event_time, event_type, tag, name, actor_uid, actor_nick)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (clan_id, event_time, event_type, tag, name) DO UPDATE SET
+      actor_uid = COALESCE(excluded.actor_uid, clan_log_events.actor_uid),
+      actor_nick = COALESCE(excluded.actor_nick, clan_log_events.actor_nick)
+  `)
+  let inserted = 0
+  database.exec('BEGIN IMMEDIATE')
+  try {
+    for (const event of events) {
+      if (!Number.isSafeInteger(event.eventTime) || event.eventTime <= 0 || !event.eventType.trim()) continue
+      const res = stmt.run(
+        clanId,
+        event.eventTime,
+        event.eventType.trim(),
+        event.tag,
+        event.name,
+        event.actorUid ?? null,
+        event.actorNick ?? null,
+      )
+      inserted += Number(res.changes)
+    }
+    database.exec('COMMIT')
+  } catch (error) {
+    database.exec('ROLLBACK')
+    throw error
+  }
+  return inserted
+}
+
+export function getClanLogEvents(clanId: number, limit = 50): ClanLogEventRecord[] {
+  if (!Number.isSafeInteger(clanId) || clanId <= 0) return []
+  const rows = getDb().prepare(`
+    SELECT clan_id, event_time, event_type, tag, name, actor_uid, actor_nick
+    FROM clan_log_events
+    WHERE clan_id = ?
+    ORDER BY event_time DESC
+    LIMIT ?
+  `).all(clanId, Math.max(1, Math.min(200, Math.floor(limit)))) as {
+    clan_id: number
+    event_time: number
+    event_type: string
+    tag: string
+    name: string
+    actor_uid: string | null
+    actor_nick: string | null
+  }[]
+  return rows.map((row) => ({
+    clanId: row.clan_id,
+    eventTime: row.event_time,
+    eventType: row.event_type,
+    tag: row.tag,
+    name: row.name,
+    actorUid: row.actor_uid,
+    actorNick: row.actor_nick,
+  }))
+}
+
+// ---------- Foreign-account CHAR hangar snapshots (ano_get_bin) ----------
+
+export interface PlayerHangarSnapshotRecord {
+  wtUserId: string
+  fetchedAt: number
+  clanId: number | null
+  clanTag: string | null
+  clanName: string | null
+  registeredAt: number | null
+  hangarJson: string
+}
+
+export function savePlayerHangarSnapshot(record: PlayerHangarSnapshotRecord): void {
+  getDb().prepare(`
+    INSERT INTO player_hangar_snapshots (wt_user_id, fetched_at, clan_id, clan_tag, clan_name, registered_at, hangar_json)
+    VALUES (?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (wt_user_id) DO UPDATE SET
+      fetched_at = excluded.fetched_at,
+      clan_id = excluded.clan_id,
+      clan_tag = excluded.clan_tag,
+      clan_name = excluded.clan_name,
+      registered_at = COALESCE(excluded.registered_at, player_hangar_snapshots.registered_at),
+      hangar_json = excluded.hangar_json
+  `).run(
+    record.wtUserId,
+    record.fetchedAt,
+    record.clanId,
+    record.clanTag,
+    record.clanName,
+    record.registeredAt,
+    record.hangarJson,
+  )
+}
+
+export function getPlayerHangarSnapshot(wtUserId: string): PlayerHangarSnapshotRecord | null {
+  const row = getDb().prepare(`
+    SELECT wt_user_id, fetched_at, clan_id, clan_tag, clan_name, registered_at, hangar_json
+    FROM player_hangar_snapshots
+    WHERE wt_user_id = ?
+  `).get(wtUserId) as {
+    wt_user_id: string
+    fetched_at: number
+    clan_id: number | null
+    clan_tag: string | null
+    clan_name: string | null
+    registered_at: number | null
+    hangar_json: string
+  } | undefined
+  if (!row) return null
+  return {
+    wtUserId: row.wt_user_id,
+    fetchedAt: row.fetched_at,
+    clanId: row.clan_id,
+    clanTag: row.clan_tag,
+    clanName: row.clan_name,
+    registeredAt: row.registered_at,
+    hangarJson: row.hangar_json,
+  }
+}
+
+export function getPlayerHangarSnapshots(wtUserIds: readonly string[]): Map<string, PlayerHangarSnapshotRecord> {
+  const unique = [...new Set(wtUserIds.filter((id) => id.trim() !== ''))]
+  const out = new Map<string, PlayerHangarSnapshotRecord>()
+  if (unique.length === 0) return out
+  const stmt = getDb().prepare(`
+    SELECT wt_user_id, fetched_at, clan_id, clan_tag, clan_name, registered_at, hangar_json
+    FROM player_hangar_snapshots
+    WHERE wt_user_id = ?
+  `)
+  for (const id of unique) {
+    const row = stmt.get(id) as {
+      wt_user_id: string
+      fetched_at: number
+      clan_id: number | null
+      clan_tag: string | null
+      clan_name: string | null
+      registered_at: number | null
+      hangar_json: string
+    } | undefined
+    if (!row) continue
+    out.set(row.wt_user_id, {
+      wtUserId: row.wt_user_id,
+      fetchedAt: row.fetched_at,
+      clanId: row.clan_id,
+      clanTag: row.clan_tag,
+      clanName: row.clan_name,
+      registeredAt: row.registered_at,
+      hangarJson: row.hangar_json,
+    })
+  }
+  return out
+}
+
+// ---------- Game version boundaries & config diffs ----------
+
+export type GameVersionChannel = 'production' | 'dev'
+
+export interface GameVersionRecord {
+  channel: GameVersionChannel
+  version: string
+  firstSeenAt: number
+  lastSeenAt: number
+  configVersion: number | null
+  diffJson: string | null
+}
+
+export function recordGameVersion(input: {
+  channel: GameVersionChannel
+  version: string
+  observedAt: number
+  configVersion?: number | null
+  diffJson?: string | null
+}): { isNew: boolean; previousVersion: string | null } {
+  const database = getDb()
+  const latest = database.prepare(`
+    SELECT version
+    FROM game_version_history
+    WHERE channel = ?
+    ORDER BY first_seen_at DESC
+    LIMIT 1
+  `).get(input.channel) as { version: string } | undefined
+  const existing = database.prepare(`
+    SELECT first_seen_at
+    FROM game_version_history
+    WHERE channel = ? AND version = ?
+  `).get(input.channel, input.version) as { first_seen_at: number } | undefined
+
+  if (existing) {
+    database.prepare(`
+      UPDATE game_version_history
+      SET last_seen_at = MAX(last_seen_at, ?),
+          config_version = COALESCE(?, config_version),
+          diff_json = COALESCE(?, diff_json)
+      WHERE channel = ? AND version = ?
+    `).run(input.observedAt, input.configVersion ?? null, input.diffJson ?? null, input.channel, input.version)
+    return { isNew: false, previousVersion: latest?.version ?? null }
+  }
+
+  database.prepare(`
+    INSERT INTO game_version_history (channel, version, first_seen_at, last_seen_at, config_version, diff_json)
+    VALUES (?, ?, ?, ?, ?, ?)
+  `).run(
+    input.channel,
+    input.version,
+    input.observedAt,
+    input.observedAt,
+    input.configVersion ?? null,
+    input.diffJson ?? null,
+  )
+  return { isNew: true, previousVersion: latest?.version ?? null }
+}
+
+export function getLatestGameVersion(channel: GameVersionChannel): GameVersionRecord | null {
+  const row = getDb().prepare(`
+    SELECT channel, version, first_seen_at, last_seen_at, config_version, diff_json
+    FROM game_version_history
+    WHERE channel = ?
+    ORDER BY first_seen_at DESC
+    LIMIT 1
+  `).get(channel) as {
+    channel: GameVersionChannel
+    version: string
+    first_seen_at: number
+    last_seen_at: number
+    config_version: number | null
+    diff_json: string | null
+  } | undefined
+  if (!row) return null
+  return {
+    channel: row.channel,
+    version: row.version,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
+    configVersion: row.config_version,
+    diffJson: row.diff_json,
+  }
+}
+
+export function listGameVersionHistory(channel?: GameVersionChannel, limit = 30): GameVersionRecord[] {
+  const safeLimit = Math.max(1, Math.min(200, Math.floor(limit)))
+  const rows = (channel
+    ? getDb().prepare(`
+        SELECT channel, version, first_seen_at, last_seen_at, config_version, diff_json
+        FROM game_version_history
+        WHERE channel = ?
+        ORDER BY first_seen_at DESC
+        LIMIT ?
+      `).all(channel, safeLimit)
+    : getDb().prepare(`
+        SELECT channel, version, first_seen_at, last_seen_at, config_version, diff_json
+        FROM game_version_history
+        ORDER BY first_seen_at DESC
+        LIMIT ?
+      `).all(safeLimit)) as {
+    channel: GameVersionChannel
+    version: string
+    first_seen_at: number
+    last_seen_at: number
+    config_version: number | null
+    diff_json: string | null
+  }[]
+  return rows.map((row) => ({
+    channel: row.channel,
+    version: row.version,
+    firstSeenAt: row.first_seen_at,
+    lastSeenAt: row.last_seen_at,
+    configVersion: row.config_version,
+    diffJson: row.diff_json,
+  }))
+}
+
+// ---------- TSS tournaments & tournament replays ----------
+
+export interface TssTournamentRecord {
+  tournamentId: string
+  name: string
+  type: string
+  gameMode: string
+  statisticGroup: string
+  teamSize: number
+  status: string
+  startsAt: number | null
+  endsAt: number | null
+  prizePool: string | null
+  detailsJson: string | null
+  teamsJson: string | null
+  standingsJson: string | null
+  scheduleJson: string | null
+  updatedAt: number
+}
+
+export function upsertTssTournament(record: TssTournamentRecord): void {
+  getDb().prepare(`
+    INSERT INTO tss_tournaments (
+      tournament_id, name, type, game_mode, statistic_group, team_size, status,
+      starts_at, ends_at, prize_pool, details_json, teams_json, standings_json, schedule_json, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (tournament_id) DO UPDATE SET
+      name = excluded.name,
+      type = excluded.type,
+      game_mode = excluded.game_mode,
+      statistic_group = excluded.statistic_group,
+      team_size = excluded.team_size,
+      status = excluded.status,
+      starts_at = COALESCE(excluded.starts_at, tss_tournaments.starts_at),
+      ends_at = COALESCE(excluded.ends_at, tss_tournaments.ends_at),
+      prize_pool = COALESCE(excluded.prize_pool, tss_tournaments.prize_pool),
+      details_json = COALESCE(excluded.details_json, tss_tournaments.details_json),
+      teams_json = COALESCE(excluded.teams_json, tss_tournaments.teams_json),
+      standings_json = COALESCE(excluded.standings_json, tss_tournaments.standings_json),
+      schedule_json = COALESCE(excluded.schedule_json, tss_tournaments.schedule_json),
+      updated_at = excluded.updated_at
+  `).run(
+    record.tournamentId,
+    record.name,
+    record.type,
+    record.gameMode,
+    record.statisticGroup,
+    record.teamSize,
+    record.status,
+    record.startsAt,
+    record.endsAt,
+    record.prizePool,
+    record.detailsJson,
+    record.teamsJson,
+    record.standingsJson,
+    record.scheduleJson,
+    record.updatedAt,
+  )
+}
+
+function mapTssTournamentRow(row: {
+  tournament_id: string
+  name: string
+  type: string
+  game_mode: string
+  statistic_group: string
+  team_size: number
+  status: string
+  starts_at: number | null
+  ends_at: number | null
+  prize_pool: string | null
+  details_json: string | null
+  teams_json: string | null
+  standings_json: string | null
+  schedule_json: string | null
+  updated_at: number
+}): TssTournamentRecord {
+  return {
+    tournamentId: row.tournament_id,
+    name: row.name,
+    type: row.type,
+    gameMode: row.game_mode,
+    statisticGroup: row.statistic_group,
+    teamSize: row.team_size,
+    status: row.status,
+    startsAt: row.starts_at,
+    endsAt: row.ends_at,
+    prizePool: row.prize_pool,
+    detailsJson: row.details_json,
+    teamsJson: row.teams_json,
+    standingsJson: row.standings_json,
+    scheduleJson: row.schedule_json,
+    updatedAt: row.updated_at,
+  }
+}
+
+export function listTssTournaments(options: { status?: string; limit?: number } = {}): TssTournamentRecord[] {
+  const limit = Math.max(1, Math.min(200, Math.floor(options.limit ?? 50)))
+  const rows = (options.status
+    ? getDb().prepare(`
+        SELECT * FROM tss_tournaments
+        WHERE status = ?
+        ORDER BY COALESCE(starts_at, updated_at) DESC
+        LIMIT ?
+      `).all(options.status, limit)
+    : getDb().prepare(`
+        SELECT * FROM tss_tournaments
+        ORDER BY COALESCE(starts_at, updated_at) DESC
+        LIMIT ?
+      `).all(limit)) as Parameters<typeof mapTssTournamentRow>[0][]
+  return rows.map(mapTssTournamentRow)
+}
+
+export function getTssTournament(tournamentId: string): TssTournamentRecord | null {
+  const row = getDb().prepare('SELECT * FROM tss_tournaments WHERE tournament_id = ?')
+    .get(tournamentId) as Parameters<typeof mapTssTournamentRow>[0] | undefined
+  return row ? mapTssTournamentRow(row) : null
+}
+
+export type TssBattleIngestStatus = 'pending' | 'done' | 'error' | 'expired'
+
+export interface TssBattleRecord {
+  sessionId: string
+  tournamentId: string
+  matchId: string
+  bracketType: string
+  battleName: string
+  teamA: string
+  teamB: string
+  winner: string | null
+  statusReplay: string | null
+  cdnUrl: string
+  parsedJson: string | null
+  ingestStatus: TssBattleIngestStatus
+  ingestError: string | null
+  discoveredAt: number
+  updatedAt: number
+}
+
+function mapTssBattleRow(row: {
+  session_id: string
+  tournament_id: string
+  match_id: string
+  bracket_type: string
+  battle_name: string
+  team_a: string
+  team_b: string
+  winner: string | null
+  status_replay: string | null
+  cdn_url: string
+  parsed_json: string | null
+  ingest_status: TssBattleIngestStatus
+  ingest_error: string | null
+  discovered_at: number
+  updated_at: number
+}): TssBattleRecord {
+  return {
+    sessionId: row.session_id,
+    tournamentId: row.tournament_id,
+    matchId: row.match_id,
+    bracketType: row.bracket_type,
+    battleName: row.battle_name,
+    teamA: row.team_a,
+    teamB: row.team_b,
+    winner: row.winner,
+    statusReplay: row.status_replay,
+    cdnUrl: row.cdn_url,
+    parsedJson: row.parsed_json,
+    ingestStatus: row.ingest_status,
+    ingestError: row.ingest_error,
+    discoveredAt: row.discovered_at,
+    updatedAt: row.updated_at,
+  }
+}
+
+export function upsertTssBattle(input: {
+  sessionId: string
+  tournamentId: string
+  matchId: string
+  bracketType: string
+  battleName: string
+  teamA: string
+  teamB: string
+  winner: string | null
+  statusReplay: string | null
+  cdnUrl: string
+  nowSec: number
+}): boolean {
+  const existing = getDb().prepare('SELECT session_id FROM tss_battles WHERE session_id = ?').get(input.sessionId)
+  getDb().prepare(`
+    INSERT INTO tss_battles (
+      session_id, tournament_id, match_id, bracket_type, battle_name,
+      team_a, team_b, winner, status_replay, cdn_url, discovered_at, updated_at
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT (session_id) DO UPDATE SET
+      battle_name = excluded.battle_name,
+      team_a = excluded.team_a,
+      team_b = excluded.team_b,
+      winner = COALESCE(excluded.winner, tss_battles.winner),
+      status_replay = COALESCE(excluded.status_replay, tss_battles.status_replay),
+      updated_at = excluded.updated_at
+  `).run(
+    input.sessionId,
+    input.tournamentId,
+    input.matchId,
+    input.bracketType,
+    input.battleName,
+    input.teamA,
+    input.teamB,
+    input.winner,
+    input.statusReplay,
+    input.cdnUrl,
+    input.nowSec,
+    input.nowSec,
+  )
+  return existing === undefined
+}
+
+export function listTssBattles(tournamentId: string, limit = 100): TssBattleRecord[] {
+  const rows = getDb().prepare(`
+    SELECT * FROM tss_battles
+    WHERE tournament_id = ?
+    ORDER BY discovered_at DESC
+    LIMIT ?
+  `).all(tournamentId, Math.max(1, Math.min(500, Math.floor(limit)))) as Parameters<typeof mapTssBattleRow>[0][]
+  return rows.map(mapTssBattleRow)
+}
+
+export function getPendingTssBattles(limit = 5): TssBattleRecord[] {
+  const rows = getDb().prepare(`
+    SELECT * FROM tss_battles
+    WHERE ingest_status = 'pending'
+    ORDER BY discovered_at DESC
+    LIMIT ?
+  `).all(Math.max(1, Math.min(50, Math.floor(limit)))) as Parameters<typeof mapTssBattleRow>[0][]
+  return rows.map(mapTssBattleRow)
+}
+
+export function markTssBattleIngest(
+  sessionId: string,
+  status: Exclude<TssBattleIngestStatus, 'pending'>,
+  options: { parsedJson?: string | null; error?: string | null; nowSec?: number } = {},
+): void {
+  const nowSec = options.nowSec ?? Math.floor(Date.now() / 1_000)
+  getDb().prepare(`
+    UPDATE tss_battles
+    SET ingest_status = ?,
+        parsed_json = COALESCE(?, parsed_json),
+        ingest_error = ?,
+        updated_at = ?
+    WHERE session_id = ?
+  `).run(status, options.parsedJson ?? null, options.error ?? null, nowSec, sessionId)
+}
+
+export function getTssBattleBySessionId(sessionId: string): TssBattleRecord | null {
+  const row = getDb().prepare('SELECT * FROM tss_battles WHERE session_id = ?')
+    .get(sessionId) as Parameters<typeof mapTssBattleRow>[0] | undefined
+  return row ? mapTssBattleRow(row) : null
 }

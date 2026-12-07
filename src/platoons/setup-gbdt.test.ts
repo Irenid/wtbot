@@ -104,6 +104,45 @@ test('leaf-wise histogram-subtracted GBDT builds valid DAGs, learns interactions
   assert.deepEqual(trainSetupGbdt(input, leafOpts).model, result.model)
 })
 
+test('a repeated Float32 bin edge stays in the same child after serializing a tree', () => {
+  const input = syntheticInput(120, 4)
+  input.baseOffset.fill(0)
+  for (let match = 0; match < input.winner.length; match++) {
+    const firstWins = match % 2 === 0
+    input.winner[match] = Number(firstWins)
+    for (let seat = 0; seat < SEATS; seat++) {
+      input.features[(match * SEATS + seat) * input.width] = (seat < PLATOON_SIZE) === firstWins ? 0.2 : 0.1
+    }
+  }
+  const fit = trainSetupGbdt({ ...input, columns: [0] }, { ...baseOptions, maxTrees: 1, maxDepth: 1 })
+  const restored = JSON.parse(JSON.stringify(fit.model)) as SetupGbdtModel
+  assert.equal(restored.trees[0]?.threshold[0], Math.fround(0.1))
+  assert.ok(evaluateSetupGbdt(restored, Float32Array.of(0.2)) > evaluateSetupGbdt(restored, Float32Array.of(0.1)))
+  assert.ok(fit.bestTuneLoss < 0.6)
+})
+
+test('match weights reduce the influence of delayed labels without weighting the tune split', () => {
+  const input = syntheticInput(120, 4)
+  const matchWeights = new Float32Array(input.winner.length).fill(1)
+  input.baseOffset.fill(0)
+  for (let match = 0; match < input.winner.length; match++) {
+    const strongFirst = match % 2 === 0
+    const delayed = match < 60
+    input.winner[match] = Number(strongFirst !== delayed)
+    matchWeights[match] = delayed ? 0.25 : match >= input.trainIndices.length ? 0.01 : 1
+    for (let seat = 0; seat < SEATS; seat++) {
+      input.features[(match * SEATS + seat) * input.width] = Number((seat < PLATOON_SIZE) === strongFirst)
+    }
+  }
+  const options = { ...baseOptions, maxTrees: 5, maxDepth: 1, halfLifeDays: null }
+  const unweighted = trainSetupGbdt({ ...input, columns: [0] }, options)
+  const weighted = trainSetupGbdt({ ...input, columns: [0], matchWeights }, options)
+  assert.ok(evaluateSetupGbdt(weighted.model, [1]) > evaluateSetupGbdt(weighted.model, [0]))
+  assert.ok(weighted.bestTuneLoss < unweighted.bestTuneLoss)
+  matchWeights.fill(1, input.trainIndices.length)
+  assert.deepEqual(trainSetupGbdt({ ...input, columns: [0], matchWeights }, options), weighted)
+})
+
 test('validSetupGbdtModel rejects malformed trees, cycles, out-of-range columns and bad limits', () => {
   const good: SetupGbdtModel = {
     maxAdjustment: 0.25,

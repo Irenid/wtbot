@@ -139,6 +139,24 @@ export const config = {
   companionCookie: process.env['WT_COMPANION_COOKIE'] ?? '',
   /** Fallback StatShark snapshot by a stable WT user id: what Gaijin's sources lack or when they fail. */
   statSharkPlayerStatsEnabled: envBoolean('STATSHARK_PLAYER_STATS_ENABLED', false),
+  /** Master toggle for automated CHAR service reads (requires WT_CHAR_SESSION_FILE). */
+  charEnabled: envBoolean('WT_CHAR_ENABLED', true),
+  /** Dedicated service-account CHAR session JSON (0600); empty disables automated CHAR reads. */
+  charSessionFile: process.env['WT_CHAR_SESSION_FILE']?.trim() ?? '',
+  /** Browser-free CHAR userstat provider (ano_get_public_userstat); runs only when CHAR service is configured. */
+  charPlayerStatsEnabled: envBoolean('WT_CHAR_PLAYER_STATS_ENABLED', true),
+  /** Anonymous site nickname autocomplete via Assistant search merged with local DB hits. */
+  playerAutocompleteEnabled: envBoolean('WT_PLAYER_AUTOCOMPLETE_ENABLED', true),
+  /** Anonymous game version monitor and CHAR config/BR sync (production + dev). */
+  patchMonitorEnabled: envBoolean('WT_PATCH_MONITOR_ENABLED', true),
+  /** Anonymous patchnotes and forum news monitor for /settings news channels. */
+  newsMonitorEnabled: envBoolean('WT_NEWS_MONITOR_ENABLED', true),
+  /** Optional anonymous TSS tournament tracker and tournament replay ingest. */
+  tssEnabled: envBoolean('WT_TSS_ENABLED', false),
+  /** Anonymous Steam online player count and optional CHAR World War status monitor. */
+  statusMonitorEnabled: envBoolean('WT_STATUS_MONITOR_ENABLED', true),
+  /** Optional Gaijin Store item GUIDs watched for discounts and price drops. */
+  storeWatchGuids: envCsvUnique('WT_STORE_WATCH_GUIDS'),
   /** A nick-only profile looks up its WT user id: public companion search, then the Replay API (WT_COOKIE). */
   playerIdLookupEnabled: envBoolean('WT_PLAYER_ID_LOOKUP_ENABLED', true),
   /** Operator-supplied account links for Discord voice features. */

@@ -155,12 +155,11 @@ Open: prove or disprove the RSS plateau for
   season and print what changed. `TIMING` comes from a live poll of
   warthunder.com and cannot be recomputed offline: repeat the poll when the
   site changes its caching.
-- **Not collected yet** (decide whether needed): player search
-  `searchplayers` (up to 100 nicknames by prefix, nickname only; needs the
-  browser) — nickname hints for `/api/player-stats`; the player leaderboard
+- **Not collected yet** (decide whether needed): the player leaderboard
   `community/leaderboard` (top 2,020 per mode and sorting, numbers rounded to
-  "105.0K"); WTCS `text/wtcsleaderboard` (esports);
-  `clan_activity_by_periods` (meaning unclear).
+  "105.0K"; exact per-mode CHAR leaderboard wrappers exist in
+  `src/player-stats/providers/char-profile.ts`); WTCS `text/wtcsleaderboard`
+  (esports); `clan_activity_by_periods` (meaning unclear).
 
 ## Product
 

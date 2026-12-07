@@ -11,9 +11,10 @@ import {
   normalizePlayerSearchKey, type ScoutSessionRosterRow, type ScoutTeamRow,
 } from '../db/index.js'
 import type { Locale } from '../i18n/index.js'
+import { recoverUnreadScoutNicksViaChar } from '../player-stats/char-identity.js'
 import { runWorkerTask, transferableCopy } from '../workers/pool.js'
 import { ensureUpdatedVehicleDict, vehicleInfo, type VehicleDict } from '../wrpl/vehicles.js'
-import { hasVehicleRatingVersion, vehicleBrOf } from '../wrpl/vehicle-ratings.js'
+import { vehicleBrOf } from '../wrpl/vehicle-ratings.js'
 import {
   capFlagPrior,
   DEFAULT_OPERATOR_FLAGS_PRIOR,
@@ -361,7 +362,7 @@ export function loadScoutHistory(squadron: ScoutSquadron, nowSec: number): Promi
   const dbPath = getDbWorkerPath()
   const value: Promise<ScoutHistory> = (dbPath === null
     ? Promise.resolve().then(() => {
-        const rows = getScoutTeamRows(squadron.tags, fromTs, toTs)
+        const rows = getScoutTeamRows(squadron.tags, fromTs, toTs, undefined, toTs)
         const stages = getScoutStages()
         const stage = recommendedStageAt(stages, nowSec)
         const capFrom = stage ? periodBounds(stage).from : nowSec - 7 * 86_400
@@ -373,7 +374,7 @@ export function loadScoutHistory(squadron: ScoutSquadron, nowSec: number): Promi
           const merged = new Map<string, number>()
           for (const period of priorStagePeriods(stages, stage, toTs)) {
             const w = period.exact ? 1 : 0.6
-            for (const [vid, cnt] of getScoutCapSpawns(period.from, period.to)) {
+            for (const [vid, cnt] of getScoutCapSpawns(period.from, period.to, undefined, toTs)) {
               merged.set(vid, (merged.get(vid) ?? 0) + cnt * w)
             }
           }
@@ -421,9 +422,17 @@ export interface ScoutReport {
   now: number
 }
 
+/** Eligibility is fixed at the forecast time. Each earlier spawn retains its own patch rating. */
+export function scoutVehicleRatings(vehicles: VehicleDict, at?: number) {
+  const forecast = vehicleBrOf(vehicles, at)
+  return {
+    brOf: (id: string) => forecast(id) ?? null,
+    battleBrOf: (battle: Pick<ScoutBattle, 'startTime' | 'gameVersion'>) => vehicleBrOf(vehicles, battle.startTime, battle.gameVersion),
+  }
+}
+
 export async function buildScoutReport(squadron: ScoutSquadron, hintNick: string | null, nowSec = Math.floor(Date.now() / 1000)): Promise<ScoutReport> {
   const [history, vehicles] = await Promise.all([loadScoutHistory(squadron, nowSec), ensureUpdatedVehicleDict('interactive')])
-  const currentBr = vehicleBrOf(vehicles)
   let hintUserId: string | undefined
   if (hintNick !== null && hintNick.trim() !== '') {
     const key = nickKey(hintNick)
@@ -438,8 +447,7 @@ export async function buildScoutReport(squadron: ScoutSquadron, hintNick: string
     stages: history.stages,
     classOf: (id) => vehicleInfo(vehicles, id).cls,
     nationOf: (id) => vehicleInfo(vehicles, id).country,
-    brOf: id => currentBr(id) ?? null,
-    battleBrOf: battle => vehicleBrOf(vehicles, battle.startTime, battle.gameVersion),
+    ...scoutVehicleRatings(vehicles),
     isPremiumOf: (id) => vehicleInfo(vehicles, id).modificationsIncluded === true,
     capSpawns: new Map(history.capSpawns),
     priorCapSpawns: history.priorCapSpawns.length > 0 ? new Map(history.priorCapSpawns) : undefined,
@@ -477,6 +485,8 @@ const ALLY_AIR_WINDOW_SEC = 14 * 86_400
 const ALLY_MIN_ROWS = 6
 /** Stop waiting for StatShark when the screenshot is too old for another update. */
 const STATSHARK_WAIT_MS = 3 * 60_000
+/** Bump when screenshot evidence changes without changing the model bundle format. */
+const IMAGE_PREDICTION_EVIDENCE_VERSION = 2
 
 /** StatShark refreshes for /scout pictures (src/index.ts wraps the lazy StatShark service). */
 export interface ScoutStatSharkSource {
@@ -496,6 +506,8 @@ export interface ScoutImageReport {
   /** All players guessed behind anonymiser names when two or more are recovered. */
   anonymousGuesses?: { userId: string; nick: string; fakeName: string }[] | undefined
   unread: string[]
+  /** Includes visually occupied rows without OCR text. */
+  unreadCount?: number
   /**
    * Flags read above the enemy team (the chances use them when they fit:
    * prediction.flags), and the enemy rows with an icon, whose players show
@@ -561,6 +573,26 @@ export function enemySeats(
     ...enemies.map((enemy) => ({ place: tied ? enemy.row : rank.get(enemy)!, inVehicle: inVehicle(enemy.row) })),
     ...unreadRows.map((row) => ({ place: tied ? row : null, inVehicle: inVehicle(row) })),
   ]
+}
+
+/** OCR can miss a whole name even when the eight-row board shows that player's status or stats. */
+export function enemyPredictionUnreadRows(
+  enemies: readonly { row: number }[],
+  unreadRows: readonly number[],
+  read: Pick<ScoreboardReadResult, 'rows' | 'enemyIcons' | 'enemyColumns'>,
+): readonly number[] {
+  if (read.rows !== TEAM_SIZE) return unreadRows
+  const represented = new Set([...enemies.map(({ row }) => row), ...unreadRows])
+  const extra: number[] = []
+  for (let row = 0; row < TEAM_SIZE; row++) {
+    if (represented.has(row)) continue
+    const columns = read.enemyColumns?.[row]
+    // A row icon or several readable stat cells establish a seat without an OCR name.
+    if (read.enemyIcons?.[row] || (columns && Object.values(columns).filter(value => value !== null).length >= 3)) {
+      extra.push(row)
+    }
+  }
+  return extra.length ? [...unreadRows, ...extra] : unreadRows
 }
 
 /** The own squadron's aircraft and helicopters per battle over its latest teams (its rows: getScoutTeamRows). */
@@ -630,7 +662,6 @@ export async function scoutFromImage(
   let flagsOf = vehicleFlags.get(vehicles)
   if (!flagsOf) vehicleFlags.set(vehicles, (flagsOf = dictionaryFlags(vehicles)))
   const enemyFlags = read.flags?.enemies ?? []
-  const enemyRows = [...read.enemies.map((match) => match.row), ...read.unreadRows]
   const enemySquadron = majoritySquadron(read.enemies)
   const allySquadron = majoritySquadron(read.allies)
   const missionLines = read.missionLines ?? []
@@ -641,6 +672,21 @@ export async function scoutFromImage(
   }
   // The players' rows (any cap) and StatShark battles are read again for the update.
   const build = async (lateSessionId?: string): Promise<ScoutImageReport> => {
+    // Fast bounded Nick Server / console external-ID recovery for unread enemy rows
+    // (e.g. recently renamed or console accounts absent from local replay history).
+    const charRecovered = read.unread.length > 0
+      ? await recoverUnreadScoutNicksViaChar(read.unread, 2_000)
+      : []
+    const charRecoveredIndices = new Set(charRecovered.map((entry) => entry.index))
+    const baseEnemies: { userId: string; nick: string; row: number }[] = [
+      ...read.enemies,
+      ...charRecovered
+        .filter((entry) => !read.enemies.some((existing) => existing.userId === entry.userId))
+        .map((entry) => ({ userId: entry.userId, nick: entry.nick, row: read.unreadRows[entry.index]! })),
+    ]
+    const remainingUnread = read.unread.filter((_, index) => !charRecoveredIndices.has(index))
+    const remainingUnreadRows = read.unreadRows.filter((_, index) => !charRecoveredIndices.has(index))
+
     const enemyTags = enemySquadron?.tags.slice(0, 8) ?? []
     const {
       anonymous, recovered, rows, stages, capSpawns, priorCapSpawns, previousCapRows,
@@ -650,16 +696,16 @@ export async function scoutFromImage(
         kind: 'read-scout-players',
         input: {
           dbPath,
-          userIds: read.enemies.map((m) => m.userId),
+          userIds: baseEnemies.map((m) => m.userId),
           fromTs: nowSec - IMAGE_BACKGROUND_WINDOW_SEC,
           toTs: nowSec + 1,
           lateSessionId,
           allyTags: allySquadron?.tags.slice(0, 8) ?? [],
           allyFromTs: nowSec - ALLY_AIR_WINDOW_SEC,
           enemyTags,
-          recognisedRows: read.enemies.map((m) => ({ userId: m.userId, row: m.row })),
-          unreadRows: read.unreadRows,
-          anonymous: { tags: enemyTags, unread: read.unread },
+          recognisedRows: baseEnemies.map((m) => ({ userId: m.userId, row: m.row })),
+          unreadRows: remainingUnreadRows,
+          anonymous: { tags: enemyTags, unread: remainingUnread },
         },
       },
       { priority: 'interactive', timeoutMs: 20_000 },
@@ -669,23 +715,23 @@ export async function scoutFromImage(
       ? recovered
       : (anonymous ? [{ ...anonymous, kind: 'anonymous' as const }] : [])
     const recoveredIndices = new Set(allRecovered.map((entry) => entry.index))
-    const enemies: { userId: string; nick: string; row: number }[] = [...read.enemies]
+    const enemies: { userId: string; nick: string; row: number }[] = [...baseEnemies]
     for (const entry of allRecovered) {
-      enemies.push({ userId: entry.userId, nick: entry.nick, row: read.unreadRows[entry.index]! })
+      enemies.push({ userId: entry.userId, nick: entry.nick, row: remainingUnreadRows[entry.index]! })
     }
     const anonymousGuesses = allRecovered
       .filter((entry) => entry.kind === 'anonymous')
-      .map((entry) => ({ userId: entry.userId, nick: entry.nick, fakeName: read.unread[entry.index]! }))
+      .map((entry) => ({ userId: entry.userId, nick: entry.nick, fakeName: remainingUnread[entry.index]! }))
     const ocrRecoveredCount = allRecovered.filter((entry) => entry.kind === 'ocr').length
-    const unread = read.unread.filter((_, index) => !recoveredIndices.has(index))
-    const unreadRows = read.unreadRows.filter((_, index) => !recoveredIndices.has(index))
+    const unread = remainingUnread.filter((_, index) => !recoveredIndices.has(index))
+    const unreadRows = enemyPredictionUnreadRows(enemies,
+      remainingUnreadRows.filter((_, index) => !recoveredIndices.has(index)), read)
+    const enemyRows = [...enemies.map(({ row }) => row), ...unreadRows]
     const capSpawnsMap = new Map(capSpawns)
     const priorCapSpawnsMap = priorCapSpawns.length > 0 ? new Map(priorCapSpawns) : undefined
     const lateReplay = rows.find((row) => row.ingestedAt > nowSec)
     const stage = recommendedStageAt(stages, nowSec)
-    const replayBr = lateReplay?.gameVersion && hasVehicleRatingVersion(vehicles, lateReplay.gameVersion)
-      ? vehicleBrOf(vehicles, lateReplay.startTime, lateReplay.gameVersion) : vehicleBrOf(vehicles, nowSec)
-    const brOf = (id: string) => replayBr(id) ?? null
+    const { brOf, battleBrOf } = scoutVehicleRatings(vehicles, nowSec)
     const flagPrior = enemyFlags.length > 0
       ? capFlagPrior(blendPriorCapSpawns(capSpawnsMap, undefined, stage?.maxBr ?? null, brOf), flagsOf) : null
     const allyFlagReadings = (read.flags?.allies ?? []).map((flag) => flag.candidates.map(({ icon, likelihood }) => ({ icon, likelihood })))
@@ -727,7 +773,7 @@ export async function scoutFromImage(
     const bundle = activeScoutWeights()
     const prediction = predictKnownTeam({
       players: enemies.map((m) => ({ userId: m.userId, nick: displayedNick(m.nick) })),
-      unknownPlayers: unread.length,
+      unknownPlayers: unreadRows.length,
       battles: scoutBattlesFromRows(history.filter((row) => row.startTime >= nowSec - IMAGE_HISTORY_WINDOW_SEC), 1, sessionSummaries),
       now: nowSec,
       stages,
@@ -750,7 +796,7 @@ export async function scoutFromImage(
       })),
       nationOf: (id) => vehicleInfo(vehicles, id).country,
       brOf,
-      battleBrOf: battle => vehicleBrOf(vehicles, battle.startTime, battle.gameVersion),
+      battleBrOf,
       isPremiumOf,
       opponentAir: allyAir(validAllyRows, vehicles),
       opponentCore: allySquadron?.core ?? null,
@@ -776,6 +822,7 @@ export async function scoutFromImage(
       anonymous: anonymousGuesses[0] ?? null,
       ...(anonymousGuesses.length > 1 ? { anonymousGuesses } : {}),
       unread,
+      ...(unread.length !== unreadRows.length ? { unreadCount: unreadRows.length } : {}),
       enemyFlags: {
         read: enemyFlags.length,
         rowsWithout: read.enemyIcons && enemyRows.filter((row) => read.enemyIcons![row]).length,
@@ -922,7 +969,7 @@ export function scoutModelHash(bundle: ScoutWeightsBundle = activeScoutWeights()
       OPPONENT_AIR_BATTLES, TEAM_POTENTIAL_MODEL, DEFAULT_CLASS_SHARES,
       STATSHARK_FRESH_SEC, IN_VEHICLE_WITH_ICON, IN_VEHICLE_WITHOUT_ICON, DEFAULT_OPERATOR_FLAGS_PRIOR, NATION_FLAG_SHARE,
       KILL_LIKELIHOODS, KILL_MOMENTS, KILL_MOMENT_UNKNOWN, CAPTURE_LIKELIHOOD, ASSIST_NO_KILL_LIKELIHOOD,
-      GROUP_MIN_SHARED, KNOWN_TEAM_MODEL_VERSION,
+      GROUP_MIN_SHARED, KNOWN_TEAM_MODEL_VERSION, IMAGE_PREDICTION_EVIDENCE_VERSION,
     ])).digest('hex').slice(0, 12)
     modelHashes.set(bundle, cached)
   }
@@ -954,7 +1001,7 @@ export function scoutPredictionRecord(report: ScoutImageReport): Record<string, 
       unseenChance: round4(player.unseenChance),
       ...(player.observedVehicle ? { observedVehicle: player.observedVehicle } : {}),
     })),
-    unread: report.unread.length,
+    unread: report.unreadCount ?? report.unread.length,
     anonymous: report.anonymous && { userId: report.anonymous.userId, fakeName: report.anonymous.fakeName },
     setup: {
       expected: Object.fromEntries(Object.entries(prediction.setup.expected).map(([cls, value]) => [cls, round4(value)])),

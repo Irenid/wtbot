@@ -1213,14 +1213,20 @@ function loadSquadrons(dbPath: string, dict: VehicleDict): {
 async function main(): Promise<void> {
   const args = process.argv.slice(2)
   const value = (flag: string) => (args.includes(flag) ? args[args.indexOf(flag) + 1] : undefined)
-  const valueFlags = ['--split', '--threads', '--vehicles', '--variants', '--fit-from', '--save-weights', '--load-weights', '--write-bundle']
+  const valueFlags = ['--split', '--until', '--threads', '--vehicles', '--variants', '--fit-from', '--save-weights', '--load-weights', '--write-bundle']
   const dbPath = args.find((arg, i) => !arg.startsWith('--') && !valueFlags.includes(args[i - 1] ?? ''))
   if (!dbPath || !existsSync(dbPath)) {
-    console.error('Usage: npm run scout:backtest -- <copy.db> [--fit | --fit-all] [--known-team [--statshark] [--unread-live] [--variants REGEX]] [--split YYYY-MM-DD] [--fit-from YYYY-MM-DD] [--threads N] [--vehicles data/wt-vehicles.json] [--save-weights path.json] [--load-weights path.json] [--write-bundle path.json]')
+    console.error('Usage: npm run scout:backtest -- <copy.db> [--fit | --fit-all] [--known-team [--fit-air | --fit-warm | --fit-first-vehicle] [--statshark] [--unread-live] [--variants REGEX]] [--split YYYY-MM-DD] [--until UTC] [--fit-from YYYY-MM-DD] [--threads N] [--vehicles data/wt-vehicles.json] [--save-weights path.json] [--load-weights path.json] [--write-bundle path.json]')
     process.exit(1)
   }
   const fitMode = args.includes('--fit-all') ? 'all' : args.includes('--fit') ? 'train' : null
+  const partialFits = (['air', 'warm', 'first-vehicle'] as const).filter(mode => args.includes(`--fit-${mode}`))
+  const partialFit = partialFits[0]
+  if (partialFit && (fitMode || partialFits.length > 1 || !args.includes('--known-team'))) {
+    throw new Error('Partial fitting requires --known-team and exactly one fit mode')
+  }
   const split = Date.parse(`${value('--split') ?? '2026-10-01'}T00:00:00Z`) / 1000
+  if (!Number.isSafeInteger(split) || split <= 0) throw new Error('Invalid --split date')
   const threads = Number(value('--threads') ?? availableParallelism())
   if (!Number.isSafeInteger(threads) || threads < 1) throw new Error('--threads must be a positive integer')
   const started = performance.now()
@@ -1231,10 +1237,19 @@ async function main(): Promise<void> {
     const variants = value('--variants')
     const fitFrom = value('--fit-from')
     const fitFromSec = fitFrom === undefined ? 0 : Date.parse(`${fitFrom}T00:00:00Z`) / 1000
-    if (!Number.isFinite(fitFromSec)) throw new Error('Invalid --fit-from date')
+    const untilValue = value('--until')
+    const until = untilValue === undefined ? Math.floor(Date.now() / 1000)
+      : Date.parse(untilValue.length === 10 ? `${untilValue}T00:00:00Z` : untilValue) / 1000
+    if (!Number.isSafeInteger(until) || (fitMode !== 'all' && until <= split) || until <= fitFromSec) {
+      throw new Error('--until must be after the study boundaries')
+    }
+    if (!Number.isSafeInteger(fitFromSec) || fitFromSec < 0 || ((partialFit || fitMode === 'train') && fitFromSec >= split)) {
+      throw new Error('Invalid --fit-from date')
+    }
     await knownTeamBacktest(dbPath, dict, split, {
-      fit: fitMode,
+      fit: partialFit ?? fitMode,
       fitFrom: fitFromSec,
+      until,
       statshark: args.includes('--statshark'),
       threads,
       variants: variants === undefined ? undefined : new RegExp(variants),

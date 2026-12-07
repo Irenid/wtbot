@@ -1,5 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite'
-import { stageAt, validBattleRating } from '../clan-season.js'
+import { stageAt } from '../clan-season.js'
 import { platoonEquipmentRosterReader, type PlatoonPlayerRow } from '../db/index.js'
 import { vehicleIdOfModel } from '../wrpl/player-events.js'
 import { plainClanTag } from '../wrpl/render-battle.js'
@@ -7,8 +7,7 @@ import type { VehicleDict } from '../wrpl/vehicles.js'
 import { vehicleBrOf, type VehicleBrOf } from '../wrpl/vehicle-ratings.js'
 import { PLATOON_SIZE } from './plan.js'
 import { SetupEquipmentHistory, type SetupEquipmentSeat } from './setup-equipment-history.js'
-import { SETUP_EQUIPMENT_HABITS, SETUP_EQUIPMENT_SYNERGY, setupEquipmentWeights, type SetupEquipmentFit } from './setup-equipment-model.js'
-import seed from './setup-equipment-seed.json' with { type: 'json' }
+import { setupEquipmentCorrectionRejected, setupEquipmentWeights, validatedEquipmentFit } from './setup-equipment-model.js'
 import { setupPreviousOpponent, type SetupOpponentHistory } from './setup-meta.js'
 import { setupNeuralRole } from './setup-neural-features.js'
 import type { SetupTrainingSlot } from './setup-neural-seats.js'
@@ -18,6 +17,7 @@ import type { Stage } from './strength.js'
 interface ReplayTime { sessionId: string; startTime: number; availableAt: number; winner: 1 | 2; gameVersion?: string }
 type EquipmentSide = { clan: string; seats: (SetupEquipmentSeat & { accountId: string })[]; air: number }
 interface EquipmentReplay extends ReplayTime { cap: number; sides: readonly EquipmentSide[] }
+const NEUTRAL_EQUIPMENT_SCORE: SetupEquipmentScoring = { pairScore: () => 0, maxDelta: 0 }
 
 function completeEquipmentSides(raw: string, vehicles: VehicleDict, brOf: VehicleBrOf): readonly EquipmentSide[] | undefined {
   const rows = JSON.parse(raw) as SetupTrainingSlot[]
@@ -45,27 +45,12 @@ function completeEquipmentSides(raw: string, vehicles: VehicleDict, brOf: Vehicl
     && sides[0]!.clan !== sides[1]!.clan ? sides : undefined
 }
 
-function validatedEquipmentFit(cap: number, now: number): SetupEquipmentFit | undefined {
-  if (seed.version !== 1 || !validBattleRating(cap)) return undefined
-  const weightsFit = (weights: readonly number[]) => weights.length === SETUP_EQUIPMENT_HABITS && weights.every(Number.isFinite)
-  const synergyFit = (weights: readonly number[] | undefined) =>
-    weights === undefined || (weights.length === SETUP_EQUIPMENT_SYNERGY && weights.every(Number.isFinite))
-  const candidates: readonly (SetupEquipmentFit | undefined)[] =
-    [seed.adaptive, seed.shared, seed.fits.find(candidate => candidate.cap === cap), seed.transfer]
-  return candidates.find(fit => fit
-    && fit.trainedThrough < fit.validatedThrough && fit.validatedThrough <= now && weightsFit(fit.weights)
-    && (fit.brWeights === undefined || weightsFit(fit.brWeights)) && synergyFit(fit.synergyWeights)
-    && Number.isFinite(fit.baselineSlope) && fit.baselineSlope > 0
-    && fit.blend > 0 && fit.blend <= 1 && Number.isFinite(fit.maxPairLogit) && fit.maxPairLogit > 0
-    && (fit.cold === undefined || (weightsFit(fit.cold.weights) && weightsFit(fit.cold.brWeights)
-      && synergyFit(fit.cold.synergyWeights) && Number.isFinite(fit.cold.maxPairLogit) && fit.cold.maxPairLogit > 0)))
-}
-
 /** Lazily read only the original replays of the selected eight, using the player's existing bounded history. */
 export function setupEquipmentProvider(cap: number, now: number, stages: readonly Stage[], rows: readonly PlatoonPlayerRow[],
   vehicles: VehicleDict, database?: DatabaseSync, opponents?: SetupOpponentHistory): SetupContext['equipmentFor'] {
   const fit = validatedEquipmentFit(cap, now)
   if (!fit || !rows.length) return undefined
+  const correctionRejected = setupEquipmentCorrectionRejected(cap, now)
   const histories = new Map<string, ReplayTime[]>()
   for (const { userId, sessionId, startTime, endTime, ingestedAt, won, team, gameVersion } of rows) {
     const availableAt = Math.max(endTime, ingestedAt)
@@ -110,15 +95,19 @@ export function setupEquipmentProvider(cap: number, now: number, stages: readonl
           const sideWon = Number(battle.winner === sideIndex + 1)
           const expected = opponents ? setupPreviousOpponent(opponents, battle.sessionId, sideIndex + 1)?.lineupExpected : undefined
           const outcomeResidual = expected !== undefined ? sideWon - expected : sideWon - 0.5
-          history.add(battle.availableAt, battle.cap, relevant, outcomeResidual)
+          history.add(battle.availableAt, battle.cap, relevant, outcomeResidual, battle.startTime)
         }
       }
     }
     let scoring: SetupEquipmentScoring | undefined
     if (shared) {
-      const capMatches = fit.cold ? history.capMatches(now, cap, accounts) : 0
-      const { weights, synergyWeights, maxDelta } = setupEquipmentWeights(fit, cap, capMatches)
-      scoring = { pairScore: history.pairScorer(now, cap, weights, synergyWeights), maxDelta }
+      // Keep same-roster search and alternatives when the learned correction fails at this BR.
+      if (correctionRejected) scoring = NEUTRAL_EQUIPMENT_SCORE
+      else {
+        const capMatches = fit.cold ? history.capMatches(now, cap, accounts) : 0
+        const { weights, synergyWeights, maxDelta } = setupEquipmentWeights(fit, cap, capMatches)
+        scoring = { pairScore: history.pairScorer(now, cap, weights, synergyWeights), maxDelta }
+      }
     }
     scorers.set(key, scoring)
     return scoring

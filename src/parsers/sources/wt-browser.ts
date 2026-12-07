@@ -2,7 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { createServer } from 'node:net'
 import { access, readFile } from 'node:fs/promises'
-import { resolve } from 'node:path'
+import { dirname, join, resolve } from 'node:path'
 import { chromium, type Browser, type BrowserContext, type Cookie, type Page, type Request } from 'playwright-core'
 import { writeFileAtomic } from '../../atomic-file.js'
 import { config } from '../../config.js'
@@ -35,7 +35,22 @@ import {
   sessionToken,
   type GseaSession,
 } from './wt-sign-in.js'
-import { finishGaijinLogin, isGaijinVerificationPage, recoverGaijinLogin } from './wt-gaijin-login.js'
+import {
+  finishGaijinLogin,
+  hasGaijinVerificationPrompt,
+  isGaijinVerificationPage,
+  readGaijinCredentials,
+  readGaijinCredentialsFile,
+  recoverGaijinLogin,
+  submitGaijinGsidConfirmation,
+  submitGaijinLoginForm,
+} from './wt-gaijin-login.js'
+import {
+  pollCharGsidResult,
+  saveCharSession,
+  startCharGsidSignIn,
+  type CharSession,
+} from './wt-char-session.js'
 import {
   browserExecutableCandidates,
   browserSpawnArgs,
@@ -1249,10 +1264,194 @@ export function wtBrowserUserAgent(): string | null {
   return state?.userAgent.trim() || null
 }
 
+const CHAR_CREDENTIALS_FILE = 'wt-char-login.json'
+const CHAR_RECOVERY_TIMEOUT_MS = 45_000
+
+export type CharBrowserRecoveryResult =
+  | { outcome: 'recovered'; session: CharSession }
+  | { outcome: 'needs-verification' | 'account-mismatch' | 'rejected' | 'failed' | 'unavailable'; reason: string }
+
+let charRecoveryTail: Promise<CharBrowserRecoveryResult> | null = null
+let charVerificationPage: Page | null = null
+
+/**
+ * Unattended CHAR JWT re-login through Gaijin's official GSID browser flow.
+ * Uses a dedicated `<dir>/wt-char-login.json` in an isolated context when
+ * present, otherwise reuses the parser browser's persistent `login.gaijin.net`
+ * session and `gaijin-login.json` / autofill. Never bypasses CAPTCHA or 2FA.
+ */
+export function recoverCharSessionThroughBrowser(options: {
+  sessionFile: string
+  expectedUserId?: string | null
+  signal?: AbortSignal
+}): Promise<CharBrowserRecoveryResult> {
+  if (!config.wtBrowserEnabled) {
+    return Promise.resolve({ outcome: 'unavailable', reason: 'WT_BROWSER_ENABLED is false' })
+  }
+  if (charRecoveryTail !== null) return charRecoveryTail
+  const run = runCharBrowserRecovery(options).finally(() => {
+    charRecoveryTail = null
+  })
+  charRecoveryTail = run
+  return run
+}
+
+async function runCharBrowserRecovery(options: {
+  sessionFile: string
+  expectedUserId?: string | null
+  signal?: AbortSignal
+}): Promise<CharBrowserRecoveryResult> {
+  let current: BrowserState
+  try {
+    current = await ensureBrowser()
+  } catch (error) {
+    return { outcome: 'failed', reason: safeErrorMessage(error) }
+  }
+
+  const dedicatedCredsFile = join(dirname(resolve(options.sessionFile)), CHAR_CREDENTIALS_FILE)
+  const dedicatedCreds = await readGaijinCredentialsFile(dedicatedCredsFile)
+  const sharedCreds = dedicatedCreds === null ? await readGaijinCredentials(profileDir()) : null
+
+  const previousPrompt = charVerificationPage
+  charVerificationPage = null
+  await previousPrompt?.close().catch(() => undefined)
+
+  let gsid: string
+  let loginUrl: string
+  try {
+    ;({ gsid, loginUrl } = await startCharGsidSignIn())
+  } catch (error) {
+    return { outcome: 'failed', reason: safeErrorMessage(error) }
+  }
+
+  const pollController = new AbortController()
+  const pollSignal = options.signal
+    ? AbortSignal.any([options.signal, pollController.signal])
+    : pollController.signal
+
+  let pollSettled = false
+  const pollPromise = pollCharGsidResult(gsid, {
+    timeoutMs: CHAR_RECOVERY_TIMEOUT_MS,
+    signal: pollSignal,
+  }).then(
+    (session) => {
+      pollSettled = true
+      return { ok: true as const, session }
+    },
+    (error: unknown) => {
+      pollSettled = true
+      return { ok: false as const, error }
+    },
+  )
+
+  let isolated: BrowserContext | null = null
+  let page: Page | null = null
+  let keepForVnc = false
+  let needsVerification = false
+  let submittedLogin = false
+  try {
+    const context = dedicatedCreds !== null
+      ? (isolated = await current.browser.newContext())
+      : current.context
+    if (isolated !== null) {
+      isolated.setDefaultNavigationTimeout(NAVIGATION_TIMEOUT_MS)
+      await isolated.route('**/*', async (route) => {
+        await (blockedOnSignIn(route.request()) ? route.abort() : route.continue()).catch(() => undefined)
+      })
+    }
+
+    page = await context.newPage()
+    const response = await page.goto(loginUrl, { waitUntil: 'domcontentloaded', timeout: NAVIGATION_TIMEOUT_MS })
+    const challenged = response?.status() === 403 && response.headers()['cf-mitigated'] === 'challenge'
+    if (challenged || await hasGaijinVerificationPrompt(page)) {
+      needsVerification = true
+    } else if (!pollSettled && response?.ok() === true) {
+      const formOutcome = await submitGaijinLoginForm(page, dedicatedCreds ?? sharedCreds)
+      if (formOutcome === 'verification-needed') {
+        needsVerification = true
+      } else if (formOutcome === 'submitted') {
+        submittedLogin = true
+        await page.waitForTimeout(2_000).catch(() => undefined)
+        if (!pollSettled && await hasGaijinVerificationPrompt(page)) needsVerification = true
+      } else {
+        // Already logged into login.gaijin.net: wait briefly for auto-authorization, else click a trusted confirm button once.
+        await page.waitForTimeout(2_000).catch(() => undefined)
+        if (!pollSettled) {
+          if (await hasGaijinVerificationPrompt(page)) {
+            needsVerification = true
+          } else {
+            await submitGaijinGsidConfirmation(page)
+          }
+        }
+      }
+    }
+
+    if (needsVerification) {
+      pollController.abort(new Error('Gaijin verification required'))
+      await pollPromise
+      if (isolated === null) {
+        charVerificationPage = page
+        keepForVnc = true
+      }
+      console.warn('[char] Automatic CHAR re-login needs verification in the browser (VNC)')
+      return { outcome: 'needs-verification', reason: 'Gaijin sign-in requested verification or CAPTCHA (VNC)' }
+    }
+
+    const result = await pollPromise
+    if (!result.ok) {
+      if (page && await hasGaijinVerificationPrompt(page)) {
+        if (isolated === null) {
+          charVerificationPage = page
+          keepForVnc = true
+        }
+        console.warn('[char] Automatic CHAR re-login needs verification in the browser (VNC)')
+        return { outcome: 'needs-verification', reason: 'Gaijin sign-in requested verification or CAPTCHA (VNC)' }
+      }
+      const outcome = submittedLogin ? 'rejected' : 'failed'
+      return { outcome, reason: safeErrorMessage(result.error) }
+    }
+
+    const session = result.session
+    if (
+      dedicatedCreds === null
+      && options.expectedUserId
+      && session.userId !== options.expectedUserId
+    ) {
+      console.warn(
+        `[char] Browser Gaijin account (${session.userId}) does not match saved CHAR session (${options.expectedUserId}); `
+        + `save dedicated credentials in ${CHAR_CREDENTIALS_FILE} or re-run wt:char login`,
+      )
+      return {
+        outcome: 'account-mismatch',
+        reason: 'Browser Gaijin account does not match the saved CHAR session account',
+      }
+    }
+
+    await saveCharSession(options.sessionFile, session)
+    console.log(
+      `[char] Re-authenticated CHAR service session automatically through Gaijin browser SSO (expires ${
+        new Date(session.expiresAt * 1000).toISOString()
+      })`,
+    )
+    return { outcome: 'recovered', session }
+  } catch (error) {
+    pollController.abort(error)
+    await pollPromise
+    return { outcome: 'failed', reason: safeErrorMessage(error) }
+  } finally {
+    if (!keepForVnc) await page?.close().catch(() => undefined)
+    await isolated?.close().catch(() => undefined)
+  }
+}
+
 /** Closes the browser on a normal shutdown, after a running check or sign-in (at most CLOSE_WAIT_MS). */
 export async function closeWtBrowser(): Promise<void> {
   await Promise.race([
-    Promise.all([clearanceTail.catch(() => undefined), renewalTail?.catch(() => undefined)]),
+    Promise.all([
+      clearanceTail.catch(() => undefined),
+      renewalTail?.catch(() => undefined),
+      charRecoveryTail?.catch(() => undefined),
+    ]),
     new Promise<void>((resolvePromise) => {
       const timer = setTimeout(resolvePromise, CLOSE_WAIT_MS)
       timer.unref()

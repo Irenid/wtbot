@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict'
 import { DatabaseSync } from 'node:sqlite'
 import test from 'node:test'
+import { STAGE_SWITCH_DELAY_SEC } from '../clan-season.js'
 import type { VehicleDict } from '../wrpl/vehicles.js'
-import { CrossStageVehicleHistory, lookupCrossVehicleMeta, lookupCrossVehiclePrior, readSetupVehiclePrior } from './setup-meta.js'
+import { CrossStageVehicleHistory, lookupCrossVehicleMeta, lookupCrossVehiclePrior, readSetupVehiclePrior, setupMatchHistory,
+  type SetupMetaSlot } from './setup-meta.js'
 
 const DAY = 86_400
 const START = Date.UTC(2026, 10, 23, 14) / 1000
@@ -142,6 +144,44 @@ test('cross-stage vehicle prior matches snapshot lookup bit-for-bit and smooths 
   assert.equal(lookupCrossVehiclePrior(snapshot, 'rival', 9.7), -exact)
   assert.equal(lookupCrossVehiclePrior(snapshot, 'mirror', 9.7), 0)
   assert.equal(lookupCrossVehiclePrior(snapshot, 'unknown', 9.7), 0)
+})
+
+test('late vehicle observations keep their original age after their result becomes available', () => {
+  const timely = new CrossStageVehicleHistory()
+  const delayed = new CrossStageVehicleHistory()
+  const arrived = START + 45 * DAY
+  const deltas = new Map([['favored@9.7', 1]])
+  const bases = new Map([['favored', 1]])
+  const seats = [{ vehKey: 'favored@9.7', vehId: 'favored', roleIdx: 0 as const, teamElo: 1,
+    relScore: 0.2, combat: 1, airKills: 0, surv: 1 }]
+  for (let i = 0; i < 16; i++) {
+    const start = START + i * 120
+    timely.observe(start, start + 60, 9.7, 1, 0.5, deltas, bases, seats)
+    delayed.observe(start, arrived, 9.7, 1, 0.5, deltas, bases, seats)
+  }
+  assert.deepEqual(Object.keys(delayed.snapshot(arrived)), [])
+  assert.equal(delayed.snapshotMeta(arrived), undefined)
+  assert.deepEqual(delayed.snapshot(arrived + 1), timely.snapshot(arrived + 1))
+  assert.deepEqual(delayed.snapshotMeta(arrived + 1), timely.snapshotMeta(arrived + 1))
+})
+
+test('a late replay does not reset the age of an individual lineup rating update', () => {
+  const stages = [{ startsAt: START - STAGE_SWITCH_DELAY_SEC, endsAt: START + 30 * DAY, maxBr: 9.7 }]
+  const seats = Array.from({ length: 16 }, (_, i): SetupMetaSlot =>
+    [i < 8 ? 1 : 2, i < 8 ? 'first' : 'second', null, String(i + 1)])
+  const played = START + DAY
+  const arrived = played + 21 * DAY
+  const prepare = (available: number) => {
+    const history = setupMatchHistory(stages, START, arrived + DAY)
+    for (let i = 0; i < 6; i++) history(START + i * 120, START + i * 120 + 60, i % 2 === 0 ? 1 : 2, seats)
+    history(played, available, 1, seats)
+    return history
+  }
+  const timely = prepare(played + 60)
+  const delayed = prepare(arrived)
+  const probe = (history: ReturnType<typeof prepare>, at: number) => history(at, arrived + DAY, 2, seats)?.opponents?.[0]?.lineupExpected
+  assert.notEqual(probe(timely, arrived), probe(delayed, arrived))
+  assert.equal(probe(timely, arrived + 1), probe(delayed, arrived + 1))
 })
 
 test('cross-stage vehicle meta preserves mirror-match signals, bridges BR patches and matches snapshots bit-for-bit', () => {

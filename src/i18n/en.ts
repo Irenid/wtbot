@@ -28,6 +28,10 @@ export const en: BotText = {
       description: 'Choose the bot\'s language on this server',
       language: 'The language of the bot\'s posts and commands here',
     },
+    market: {
+      description: 'Look up War Thunder Marketplace prices and order book',
+      item: 'Vehicle, camo, or item name (or market hash name)',
+    },
     ping: { description: 'Check that the bot is alive' },
     stats: { description: 'Bot and data collection statistics' },
     playerBoard: {
@@ -55,6 +59,9 @@ export const en: BotText = {
       voice: 'Voice channels the player board shows',
       voiceAdd: 'Show on the board the players of a voice channel, or of every one in a category',
       voiceRemove: 'Stop showing a voice channel or category on the board',
+      news: 'Channels for War Thunder patchnotes and news',
+      newsAdd: 'Post War Thunder patchnotes and official news in a channel',
+      newsRemove: 'Stop news and patchnote posts in a channel',
       stats: 'Channels showing a squadron\'s place and player count',
       statsSet: 'Create channels with a squadron\'s place and player count and the max BR',
       statsCategory: 'The category to create them in; empty: the top of the list (needs more permissions)',
@@ -68,6 +75,15 @@ export const en: BotText = {
       squadron: 'Squadron tag or name; empty: every squadron\'s battles',
       squadronRemove: 'Only this squadron\'s posts; empty: all of the channel\'s',
     },
+  },
+
+  news: {
+    patchnoteBadge: 'Patchnotes',
+    newsBadge: 'News',
+    forumBadge: 'Official Forum',
+    worldwarBadge: 'World War',
+    version: (version) => `Version ${version}`,
+    footer: 'War Thunder News & Updates',
   },
 
   language: {
@@ -118,6 +134,9 @@ export const en: BotText = {
       ? `The board no longer shows ${channel}.`
       : `The board no longer shows ${channel}: it shows every voice channel the bot can see again, ` +
         'except those some who see the board cannot see.',
+    newsAdded: (channel) => `${channel} will receive War Thunder patchnotes and official news in this server's language.`,
+    newsExists: (channel) => `${channel} already receives War Thunder patchnotes and news.`,
+    newsRemoved: (channel) => `${channel} gets no more War Thunder news posts.`,
     notSet: (channel) => `${channel} was not set up for that.`,
     statsNeedsPermissions: (permissions) =>
       `At the top of the list the bot needs ${permissions} on the server: it creates the channels open to everyone ` +
@@ -151,6 +170,8 @@ export const en: BotText = {
       battles: 'Battle posts',
       scout: 'Screenshots read in',
       voice: 'Voice channels on the board',
+      news: 'News and patchnotes',
+      noNews: 'off: /settings news add',
       playerBoard: 'Player board',
       stats: 'Place and rating channels',
       noStats: 'none: /settings stats set',
@@ -371,8 +392,8 @@ export const en: BotText = {
       side: (side) => `Enemy spawn ${side}`,
       unknownSide: 'Enemy spawn unconfirmed · both alternatives shown',
       teams: (count) => `Teams in the replay sample · ${count}`,
-      chanceLegend: 'Chance of at least one ground vehicle · ≥2 marks two or more',
-      namedGround: 'Individual cells · if starting in a ground vehicle',
+      chanceLegend: (radius) => `Chance of a ground vehicle within ${radius} m · ≥2 marks two or more`,
+      namedGround: (radius) => `Ground starts · chance within ${radius} m if using the listed vehicle`,
       namedAir: 'Air directions · if starting in that class',
       contextHint: 'For positions, include the mission title at the top left of Tab or attach a local map capture.',
       insufficient: 'Too few complete ground tracks',
@@ -527,5 +548,21 @@ export const en: BotText = {
       unknownAction: 'Unknown command action.',
       failed: 'Could not complete the board action. The details are in the bot log.',
     },
+  },
+
+  market: {
+    unavailable: 'Marketplace lookup is not configured on this bot.',
+    notFound: (query) => `No Marketplace listing found for "${query}".`,
+    error: 'Could not load Marketplace data right now. Try again shortly.',
+    bestSell: 'Lowest sell (ask)',
+    bestBuy: 'Highest buy (bid)',
+    spread: 'Spread',
+    orderBook: 'Top order book',
+    history24h: '24h trades',
+    history7d: '7d trades',
+    noOrders: 'No active orders',
+    noTrades: 'No recent trades',
+    otherMatches: 'Other matches',
+    footer: 'Gaijin Marketplace (GJN)',
   },
 }

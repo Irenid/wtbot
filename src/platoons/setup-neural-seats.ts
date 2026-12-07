@@ -6,7 +6,7 @@ import type { VehicleDict } from '../wrpl/vehicles.js'
 import { PLATOON_SIZE } from './plan.js'
 import type { SetupNeuralExamples } from './setup-neural-data.js'
 import {
-  SETUP_CROSS_VEHICLE_META_SIZE, ZERO_CROSS_VEHICLE_META, type SetupCrossVehicleMeta, type SetupPreviousOpponent,
+  SETUP_CROSS_VEHICLE_META_SIZE, ZERO_CROSS_VEHICLE_META, setupOpponentSampleAt, type SetupCrossVehicleMeta, type SetupPreviousOpponent,
 } from './setup-meta.js'
 import {
   SETUP_NEURAL_HISTORY_ROWS, SETUP_NEURAL_HISTORY_SEC, SETUP_NEURAL_OPENING_ROWS, SetupNeuralHistory,
@@ -139,6 +139,7 @@ export function setupTrainingSeats(size: number) {
   return {
     head: setupSharedArray(Int32Array, size), at: setupSharedArray(Uint32Array, size),
     cap: setupSharedArray(Uint8Array, size), vehicle: setupSharedArray(Uint16Array, size), br: setupSharedArray(Uint8Array, size),
+    maxBr: setupSharedArray(Uint8Array, size),
     psr: setupSharedArray(Float64Array, size), prior: setupSharedArray(Float64Array, size),
     crossPrior: setupSharedArray(Float32Array, size),
     crossMeta: setupSharedArray(Float32Array, size * SETUP_CROSS_VEHICLE_META_SIZE),
@@ -156,7 +157,7 @@ export interface SetupTrainingFeatures {
   output: Output
   width: number
   /** Start of this match's completed observations, in the same seat order as its forecasts. */
-  openingRows?: Uint32Array
+  matchHistoryRows?: Uint32Array
   /** A fit can supervise on opening outcomes without depending on replay blobs at inference time. */
   includeOpeningInputs?: boolean
   transfer?: boolean
@@ -167,7 +168,10 @@ function forecastSeat({ histories, catalog, width, includeOpeningInputs, transfe
   const cap = seats.cap[index]! / 10
   const opening = catalog[seats.vehicle[index]!]!
   const summary = new SetupNeuralHistory(cap, startsAt, opening, !transfer)
+  // Cold-start weights project away BR history. The recommendation still uses its cap-aware base score.
+  const servingBaseline = transfer ? new SetupNeuralHistory(cap, startsAt, opening) : undefined
   const cutoff = startsAt - SETUP_NEURAL_HISTORY_SEC
+  const opponentSampleAt = setupOpponentSampleAt(startsAt)
   let accepted = 0
   let decided = 0
   let next = seats.head[index]!
@@ -186,29 +190,27 @@ function forecastSeat({ histories, catalog, width, includeOpeningInputs, transfe
     const pastBr = row.br[offset]!
     const expected = row.expected[offset]!
     const lineupExpected = row.lineupExpected[offset]!
-    summary.add(started, pastCap === 0 ? undefined : pastCap / 10, catalog[row.vehicle[offset]!],
+    const observation = [started, pastCap === 0 ? undefined : pastCap / 10, catalog[row.vehicle[offset]!],
       row.win[offset]!, row.kills[offset]!, row.deaths[offset]!, row.assists[offset]!,
       row.captures[offset]!, row.teamKills[offset]!, row.disconnects[offset]!,
       row.airKills[offset]!, row.scorePerMinute[offset]!, row.relativeScore[offset]!,
-      transfer || Number.isNaN(expected) ? undefined : { expected, strength: row.opponent[offset]!,
+      transfer || row.availableAt[offset]! >= opponentSampleAt || Number.isNaN(expected) ? undefined : { expected, strength: row.opponent[offset]!,
         ...(Number.isNaN(lineupExpected) ? {} : { lineupExpected }) },
       // Archive recovery attests to scoreboard rows. The blob can come from a later reparse.
       !transfer && includeOpeningInputs !== false && decided <= SETUP_NEURAL_OPENING_ROWS && row.openingAt[offset]! < startsAt ? row.openingOutcome[offset] : 0,
-      pastBr === 0 ? null : pastBr / 10)
+      pastBr === 0 ? null : pastBr / 10] satisfies Parameters<SetupNeuralHistory['add']>
+    summary.add(...observation)
+    servingBaseline?.add(...observation)
   }
   const br = seats.br[index]! / 10
+  const maxBr = seats.maxBr[index]! / 10
   const vehicle = { ...opening.info }
-  if (br === 0) {
-    delete vehicle.groundRbBr
-    delete vehicle.groundRbMaxBr
-  } else {
-    const headroom = opening.info.groundRbBr !== undefined && opening.info.groundRbMaxBr !== undefined
-      ? Math.max(0, opening.info.groundRbMaxBr - opening.info.groundRbBr) : 0
-    vehicle.groundRbBr = br
-    if (headroom > 0) vehicle.groundRbMaxBr = Math.round(10 * (br + headroom)) / 10
-    else delete vehicle.groundRbMaxBr
-  }
+  if (br === 0) delete vehicle.groundRbBr
+  else vehicle.groundRbBr = br
+  if (maxBr === 0) delete vehicle.groundRbMaxBr
+  else vehicle.groundRbMaxBr = maxBr
   const psr = seats.psr[index]!
+  const rating = Number.isNaN(psr) ? null : psr
   const crossPrior = transfer ? 0 : seats.crossPrior[index]!
   const metaOff = index * SETUP_CROSS_VEHICLE_META_SIZE
   const crossMeta: SetupCrossVehicleMeta = transfer
@@ -217,14 +219,15 @@ function forecastSeat({ histories, catalog, width, includeOpeningInputs, transfe
       seats.crossMeta[metaOff]!, seats.crossMeta[metaOff + 1]!, seats.crossMeta[metaOff + 2]!,
       seats.crossMeta[metaOff + 3]!, seats.crossMeta[metaOff + 4]!, seats.crossMeta[metaOff + 5]!, seats.crossMeta[metaOff + 6]!,
     ]
-  const seat = summary.seat(opening.role, opening.id, vehicle, Number.isNaN(psr) ? null : psr, width, crossPrior, br === 0 ? null : br, crossMeta)
-  if (seat.supported && !transfer) seat.baseline += seats.prior[index]!
+  const seat = summary.seat(opening.role, opening.id, vehicle, rating, width, crossPrior, br === 0 ? null : br, crossMeta)
+  if (servingBaseline) seat.baseline = servingBaseline.seat(opening.role, opening.id, vehicle, rating, width).baseline
+  if (seat.supported) seat.baseline += seats.prior[index]!
   return seat
 }
 
 /** Each worker owns disjoint match and pair indices. Striding mixes sparse and dense history periods. */
 export function writeSetupTrainingFeatures(work: SetupTrainingFeatures, offset = 0, stride = 1): void {
-  const { matches, pairs, output, width, openingRows, histories } = work
+  const { matches, pairs, output, width, matchHistoryRows, histories } = work
   for (let match = offset; match < output.baseline.length; match += stride) {
     let baseline = 0
     for (let slot = 0; slot < SLOTS; slot++) {
@@ -232,8 +235,8 @@ export function writeSetupTrainingFeatures(work: SetupTrainingFeatures, offset =
       const seat = forecastSeat(work, matches, index)
       output.features.set(seat.features, index * width)
       output.support[index] = Number(seat.supported)
-      if (openingRows && output.openingTargets) {
-        const observation = openingRows[match]! + slot
+      if (matchHistoryRows && output.openingTargets) {
+        const observation = matchHistoryRows[match]! + slot
         const row = histories[Math.floor(observation / CHUNK_SIZE)]!
         const position = observation % CHUNK_SIZE
         // Recovered scoreboard availability does not attest to a blob from a later reparse.

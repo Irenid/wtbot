@@ -46,11 +46,12 @@ const PERMISSION_FLAGS: Readonly<Record<PermissionKey, bigint>> = {
   connect: PermissionFlagsBits.Connect,
 }
 
-/** What each kind needs: battle posts send a PNG; screenshot answers reply with an embed. */
+/** What each kind needs: battle posts send a PNG; screenshot answers and news reply with an embed. */
 const NEEDS: Readonly<Record<GuildChannelKind, readonly PermissionKey[]>> = {
   battles: ['view', 'send', 'attach'],
   scout: ['view', 'send', 'embed', 'history'],
   voice: ['view'],
+  news: ['view', 'send', 'embed'],
 }
 
 /**
@@ -141,6 +142,17 @@ export const settings: Command = {
           .setName('remove')
           .setDescription(c.voiceRemove)
           .addChannelOption((option) => option.setName('channel').setDescription(c.channel).addChannelTypes(...VOICE_CHANNELS).setRequired(true))))
+      .addSubcommandGroup((group) => group
+        .setName('news')
+        .setDescription(c.news)
+        .addSubcommand((sub) => sub
+          .setName('add')
+          .setDescription(c.newsAdd)
+          .addChannelOption((option) => option.setName('channel').setDescription(c.channel).addChannelTypes(...TEXT_CHANNELS).setRequired(true)))
+        .addSubcommand((sub) => sub
+          .setName('remove')
+          .setDescription(c.newsRemove)
+          .addChannelOption((option) => option.setName('channel').setDescription(c.channel).addChannelTypes(...TEXT_CHANNELS).setRequired(true))))
       .addSubcommandGroup((group) => group
         .setName('stats')
         .setDescription(c.stats)
@@ -233,7 +245,9 @@ export const settings: Command = {
         ? t.battlesRemoved(mention)
         : kind === 'scout'
           ? t.scoutRemoved(mention)
-          : t.voiceRemoved(mention, guildChannels('voice', interaction.guildId).length > 0)
+          : kind === 'news'
+            ? t.newsRemoved(mention)
+            : t.voiceRemoved(mention, guildChannels('voice', interaction.guildId).length > 0)
       await interaction.editReply(reply)
       return
     }
@@ -260,9 +274,11 @@ export const settings: Command = {
         ? (added
           ? t.scoutAdded(mention, !interaction.client.options.intents.has(GatewayIntentBits.MessageContent))
           : t.scoutExists(mention))
-        : (added
-          ? t.voiceAdded(mention, hiddenOnBoard(interaction.guild, channel.id), channel.type === ChannelType.GuildCategory)
-          : t.voiceExists(mention))
+        : kind === 'news'
+          ? (added ? t.newsAdded(mention) : t.newsExists(mention))
+          : (added
+            ? t.voiceAdded(mention, hiddenOnBoard(interaction.guild, channel.id), channel.type === ChannelType.GuildCategory)
+            : t.voiceExists(mention))
     await interaction.editReply(reply)
   },
 }
@@ -416,6 +432,7 @@ async function showEmbed(interaction: ChatInputCommandInteraction<'cached'>, t: 
   }
   const scout = guildChannels('scout', guild.id)
   const voice = guildChannels('voice', guild.id)
+  const news = guildChannels('news', guild.id)
   const board = getPlayerStatBoard(guild.id)
   const statsClan = squadronStatsSquadron(guild.id)
   const platoons = platoonSettings(guild.id)
@@ -443,6 +460,7 @@ async function showEmbed(interaction: ChatInputCommandInteraction<'cached'>, t: 
             (guild.channels.cache.get(row.channelId)?.type === ChannelType.GuildCategory ? ` ${s.wholeCategory}` : '') +
             (boardSees(row.channelId) ? '' : ` ${s.hiddenOnBoard}`))).join('\n')),
       },
+      { name: s.news, value: value(news.length === 0 ? s.noNews : news.map((row) => line('news', row.channelId)).join('\n')) },
       { name: s.playerBoard, value: board === null || !board.enabled ? s.noBoard : `<#${board.channelId}>` },
       {
         name: s.stats,

@@ -16,7 +16,9 @@ const COMPANION_ORIGIN = 'https://companion-app.warthunder.com'
 const SEARCH_URL = `${COMPANION_ORIGIN}/call/`
 const PROFILE_MAX_BYTES = 4 * 1024 * 1024
 const SEARCH_MAX_BYTES = 512 * 1024
-const MAX_SEARCH_RESULTS = 100
+const SEARCH_REQUEST_COUNT = 100
+// Companion merges matches across platform shards and returns up to ~3x the requested count.
+const MAX_SEARCH_RESPONSE_ENTRIES = 1_000
 
 export const COMPANION_PROFILE_SOURCE = 'companion-profile'
 export const COMPANION_PROFILE_PARSER_VERSION = 'wt-companion-profile-v1'
@@ -61,7 +63,7 @@ class CompanionHttpError extends Error {
 
 function positiveUserId(value: string): string {
   const normalized = value.trim()
-  if (!/^\d+$/.test(normalized)) throw new Error(`Неверный WT user id: ${value}`)
+  if (!/^\d+$/.test(normalized)) throw new Error(`Invalid WT user id: ${value}`)
   return normalized
 }
 
@@ -75,8 +77,8 @@ function parseSearchResponse(value: unknown): PlayerReference[] {
   }
   const result: PlayerReference[] = []
   for (const [rawUserId, rawNick] of Object.entries(value as CompanionSearchResponse)) {
-    if (result.length >= MAX_SEARCH_RESULTS) {
-      throw new Error(`companion search: more than ${MAX_SEARCH_RESULTS} results`)
+    if (result.length >= MAX_SEARCH_RESPONSE_ENTRIES) {
+      throw new Error(`companion search: more than ${MAX_SEARCH_RESPONSE_ENTRIES} results`)
     }
     if (!/^\d+$/.test(rawUserId) || typeof rawNick !== 'string' || rawNick.trim() === '') continue
     const nick = rawNick.trim()
@@ -98,16 +100,16 @@ async function fetchCompanionSearch(nickname: string): Promise<PlayerReference[]
 }
 
 /**
- * Accounts whose nick starts with `nickname` (any case), at most
- * MAX_SEARCH_RESULTS: a full list may omit the exact nick. Public, no cookie;
- * [] when none.
+ * Accounts whose nick starts with `nickname` (any case). Upstream asks for
+ * SEARCH_REQUEST_COUNT per shard (observed up to 300 rows): a full list may
+ * still omit the exact nick. Public, no cookie; [] when none.
  */
 export async function searchCompanionNicks(nickname: string): Promise<PlayerReference[]> {
   const url = new URL(SEARCH_URL)
   url.search = new URLSearchParams({
     classname: 'eaw_Contacts',
     method: 'jzx_findUsersByNickPrefix',
-    count: String(MAX_SEARCH_RESULTS),
+    count: String(SEARCH_REQUEST_COUNT),
     nick: nickname,
     v: '9',
   }).toString()
@@ -131,7 +133,7 @@ function requireCookie(cookie: string): string {
   const normalized = cookie.trim()
   if (normalized === '') {
     throw new CompanionProfileAuthError(
-      'companion profile требует WT_COMPANION_COOKIE сессии официального companion-app',
+      'companion profile requires an authenticated WT_COMPANION_COOKIE session',
     )
   }
   return normalized
@@ -214,13 +216,13 @@ export class CompanionProfileProvider implements PlayerStatsProvider {
 
   resolvePlayer(nick: string): Promise<PlayerReference[]> {
     const normalized = nick.trim()
-    if (normalized === '') return Promise.reject(new Error('Ник companion-профиля не может быть пустым'))
+    if (normalized === '') return Promise.reject(new Error('Companion profile nickname cannot be empty'))
     return this.search(normalized)
   }
 
   async fetchPlayerStats(player: PlayerReference): Promise<RawPlayerStats> {
     if (player.source !== this.source) {
-      throw new Error(`PlayerReference источника ${player.source} нельзя передать в ${this.source}`)
+      throw new Error(`Cannot pass a PlayerReference from ${player.source} to ${this.source}`)
     }
     const userId = player.wtUserId ?? player.sourcePlayerId
     const fetchedAt = this.now()
@@ -231,7 +233,7 @@ export class CompanionProfileProvider implements PlayerStatsProvider {
         sourceUpdatedAt: null,
         status: 'not_found',
         rawJson: null,
-        error: 'companion profile требует числовой WT user id',
+        error: 'companion profile requires a numeric WT user id',
         normalized: null,
       }
     }

@@ -42,6 +42,7 @@ test('one BR-conditioned equipment fit uses complete earlier replays at every le
     }
     const rows = getPlatoonPlayerRows(own, startsAt, now + 120, database, { finishedSquadronOnly: true })
     const seats = own.map(accountId => ({ accountId, vehicleId: 'tank', role: 'tank' as const }))
+    const reviewedAt = seed.rejectedCaps.find(review => review.cap === 8.7)!.checkedThrough
     const scores = []
     for (const cap of [4.7, 5.7, 6.3, 7.3, 8.7, 9.7, 10.7, 12, 14.7, 25.5]) {
       const stages = [{ startsAt: startsAt - STAGE_SWITCH_DELAY_SEC - 3_600, endsAt: now + 86_400, maxBr: cap }]
@@ -53,6 +54,15 @@ test('one BR-conditioned equipment fit uses complete earlier replays at every le
       const scoring = setupEquipmentProvider(cap, now, stages, rows, vehicles, database)?.(own)
       assert.equal(scoring?.pairScore(seats[0]!, seats[1]!), expected)
       assert.equal(scoring?.maxDelta, maxDelta)
+      const reviewed = setupEquipmentProvider(cap, reviewedAt, stages, rows, vehicles, database)?.(own)
+      assert.ok(reviewed)
+      if (cap === 8.7) {
+        assert.equal(reviewed.pairScore(seats[0]!, seats[1]!), 0)
+        assert.equal(reviewed.maxDelta, 0)
+      } else {
+        assert.ok(reviewed.pairScore(seats[0]!, seats[1]!) > 0)
+        assert.ok(reviewed.maxDelta > 0)
+      }
       scores.push(expected)
     }
     assert.equal(scores.length, 10)

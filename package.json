@@ -38,6 +38,8 @@
     "verify:player-stats-provider": "tsx src/analysis/player-stats-provider-smoke.ts",
     "verify:player-stats-live": "tsx src/analysis/player-stats-live-smoke.ts",
     "verify:statshark-live": "tsx src/analysis/statshark-live-smoke.ts",
+    "wt:char": "tsx src/analysis/wt-char-api.ts",
+    "wt:companion": "tsx src/analysis/wt-local-companion.ts",
     "verify:player-stats-api": "tsx src/analysis/player-stats-api-smoke.ts",
     "verify:site-db": "tsx src/analysis/site-db-explain.ts",
     "verify:site-api": "tsx src/analysis/site-api-smoke.ts",

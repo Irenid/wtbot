@@ -14,10 +14,17 @@ import {
   type PlayerProfilePage,
 } from './sources/wt-player.js'
 import { WtRequestError } from './sources/wt-request.js'
+import { CharReadError, type CharReadResponse } from './sources/wt-char-read.js'
+import {
+  CharServiceUnavailableError,
+  type CharServiceStatus,
+  type CharServiceUnavailableCode,
+  type ServiceCharReadAction,
+} from './sources/wt-char-service.js'
 
 const STATUS_POLL_MS = 1_000
 const STATUS_TIMEOUT_MS = 2_000
-const MAX_JSON_BYTES = 12 * 1024 * 1024
+const MAX_JSON_BYTES = 24 * 1024 * 1024
 const PROFILE_SOCKET_GRACE_MS = 30_000
 const PROFILE_SOCKET_RETRY_MS = 500
 
@@ -74,12 +81,21 @@ export class ParserServiceClient {
       return await readResponseJson<T>(response, MAX_JSON_BYTES, 'Parser service response')
     } catch (error) {
       if (!(error instanceof ParserRpcError)) throw error
-      const { remoteName, message, status } = error
+      const { remoteName, message, status, code } = error
       if (remoteName === 'PlayerNotFoundError') throw new PlayerNotFoundError(message)
       if (remoteName === 'PlayerSchemaError') throw new PlayerSchemaError(message)
       if (remoteName === 'PlayerSessionError') throw new PlayerSessionError(message)
       if (remoteName === 'PlayerHttpError' && typeof status === 'number') throw new PlayerHttpError(status, message)
       if (remoteName === 'WtRequestError' && typeof status === 'number') throw new WtRequestError(status, false, message)
+      if (remoteName === 'CharReadError' && typeof status === 'number') {
+        throw new CharReadError(status, code ?? 'REMOTE_ERROR')
+      }
+      if (remoteName === 'CharServiceUnavailableError') {
+        throw new CharServiceUnavailableError(
+          (code as CharServiceUnavailableCode | undefined) ?? 'CHAR_NOT_CONFIGURED',
+          message,
+        )
+      }
       throw error
     }
   }
@@ -117,6 +133,14 @@ export class ParserServiceClient {
 
   collectPlayerItem(nickname: string): Promise<ParsedItem> {
     return this.json('player-item', nickname, 110_000)
+  }
+
+  charRead(action: ServiceCharReadAction, target?: string): Promise<CharReadResponse> {
+    return this.json('char-read', { action, target }, 90_000)
+  }
+
+  charStatus(): CharServiceStatus | null {
+    return this.current?.wtTransport.charService ?? null
   }
 
   async fetchRatings(tags: string[], options: ClanRatingsOptions): Promise<Map<string, ClanRating>> {

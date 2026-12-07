@@ -1,4 +1,12 @@
-import { listBotStateKeys } from '../db/index.js'
+import {
+  getClanByClanId,
+  getClanIdsByCore,
+  listBotStateKeys,
+  saveClanLeaderboard,
+  saveClanLogEvents,
+} from '../db/index.js'
+import { isCharServiceReady } from '../parsers/sources/wt-char-service.js'
+import { fetchCharClanLog, fetchCharClansShortInfo } from '../parsers/sources/wt-clans-char.js'
 import { findSquadrons } from '../scout/report.js'
 import { fetchRatingsForTags } from '../wrpl/clan-info.js'
 import { guildChannels } from './guild-settings.js'
@@ -26,6 +34,8 @@ export interface FollowedRosterDeps {
   /** A core's decorated tags as replays name them; empty — the dictionary does not know it. */
   tagsOf: (core: string) => string[]
   fetchRatings: (tags: string[]) => Promise<unknown>
+  /** Optional CHAR batch short-info & rename log sync for followed squadrons. */
+  syncCharMetadata?: (cores: readonly string[]) => Promise<void>
 }
 
 /** The cores every server's /settings name, each once. */
@@ -42,6 +52,51 @@ export function followedSquadrons(): string[] {
   return [...cores]
 }
 
+const CHAR_LOG_REFRESH_SEC = 6 * 60 * 60
+const lastFollowedLogSync = new Map<number, number>()
+
+async function syncFollowedSquadronsViaChar(cores: readonly string[]): Promise<void> {
+  if (!isCharServiceReady() || cores.length === 0) return
+  const clanIds: number[] = []
+  const seen = new Set<number>()
+  for (const core of cores) {
+    for (const id of getClanIdsByCore(core)) {
+      if (seen.has(id)) continue
+      seen.add(id)
+      clanIds.push(id)
+    }
+  }
+  if (clanIds.length === 0) return
+  const nowSec = Math.floor(Date.now() / 1_000)
+  try {
+    const cards = await fetchCharClansShortInfo(clanIds)
+    const rated = cards
+      .filter((entry) => entry.rating !== null)
+      .map((entry) => {
+        if (entry.position !== null || !entry.clanId) return entry
+        const existing = getClanByClanId(entry.clanId)
+        return existing?.position != null ? { ...entry, position: existing.position } : entry
+      })
+    if (rated.length > 0) {
+      saveClanLeaderboard(rated, nowSec, { targeted: true })
+    }
+  } catch (error) {
+    console.warn(`[rosters] CHAR batch short-info failed: ${error instanceof Error ? error.message : String(error)}`)
+  }
+  for (const clanId of clanIds) {
+    if (stopping) return
+    const last = lastFollowedLogSync.get(clanId) ?? 0
+    if (nowSec - last < CHAR_LOG_REFRESH_SEC) continue
+    try {
+      const log = await fetchCharClanLog(clanId, 30)
+      if (log.events.length > 0) saveClanLogEvents(clanId, log.events)
+      lastFollowedLogSync.set(clanId, nowSec)
+    } catch (error) {
+      console.warn(`[rosters] CHAR clan log failed for ${clanId}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+}
+
 const defaultDeps: FollowedRosterDeps = {
   squadrons: followedSquadrons,
   // findSquadrons ranks partial matches too: only the squadron of exactly this core.
@@ -50,6 +105,7 @@ const defaultDeps: FollowedRosterDeps = {
     return squadron?.core === core ? squadron.tags.slice(0, MAX_TAGS) : []
   },
   fetchRatings: (tags) => fetchRatingsForTags(tags),
+  syncCharMetadata: syncFollowedSquadronsViaChar,
 }
 
 let firstTimer: NodeJS.Timeout | null = null
@@ -59,7 +115,8 @@ let stopping = false
 
 /** One pass over the followed squadrons, one after another (the shared queue spaces the requests anyway). */
 export async function refreshFollowedRosters(deps: FollowedRosterDeps = defaultDeps): Promise<void> {
-  for (const core of deps.squadrons()) {
+  const cores = deps.squadrons()
+  for (const core of cores) {
     if (stopping) return
     const tags = deps.tagsOf(core)
     if (tags.length === 0) continue
@@ -67,6 +124,13 @@ export async function refreshFollowedRosters(deps: FollowedRosterDeps = defaultD
       await deps.fetchRatings(tags)
     } catch (error) {
       console.warn(`[rosters] the roster of ${core} was not read: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+  if (!stopping && deps.syncCharMetadata) {
+    try {
+      await deps.syncCharMetadata(cores)
+    } catch (error) {
+      console.warn(`[rosters] CHAR metadata sync failed: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 }

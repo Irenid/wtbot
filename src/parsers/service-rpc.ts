@@ -22,6 +22,7 @@ export class ParserRpcError extends Error {
     readonly remoteName: string,
     readonly status: number | null | undefined = undefined,
     readonly retryAfterMs: number | undefined = undefined,
+    readonly code: string | undefined = undefined,
   ) {
     super(message)
     this.name = 'ParserRpcError'
@@ -52,12 +53,14 @@ function sendJson(response: ServerResponse, status: number, value: unknown): voi
 function sendError(response: ServerResponse, error: unknown): void {
   const detail = error instanceof Error ? error : new Error('Parser request failed')
   const status = 'status' in detail ? detail.status : undefined
+  const rawCode = 'code' in detail && typeof detail.code === 'string' ? detail.code.slice(0, 96) : undefined
   sendJson(response, detail instanceof InvalidRequest ? detail.status : 500, {
     error: {
       name: detail.name.slice(0, 128),
       message: detail.message.slice(0, 1_000),
       status: status === null ? null : finite(status),
       retryAfterMs: 'retryAfterMs' in detail ? finite(detail.retryAfterMs) : undefined,
+      code: rawCode,
     },
   })
 }
@@ -251,10 +254,12 @@ export async function callParserRpc(
     throw new ParserRpcError(`Parser service returned HTTP ${status}`, 'ParserRpcProtocolError', status)
   }
   const remoteStatus = failure['status']
+  const remoteCode = typeof failure['code'] === 'string' ? failure['code'] : undefined
   throw new ParserRpcError(
     failure['message'],
     failure['name'],
     remoteStatus === null ? null : finite(remoteStatus),
     finite(failure['retryAfterMs']),
+    remoteCode,
   )
 }

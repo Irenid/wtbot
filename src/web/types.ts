@@ -6,6 +6,7 @@ import type { WtUserIdLookupResult } from '../player-stats/id-lookup.js'
 import type { ParserServiceStatus } from '../parsers/service-status.js'
 import type { reviseSetupDecision, setupDecisionReceipt, setupDecisionReport, writeSetupDecision } from '../platoons/setup-decision-service.js'
 import type { SetupRequest, SetupResponse } from '../platoons/setup.js'
+import type { SetupScoringContext } from '../platoons/setup-data.js'
 
 export interface BotStatus {
   online: boolean
@@ -157,7 +158,7 @@ export interface RuntimeStats {
 export interface WebDeps {
   getBotStatus(): BotStatus
   requestSquadronLeaderboardRefresh?(core: string): void
-  requestSquadronSetup?(request: SetupRequest, now: number): Promise<SetupResponse>
+  requestSquadronSetup?(request: SetupRequest, now: number, observation?: SetupScoringContext): Promise<SetupResponse>
   setupDecisions?: {
     record: typeof writeSetupDecision
     receipt: typeof setupDecisionReceipt

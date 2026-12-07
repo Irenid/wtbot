@@ -2,9 +2,8 @@ import { availableParallelism } from 'node:os'
 import { isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { mapConcurrent } from '../concurrency.js'
 import { evaluateSetupEquipmentPairs, type SetupEquipmentPairExample, type SetupEquipmentPairMetrics } from './setup-equipment-fit.js'
-import { SETUP_EQUIPMENT_HABITS, setupEquipmentBrFeature, setupEquipmentWeights,
+import { SETUP_EQUIPMENT_HABITS, setupEquipmentBrFeature, setupEquipmentCorrectionRejected, setupEquipmentWeights, validatedEquipmentFit,
   type SetupEquipmentFit, type SharedSetupEquipmentFit } from './setup-equipment-model.js'
-import seed from './setup-equipment-seed.json' with { type: 'json' }
 import type { SetupNeuralExamples } from './setup-neural-data.js'
 import { runSetupTrainingWorker, setupTrainingWorkerUrl } from './setup-neural-workers.js'
 
@@ -28,8 +27,9 @@ export interface SetupEquipmentStage {
 }
 
 interface Calibration { intercept: number; slope: number }
+type CalibrationData = Pick<SetupNeuralExamples, 'startsAt' | 'availableAt' | 'matchRoles' | 'caps' | 'withheldClans' | 'baseline' | 'winner'>
 interface Example extends SetupEquipmentComparison {
-  input: readonly number[]; weight: number; baseline: number; genericLogOdds: number
+  input: readonly number[]; weight: number; baseline: number
 }
 type Family = 'withoutBr' | 'sharedBr' | 'specialists' | 'balancedBr'
 interface FitOptions { ridge: number }
@@ -50,11 +50,7 @@ const cauchy = (value: number, scale: number): number => 1 / (1 + (value / scale
 const dot = (features: readonly number[], weights: readonly number[]): number =>
   features.reduce((total, value, index) => total + value * weights[index]!, 0)
 
-function originalFit(cap: number, before: number, transfer: boolean): SetupEquipmentFit {
-  return (transfer ? undefined : seed.fits.find(fit => Math.round(fit.cap * 10) === cap && fit.trainedThrough <= before)) ?? seed.transfer
-}
-
-function calibrate(data: SetupNeuralExamples, before: number, excludedCap: number): Calibration {
+function calibrate(data: CalibrationData, before: number, excludedCap: number): Calibration {
   const samples: number[] = []
   const clans = data.matchRoles!.clans
   for (let match = 0; match < data.startsAt.length; match++) {
@@ -88,32 +84,27 @@ function calibrate(data: SetupNeuralExamples, before: number, excludedCap: numbe
   return { intercept, slope }
 }
 
-function sample(data: SetupNeuralExamples, rows: readonly SetupEquipmentComparison[], cap: number, from: number, until: number,
+function sample(data: CalibrationData, rows: readonly SetupEquipmentComparison[], cap: number, from: number, until: number,
   transfer: boolean, tuning: boolean): Sample {
   const excludedCap = transfer ? cap : 0
   const calibration = calibrate(data, from, excludedCap)
   const training: Example[] = []
   const validation: Example[] = []
+  const incumbent = !transfer && !setupEquipmentCorrectionRejected(cap / 10, from)
+    ? validatedEquipmentFit(cap / 10, from) : undefined
   for (const row of rows) {
     const earlier = row.earlierAt >= from - TRAIN_DAYS * DAY && row.laterAt < from && row.resultsAvailableAt < from
       && row.cap !== excludedCap && !row.withheld
     const later = row.earlierAt >= from && row.laterAt < until && row.resultsAvailableAt < until
       && (tuning ? !row.withheld && row.cap !== excludedCap : row.cap === cap)
     if (!earlier && !later) continue
-    const original = originalFit(row.cap, from, transfer)
     const baseline = row.sideDifference * calibration.intercept + calibration.slope * row.incumbentDifference
-    const raw = (reference: SetupEquipmentFit) => reference.blend * calibration.slope / reference.baselineSlope
-      * dot(row.difference, reference.weights)
-    const logOdds = (reference: SetupEquipmentFit, value: number) =>
-      baseline + clamp(value, reference.maxPairLogit * calibration.slope / reference.baselineSlope)
-    const genericRaw = raw(seed.transfer)
     const input = transfer ? [...row.difference.slice(0, 3), 0, 0, 0] : row.difference
     const weight = cauchy(baseline, 0.8) * 2 ** ((row.earlierAt - from) / (45 * DAY))
     const example = { ...row, capMatches: transfer ? 0 : row.capMatches, baseline, input, weight,
-      genericLogOdds: logOdds(seed.transfer, genericRaw),
-      incumbentLogOdds: logOdds(original, raw(original)) }
+      incumbentLogOdds: baseline }
     if (earlier) training.push(example)
-    else validation.push(example)
+    else validation.push(incumbent && !tuning ? { ...example, incumbentLogOdds: predict(example, incumbent, calibration.slope) } : example)
   }
   return { from, until, calibration, training, validation }
 }
@@ -147,7 +138,7 @@ function fit(rows: readonly Example[], cap: number, family: Family, options: Fit
     const gradient = weights.map((weight, index) => -penalties[index]! * weight)
     const curvature = penalties.slice()
     for (const { row, input, weight } of training) {
-      const p = sigmoid(row.genericLogOdds + dot(input, weights))
+      const p = sigmoid(row.baseline + dot(input, weights))
       const residual = weight * (Number(row.firstWon) - p)
       const variance = weight * p * (1 - p)
       for (let index = 0; index < weights.length; index++) {
@@ -166,7 +157,7 @@ function fit(rows: readonly Example[], cap: number, family: Family, options: Fit
   return result
 }
 
-function predict(row: Example, model: SharedSetupEquipmentFit, slope: number): number {
+function predict(row: Example, model: SetupEquipmentFit, slope: number): number {
   const { weights, maxDelta } = setupEquipmentWeights(model, row.cap / 10, row.capMatches)
   return row.baseline + slope * clamp(dot(row.input, weights), maxDelta)
 }
@@ -176,12 +167,9 @@ function measure({ from, until, calibration }: Sample, rows: readonly Example[],
 }
 
 function makeFit({ from, until, calibration }: Sample, weights: readonly number[], variant: Variant): SharedSetupEquipmentFit {
-  const original = seed.transfer
-  const scale = calibration.slope / original.baselineSlope
+  const scaled = weights.map(weight => weight * variant.gain)
   return { trainedThrough: from, validatedThrough: until, blend: 1, baselineSlope: calibration.slope,
-    maxPairLogit: variant.limit * scale,
-    weights: original.weights.map((weight, index) => weight * original.blend * scale + weights[index]! * variant.gain),
-    brWeights: weights.slice(WIDTH, 2 * WIDTH).map(weight => weight * variant.gain) }
+    maxPairLogit: variant.limit, weights: scaled.slice(0, WIDTH), brWeights: scaled.slice(WIDTH) }
 }
 
 const improvement = ({ referenceLoss, candidateLoss }: SetupEquipmentPairMetrics): number =>
@@ -192,8 +180,7 @@ function fitFamily({ cap, tuning, holdout }: Fold, family: Family) {
   let selected: Variant = { ...grid[0]!, gain: 0.65, limit: 0.32 }
   let lift = 0
   const tuningAtCap = family === 'specialists' ? tuning.validation.filter(row => row.cap === cap) : []
-  const tuningRows = (tuningAtCap.length >= 80 ? tuningAtCap : tuning.validation)
-    .map(row => ({ ...row, incumbentLogOdds: row.genericLogOdds }))
+  const tuningRows = tuningAtCap.length >= 80 ? tuningAtCap : tuning.validation
   if (tuning.training.length >= 200) {
     const gains = family === 'balancedBr' ? [0.65, 1, 1.25] : [0.65, 1]
     const limits = family === 'balancedBr' ? [0.2, 0.32, 0.42, 0.52, 0.65] : [0.2, 0.32, 0.42]
@@ -246,7 +233,7 @@ function aggregate(fits: readonly ReturnType<typeof compare>[], scope: 'all' | '
     correctPickChange: metrics.reduce((sum, fold) => sum + fold.corrected - fold.regressed, 0) }
 }
 
-export async function validateSetupEquipmentByBr(data: SetupNeuralExamples, rows: readonly SetupEquipmentComparison[],
+export async function validateSetupEquipmentByBr(data: CalibrationData, rows: readonly SetupEquipmentComparison[],
   stages: readonly SetupEquipmentStage[], cutoff: number, threads = availableParallelism()) {
   const observedCaps = [...new Set(rows.map(row => row.cap))].sort((a, b) => a - b)
   const jobs: Fold[] = []

@@ -14,7 +14,7 @@ import { loadCachedVehicleDict, vehicleInfo } from '../wrpl/vehicles.js'
 import { findWarThunderGameDir } from '../wrpl/wt-fonts.js'
 import type { ScoutLocalMapEvidence } from './feed.js'
 import type { ScoutClass } from './model.js'
-import { scoutPositionMapSvg } from './position-map.js'
+import { hasScoutGroundOverlay, scoutPositionMapSvg } from './position-map.js'
 import { resolveScoutPositionMission, type ScoutPositionGeometry } from './position-mission.js'
 import { extractScoutPositionHistory, predictScoutPositions, type ScoutPositionForecast, type ScoutPositionHistory } from './positions.js'
 
@@ -247,7 +247,7 @@ function readCachedBackground(entry: CachedGroundMap | undefined): Buffer | null
 
 async function mapBackgrounds(source: MapSource, geometry: MappedMission, mission: string, bucket: number, forecast: ScoutPositionForecast): Promise<Partial<Record<Team, string>>> {
   const backgrounds: Partial<Record<Team, string>> = {}
-  const show = forecast.alternatives.filter(side => side.horizons.some(h => h.sectors.length > 0))
+  const show = forecast.alternatives.filter(side => side.horizons.some(hasScoutGroundOverlay))
   if (show.length === 0) return backgrounds
   const files = source.files
   const spec = files && geometry.model ? tacticalMapSpec(geometry.model, bucket, name => {
@@ -305,7 +305,7 @@ export async function readScoutPositions(
       history, groundMap: maps.ground, airMap: maps.air, br: input.br, enemySide: resolved.enemySide,
       squadronTags: input.squadronTags, players: input.players, expectedClasses: input.expectedClasses, classOf,
     })
-    if (!forecast.alternatives.some(side => side.horizons.some(h => h.sectors.length || h.players.some(p => p.cells.length) || h.air.some(a => a.sectors.length)))) return null
+    if (!forecast.alternatives.some(side => side.horizons.some(h => hasScoutGroundOverlay(h) || h.air.some(a => a.sectors.length)))) return null
     result = { mission: resolved.mission.mission, title: resolved.mission.title, source: resolved.source,
       enemySide: maps.exactBucket && input.br !== null ? resolved.enemySide : null, grid: maps.ground.grid, forecast }
   } finally {

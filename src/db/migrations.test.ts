@@ -641,6 +641,7 @@ test('миграция v15 добавляет поля сборщика: про�
     closeDb()
     // Схема v14: без новых колонок и без таблицы наций.
     const database = new DatabaseSync(dbPath)
+    database.exec('DROP INDEX IF EXISTS idx_clans_clan_id')
     for (const column of clanColumns) database.exec(`ALTER TABLE clans DROP COLUMN ${column}`)
     for (const column of rosterColumns) database.exec(`ALTER TABLE clan_roster DROP COLUMN ${column}`)
     database.exec('DROP TABLE player_external_countries')
@@ -1350,6 +1351,68 @@ test('повторный разбор записанного боя, ушедш�
           { session_id: '7', status: 'error', error: 'fetch failed' },
         ],
       )
+    } finally {
+      check.close()
+    }
+  } finally {
+    closeDb()
+    rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('migration v36 allows news guild channels, keeps existing rows, and adds CHAR/TSS tables', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'wtbot-migration-v36-'))
+  const dbPath = path.join(root, 'v36.db')
+  try {
+    initDb(dbPath, { allowCreate: true })
+    closeDb()
+    // Simulate a v35 database before migration v36.
+    const database = new DatabaseSync(dbPath)
+    database.exec(`
+      DROP TABLE IF EXISTS tss_battles;
+      DROP TABLE IF EXISTS tss_tournaments;
+      DROP TABLE IF EXISTS game_version_history;
+      DROP TABLE IF EXISTS player_hangar_snapshots;
+      DROP TABLE IF EXISTS clan_log_events;
+      DROP INDEX IF EXISTS idx_clans_clan_id;
+      DROP TABLE guild_channels;
+      CREATE TABLE guild_channels (
+        kind       TEXT    NOT NULL,
+        channel_id TEXT    NOT NULL,
+        clan       TEXT    NOT NULL DEFAULT '',
+        guild_id   TEXT    NOT NULL,
+        created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+        PRIMARY KEY (kind, channel_id, clan),
+        CHECK (kind IN ('battles', 'scout', 'voice')),
+        CHECK (guild_id <> '' AND channel_id <> ''),
+        CHECK (kind = 'battles' OR clan = '')
+      ) WITHOUT ROWID;
+      INSERT INTO guild_channels (kind, channel_id, clan, guild_id) VALUES ('battles', 'ch-1', 'avr', 'g-1');
+      PRAGMA user_version = 35;
+    `)
+    database.close()
+
+    initDb(dbPath)
+    closeDb()
+
+    const check = new DatabaseSync(dbPath)
+    try {
+      assert.equal(userVersion(check), DB_SCHEMA_VERSION)
+      check.prepare("INSERT INTO guild_channels (kind, channel_id, clan, guild_id) VALUES ('news', 'ch-news', '', 'g-1')").run()
+      const rows = check.prepare('SELECT kind, channel_id, clan FROM guild_channels ORDER BY kind').all() as {
+        kind: string; channel_id: string; clan: string
+      }[]
+      assert.deepEqual(rows.map((r) => ({ ...r })), [
+        { kind: 'battles', channel_id: 'ch-1', clan: 'avr' },
+        { kind: 'news', channel_id: 'ch-news', clan: '' },
+      ])
+      const tables = new Set(
+        (check.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all() as { name: string }[])
+          .map((row) => row.name),
+      )
+      for (const expected of ['clan_log_events', 'player_hangar_snapshots', 'game_version_history', 'tss_tournaments', 'tss_battles']) {
+        assert.ok(tables.has(expected), `missing table ${expected}`)
+      }
     } finally {
       check.close()
     }

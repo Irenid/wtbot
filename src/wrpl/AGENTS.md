@@ -8,9 +8,10 @@ layout), [docs/replay-data-quality.md](../../docs/replay-data-quality.md),
 [docs/database.md](../../docs/database.md).
 
 - **Ingest pipeline**: CDN downloads (`PAUSE_MS`) → worker `parse-battle` →
+  archive final WRPL parts by session in `data/replays/` →
   serialized `persist-ingested-battle` (single tx; PASSIVE checkpoint every 32
-  commits / 60 s + shutdown) → drop old `data/battles/` → emit sync `committed`
-  → drop replay parts. Only ingest writes battles; every parse passes
+  commits / 60 s + shutdown) → drop old `data/battles/` → emit sync `committed`.
+  Only ingest writes battles; every parse passes
   `listedUserIdsFromItem`. `player-events.ts` + `fillSquadronTags` derive
   ground truth; winner always comes from events/DB, never results-BLK.
 - **Events blob**: binary columnar v3 + zstd-13 (`events-codec.ts`, verified

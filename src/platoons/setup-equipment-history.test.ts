@@ -9,6 +9,7 @@ import {
   type SetupEquipmentHabits, type SetupEquipmentSeat, type SetupEquipmentSynergy,
 } from './setup-equipment-history.js'
 import { setupEquipmentWeights, type SharedSetupEquipmentFit } from './setup-equipment-model.js'
+import { validateSetupEquipmentByBr, type SetupEquipmentComparison } from './setup-equipment-validation.js'
 
 const DAY = 86_400
 const first: SetupEquipmentSeat = { accountId: '100', vehicleId: 'apache', role: 'air' }
@@ -51,6 +52,22 @@ test('the same equipment fit backs off smoothly as the eight gain same-BR histor
   assert.equal(half.maxDelta, 0.1)
   assert.ok(Math.abs(setupEquipmentWeights(fit, 5, 0.25).maxDelta - 0.2) < 1e-12)
   assert.ok(setupEquipmentWeights(fit, 9.7, 8).weights[3] > half.weights[3])
+})
+
+test('late replays enter equipment history at arrival with the age of the played battle', () => {
+  const timely = new SetupEquipmentHistory()
+  const delayed = new SetupEquipmentHistory()
+  const seats = [first, second]
+  const accounts = seats.map(seat => seat.accountId)
+  const arrived = 29 * DAY
+  timely.add(DAY, 9.7, seats, 0.5, DAY)
+  assert.equal(delayed.capMatches(arrived, 9.7, accounts), 0)
+  delayed.add(arrived, 9.7, seats, 0.5, DAY)
+  assert.throws(() => delayed.capMatches(arrived, 9.7, accounts), /before the decision/)
+  const at = arrived + 1
+  assert.equal(delayed.capMatches(at, 9.7, accounts), 0.5 / 28)
+  assert.deepEqual(delayed.features(at, 9.7, seats), timely.features(at, 9.7, seats))
+  assert.deepEqual(delayed.synergyFeatures(at, 9.7, seats), timely.synergyFeatures(at, 9.7, seats))
 })
 
 test('the paired fit excludes unavailable results and measures changes on a distinct window', () => {
@@ -113,4 +130,27 @@ test('outcome-adjusted teammate synergy reproduces team scores and fits non-nega
   assert.ok(fitted.habits[0] > 0)
   assert.equal(fitted.habits[1], 0)
   assert.ok(fitted.synergy[0] > 0 && fitted.synergy[2] > 0)
+})
+
+test('all-BR validation uses only the incumbent available before a recorded-BR fold', async () => {
+  const early = Date.UTC(2026, 10, 23) / 1_000
+  const late = Date.UTC(2026, 11, 3) / 1_000
+  const stages = [{ from: early, until: early + 3 * DAY, cap: 97 }, { from: late, until: late + 3 * DAY, cap: 87 }]
+  const rows: SetupEquipmentComparison[] = stages.map(({ cap, from }) => ({
+    cap, earlierAt: from + 2 * DAY + 10, laterAt: from + 2 * DAY + 20, resultsAvailableAt: from + 2 * DAY + 30,
+    incumbentDifference: 0, incumbentLogOdds: 0, firstWon: true, difference: [0, 1, 0, 0, 0, 0],
+    sideDifference: 0, sameOpponent: true, sameOpponentRoster: true, withheld: false, capMatches: 1,
+  }))
+  const report = await validateSetupEquipmentByBr({
+    startsAt: new Uint32Array(0), availableAt: new Uint32Array(0), baseline: new Float32Array(0),
+    caps: new Uint8Array(0), winner: new Uint8Array(0),
+    matchRoles: { mixes: new Uint8Array(0), clans: new Uint32Array(0), opposition: new Float32Array(0) },
+  }, rows, stages, late + 3 * DAY)
+  const metrics = (cap: number, transfer: boolean) => report.folds.find(fold => fold.cap === cap && fold.transfer === transfer)!
+    .fits.find(fit => fit.family === 'sharedBr')!.all
+  const historical = metrics(9.7, false)
+  assert.equal(historical.referenceLoss, Math.LN2)
+  assert.equal(historical.candidateLoss, Math.LN2)
+  assert.ok(metrics(8.7, false).referenceLoss! < Math.LN2)
+  assert.equal(metrics(8.7, true).referenceLoss, Math.LN2)
 })

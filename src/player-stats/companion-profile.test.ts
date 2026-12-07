@@ -190,3 +190,13 @@ test('a companion session that is not logged in is a retryable error, not a priv
   assert.equal(result.normalized, null)
   assert.match(result.error ?? '', /LOGINERROR/)
 })
+
+test('companion nick search accepts sharded responses above 100 entries without throwing', async (t) => {
+  const { searchCompanionNicks } = await import('./providers/companion-profile.js')
+  const entries = Object.fromEntries(Array.from({ length: 300 }, (_, i) => [String(1_000_000 + i), `Alpha${i}`]))
+  t.mock.method(globalThis, 'fetch', async () => Response.json(entries))
+
+  const result = await searchCompanionNicks('a')
+  assert.equal(result.length, 300)
+  assert.equal(result[0]?.wtUserId, '1000000')
+})

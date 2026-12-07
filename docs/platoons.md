@@ -133,11 +133,15 @@ voice platoon post also show a reserve and counter-swap block
 (`withCounterPlans` in `setup.ts`, `teamPlans` in `setup-voice.ts`, rendered by
 `advicePost` in `src/bot/platoons.ts`) when viable low-cost role switches exist:
 
-- **Hold in reserve (`reserveKeys`)**: selects 1–2 flex players who cover the
-  highest-priority counter-triggers with the smallest role-swap score cost so
-  6–7 players spawn immediately for map control while only 1–2 wait 15–25 s for
-  early enemy air/SPAA sightings. The boards show only swaps the listed
-  reserves can perform. Apply a single option supported by the sightings.
+- **Hold in reserve (`reserveKeys`)** compares every one- and two-player
+  reserve for a fully equipped eight against the distribution of enemy
+  openings from the validated matchup model. A plan must have positive
+  expected value for its trigger after role and equipment changes. When
+  multiple triggers match an enemy opening, the estimate credits only the
+  strongest response. With no validated matchup model or an unequipped
+  seat, the selector uses trigger priorities and per-swap score budgets.
+  The rest of the team spawns for map control while the reserves wait
+  15–25 s. Apply a single option supported by the sightings.
 - **BR-gated counter triggers (`counterPlans`)**:
   - `noEnemyAir` (all BRs, when our main setup has `spaa >= 1`): swaps SPAA
       to tank.
@@ -148,19 +152,24 @@ voice platoon post also show a reserve and counter-swap block
     advantage vs 2+ SPAA).
   - `heavyEnemyAir` (radar/SAM BRs `cap >= 7.0`, when `spaa === 0`): swaps 1
     seat to SPAA.
-- **Safety guards**: counter-swaps exclude AB/SB-only (`otherModeUse`) vehicles,
-  over-cap vehicles, unplayed vehicles `>= 1.7 BR` below cap (`LARGE_CAP_GAP`),
-  and any non-confirmed vehicle `>= 2.7 BR` below cap (`COUNTER_MAX_BR_GAP`),
-  and require the swap's score cost to stay within its trigger's logit budget.
-    The private `POST /api/squadron-setup` response exposes optional `reserveKeys`
-    and `counterPlans` alongside `assignments`. Callers can populate `reserves`
-    directly from `reserveKeys` and use those seats after the rest of the team
-    spawns. The full plans describe options before anyone spawns.
+- **Safety guards** exclude over-cap and AB/SB-only (`otherModeUse`) vehicles.
+  A non-confirmed vehicle at least 1.7 BR below cap needs a first spawn at
+  this cap with the same vehicle rating. A non-confirmed vehicle at least
+  2.7 BR below cap is ineligible. Each swap stays within the trigger's logit
+  budget. Two reserves can use a coordinated equipment pair when the two
+  preferred individual vehicles fit poorly together. The second score
+  change includes teammate equipment effects and the bound applies to the
+  combined effect.
+  The private `POST /api/squadron-setup` response and the boards give only
+  swaps the listed reserves can execute.
 
 Backups use the player's history or account statistics and keep the assigned
 role, roster and BR cap. They are ordered by the estimated change in team
 setup score from replacing just that vehicle. This includes the bounded
 change in teammate equipment fit when the selected eight have enough history.
+Backups and counter-swaps use the same equipment bound and reference lineup
+as the main search. Once a setup reaches the bound, additional affinity
+contributes only when a change brings it back within the bound.
 
 The post labels Gold-priced vehicles with research-free combat modifications
 as premium. Installation and research progress on other vehicles are unknown.
@@ -298,7 +307,9 @@ default 78% split (leaving BR 8.7, 9.7 and 10.7 at `trainingMatches = 0`).
    caps in the 120-day window weighted by recency and BR proximity
    (`2^(-|rowCap - cap| / 2.0)`, normalized to recency mass), with square-root
    partial-sighting reliability (`sqrt(seen / 8)`) and a `±0.30` bound for
-   verified enemy openers (map/side/opponent-only remain at `±0.15`).
+   verified enemy openers (map/side/opponent-only remain at `±0.15`). The
+   cross-cap holdout weights losses and effective match counts by the same BR
+   proximity used for fitting.
 2. Falls back to the BR-weighted cross-cap role-mix `appearances` when the
    target stage has `< 200` weighted training sides (e.g., Day 0–3 of a fresh
    BR stage or after a single-stage reparse), and advances `validationStart`
@@ -335,6 +346,21 @@ the observed opening for a reserve player in 497/893. Its estimated gain after
 swap cost was `+0.0381` logit (`+0.91 pp`) in those battles and `+0.51 pp` averaged
 over all 893. The estimates use the recorded enemy openers and the scoring
 model's assumptions about the unplayed picks.
+
+On 224 later BR 8.7 replay rosters, the revised reserve search kept all
+primary assignments and covered an observed enemy trigger in 94 cases,
+matching the earlier search. It removed 98 published swaps assigned to
+players outside the waiting reserve.
+
+On a systematic sample of 560 BR 8.7 replays starting after December 2 at
+22:00 UTC, 523 rosters had eight equipped seats and an opponent opening
+represented by the model. The matchup was fitted before that cutoff. Over
+those rosters, the distribution-based policy reduced waiting seats from
+865 to 393. Given the recorded enemy opening, the best applicable plan's
+estimated logit gain, averaged over all 523 rosters, moved from −0.00610
+to +0.00624. Positive estimates rose from 74 to 81 and negative estimates
+fell from 136 to 7. The actual enemy lineup was used in evaluation after
+the reserve advice was computed.
 
 A background worker also estimates small equipment adjustments for the
 current stage. It adjusts for squadron Elo known before each battle. It
@@ -411,10 +437,28 @@ pairs. An accepted interaction ranks fully equipped teams in the optimizer.
 A fit uses up to 120 days of prior player history for each decision. The
 worker uses full outcome history within its tensor budget when memory permits
 and the last 35 days otherwise. A result becomes available once its battle
-has finished and been ingested. Earlier matches train the model. A later
-tuning period starts five days before the six-day holdout and may extend
-backward when reparses delay results. Tuning selects the recency half-life,
+has finished and been ingested. Reparsing preserves the earlier availability
+when the outcome, client version and model inputs match. Changed player
+records become available when the repair is stored. Opening features also
+require the trajectory revision to have been available. Earlier matches
+train the model. A later tuning period starts five days before the
+six-day holdout and may extend backward when reparses delay results.
+Tuning selects the recency half-life,
 architecture and correction weight.
+
+Setup recommendations, equipment history and opponent ratings use the
+attested scoreboard time. Later spawns and full lineups enter once the
+current player details are available. Map and physical-side fitting apply
+separate availability cutoffs for the mission metadata and replay tracks.
+A replay listing establishes when the match was discovered. An older
+database snapshot can restore the model inputs' availability when those
+inputs match the current scoreboard.
+
+Lineup ratings and decayed vehicle and teammate evidence admit a match
+after the result is available and measure its age from the battle start.
+A late result enters with the decay already applied. Cold-start training
+projects away BR history in the neural features and uses the cap-aware base
+score already used by the recommender.
 
 Promotion requires lower held-out log loss across time blocks and on the
 current BR, subject to squadron and changed-assignment checks. The latter
@@ -463,7 +507,8 @@ match. The current database snapshot supplies the replay observations, and
 the vehicle archive supplies their Ground RB ratings. The optional
 `--vehicle-ratings` input overrides the base ratings for the exact versions
 in a JSON object keyed by version and vehicle ID. Both sources supply
-historical eligibility and BR features.
+historical eligibility and BR features, including the aircraft loadout
+ceiling recorded for that version.
 
 `npm run vehicles:backfill -- --archive FILE [CLIENT_VERSION ...]` imports an
 existing exact-version archive and can recover missed versions from datamine
@@ -471,13 +516,23 @@ tags. The archive maps versions to vehicle IDs and values of either base BR
 or `[base BR, loadout ceiling]`. Versions without a verified catalog stay
 unrated in replay analysis. This import writes the BR archive.
 
+Training reports count headers excluded for missing stages, invalid rosters,
+and invalid assignments. They also list missing replay patch catalogs among
+rejected assignments. A December 6 snapshot ended at 21:39 UTC and held 823
+replays from version 2.61.0.60, which the local archive lacked. Parsing the
+exact tagged datamine catalog for a read-only training override recovered 780
+legal BR 8.7 lineups. The rest failed the usual roster or assignment checks.
+The same archive check found no verified catalogs for five 2.59 patches
+associated with 28,867 rejected assignments in the training report.
+[Tagged 2.61.0.60 catalog](https://github.com/gszabi99/War-Thunder-Datamine/tree/2.61.0.60)
+
 Add `--first-sortie` to fit with opening evidence. Use the same snapshot and
 cutoff for the run with and without the flag to compare the inputs across
 the same battle and pair limits. `--first-sortie-targets` fits opening
 performance as training targets from existing seat features. It can score a
 loadout without decoding its nearest replays at recommendation time. Daily
-fitting tries these targets when it has enough memory and reads earlier opening
-features when the active model uses them. Use `--previous <active-fit.json>`
+legacy fitting tries these targets when it has enough memory and reads earlier
+opening features when the active model uses them. Use `--previous <active-fit.json>`
 to run the promotion checks on battles played after the incumbent's validation.
 `--benchmark` includes an additional comparison in the report.
 
@@ -675,10 +730,17 @@ decayed mean same-BR starts per teammate pair. With no such starts it uses
 the pooled fit. The bound on the correction changes more gradually near the
 center of the learned BR range.
 
-The established score chooses the roster. The equipment model then compares
-legal loadouts for those eight. The fit bounds the correction relative to the
-established setup. The search can change several assignments together and
-respects fixed role counts, confirmed vehicles and locked seats. It explores
+The established score chooses the roster. A required player whose confirmed
+list supplies no eligible vehicle remains visible with an equipment check.
+An equipment restriction takes priority over an unrestricted alias when the
+same account appears twice at the same required priority.
+
+The equipment model then compares legal loadouts for those eight. The fit
+bounds the correction relative to the established setup. Starting proposals
+consider every eligible replay-backed option. The search retains proposal
+vehicles and considers up to twelve historical choices per seat and role
+alongside them. It can change several assignments together and respects
+fixed role counts, confirmed vehicles and locked seats. It explores
 the most promising branches first, bounding the remaining seat scores by
 role counts and the teammate scores by the vehicles already selected. It
 keeps the best setup found within 24,000 branch evaluations and checks
@@ -772,7 +834,9 @@ fixed:
   `setup-hybrid-train.ts`):** `trainSetupGbdt` uses LightGBM-style histogram
   subtraction (building only the smaller child and subtracting from parent),
   optional leaf-wise growth, exact per-seat clamp subgradients, and contiguous
-  local binning. `trainSetupHybridParallel` reuses a persistent worker pool
+  local binning. The quantile sample includes both full teams and JSON
+  preserves the exact Float32 splits. `trainSetupHybridParallel` reuses a
+  persistent worker pool
   across Stage 1 (20 GBDTs + 8 compact 2-layer MLPs), parallel exact Stage-1
   scoring, Stage 2 (20 GBDTs + 8 compact non-linear MLPs), and holdout scoring;
   selects ensembles using exact seat-level `evaluateHybridComponent` `tanh`
@@ -800,9 +864,213 @@ and relative score from `−0.0450` to `−0.0228`. Published
 `setup-neural-shared.json`, `setup-neural-transfer.json`, and
 `setup-equipment-seed.json` (`validatedThrough = 2026-12-02T22:00:00Z`).
 
+**Fresh validation, 2026-12-06.** The BR 8.7 replay comparison used 3,036
+completed battles that started after the bundled v9 cutoff. The report
+included 1,445 battles involving squadrons reserved from the refit and 865
+same-roster equipment changes. Both assignments in each comparison used
+history available before the earlier battle.
+
+| Forecast | Bundled log loss | Refitted log loss | Bundled winner accuracy |
+| --- | ---: | ---: | ---: |
+| Shared v9 | 0.49020 | 0.49112 | 75.86% |
+| Cold-start v9 | 0.49781 | 0.49949 | 74.57% |
+
+Both comparisons retained the bundled weights. The shared fit's same-roster
+pair loss went from 0.44343 to 0.44328, with a six-hour-block 95% upper bound
+of +0.00066. The holdout measures forecasts for recorded players and first
+spawns. The snapshot contained zero recorded setup decisions.
+
+The ordinary equipment refit used the same causal lineup Elo expectation
+as the interactive scorer. Reserved squadrons were excluded from fitting
+and calibration. On the same 3,036 matches, the refitted equipment layer
+changed the reference forecast's log loss from 0.48928 to 0.48919, with a
+six-hour-block 95% upper bound of +0.00112. The packaged equipment weights
+were retained.
+
+With the revised tuning and replay-patch loadout ceilings, the BR 8.7 check
+through December 6 at 19:30 UTC covered 3,176 fresh matches. Winner log
+loss moved from 0.48842 with the bundled model to 0.49045 with the refit.
+Across 288 close same-roster equipment changes, it moved from 0.67664 to
+0.67616, with a six-hour-block 95% upper bound of +0.00071. The bundled
+weights kept their place.
+
+**Chronological data quality audit, 2026-12-06.** The 19:30 UTC snapshot
+yielded 110,220 eligible battles. The updated hybrid report accounts for
+12,880 earlier non-reserved battles whose surviving result timestamps fall
+after the tuning boundary. Within the controlled experiment, 14,697 of
+16,049 added training battles have a surviving result timestamp more than a
+day after they started. Prior starts on the same
+vehicle and rating supported 11.6% of the added seats, 57.3% of the old seats,
+and 86.8% of the test seats. Team 1 won 49.89% of the old training matches and
+50.47% of the new ones. The availability gap therefore changes the evidence
+behind the features at nearly constant class balance. At BR 8.7 alone,
+player experience had PSI 3.91 and a KS distance of 0.84 between training
+periods. In the November 16–29 reparse interval, 24,864 of 24,924 battles
+were listed at least a day before their surviving ingest timestamp. The
+available backups already contain the reparsed versions. The retrospective
+test uses the timestamps that attest to the current scoreboard.
+
+For the data-volume experiment, the old training pool ends at the November 16
+14:00 UTC stage change. All training results were available by December 1 at
+15:00 UTC. Tuning used 1,046 subsequent matches with results available before
+the bundled model's December 2 22:00 UTC cutoff. The six arms excluded the
+same reserved squadrons from training and tuning. Within each of three seeds,
+the 25%, 50%, and 75% arms used nested samples of the new pool. Two-head GBDT
+fits used the same causal features, scoring formula, and tuning budget. The
+proportions govern supervised labels. Each arm uses the replay history
+available at the decision. The same 3,176 later BR 8.7 games were split at
+December 5 17:21:04 UTC into two tests of 1,588. Lower log loss is better.
+
+| Fit | Old | New | Train matches | Earlier test | Later test | All 903 setup pairs |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| A | 100% | 0% | 45,471 | 0.51686 | 0.47293 | 0.44083 |
+| B | 100% | 25% | 49,483 | 0.51596 | 0.47127 | 0.44063 |
+| C | 100% | 50% | 53,496 | 0.51531 | 0.47259 | 0.44020 |
+| D | 100% | 75% | 57,508 | 0.51614 | 0.47289 | 0.44071 |
+| E | 100% | 100% | 61,520 | 0.51474 | 0.47187 | 0.44000 |
+| F | 0% | 100% | 16,049 | 0.52369 | 0.48187 | 0.44158 |
+
+These are averages over seeds 17, 47, and 83. E's combined winner loss
+ranged from 0.49234 to 0.49462 and A's from 0.49322 to 0.49591. F was
+worse than A under each seed. At seed 17 its paired difference was +0.00895,
+with an approximate six-hour-block 95% interval of +0.00547 to +0.01244.
+Reducing the weight of delayed labels had mixed effects on earlier
+walk-forward folds. On this test the weighted E GBDT averaged 0.49447,
+and 14-day recency weighting averaged 0.49549, against 0.49331 with uniform
+weights. An additive ridge control reproduced the weak new-only result.
+Its learning curves, correlation and interventional SHAP diagnostics were
+computed separately from the native GBDT fits. Opponent strength led player
+importance in both models. BR gap and cross-stage vehicle combat and score
+were among the most used assignment features by the mixed GBDT.
+
+Ordinary and frozen-pair seats now use the same hourly cross-stage vehicle
+view as the serving cache. Training also respects that cutoff for cached
+opponent features. A repair that changes only later spawns preserves the
+scoreboard timestamp. The full hybrid tests reduced the winner-loss gap
+against the bundle from +0.00203 to +0.00042 on the same games. With the
+revised features, bundled and refit winner accuracy were 75.98% and 76.07%.
+On 288 close setup pairs, refit loss fell from 0.67652 to 0.67464 against the
+bundle, with a six-hour-block 95% upper bound of −0.00008. The refit failed
+the winner promotion check. The snapshot had zero setup decisions, so the
+replay tests measure recorded lineups and setup changes.
+
+The shorter tuning experiment with all squadrons used 78,298 training
+matches. Winner loss moved from 0.48863 to 0.48810, with a six-hour-block 95%
+upper bound of +0.00067. The standard reserved-squadron fit with the shorter
+window had a winner-loss change of +0.00049. Cold-start transfer moved from
+0.49618 to 0.49700. The ordinary equipment refit moved from 0.48834 to
+0.48820 against its neural reference, with an upper bound of +0.00042.
+Equipment fitting keeps team history indices independently of opening
+trajectory decoding and uses the reference model's BR and history scope.
+
+**Model recheck, December 6 at 20:50 UTC.** The snapshot held 110,225 eligible
+matches. The bundled fits and candidates were tested on the same 3,337
+subsequent BR 8.7 matches. The unmodified shared trainer's winner-loss
+difference was +0.00130 against its bundle. With the corrected decay and
+features the shared difference was +0.00060 (0.48686 versus 0.48746), and
+the cold-start difference was −0.00026 (0.49702 versus 0.49676). Their
+six-hour-block 95% upper bounds were +0.00206 and +0.00155, respectively.
+The paired assignment checks used 939 frozen comparisons. Both refits
+failed the promotion checks.
+
+A sensitivity run estimated availability for the affected training replays
+from 37,452 earlier listing-to-ingest delays. The median delay was 14 seconds
+and the 90th percentile was 3 hours 24 minutes. It advanced 24,800 timestamps
+in the scratch training history, increasing training matches from 45,398 to
+58,124. The tuning and test histories, labels, and reference calibration used
+the actual timestamps. Against the same reference, the simulated candidate
+gave 0.48796 winner loss (difference +0.00109, 95% upper bound +0.00236) and
+0.43375 setup-pair loss (difference −0.00045, upper bound +0.00045). Estimated
+delays are used only for sensitivity analysis.
+
+The A–F experiment was repeated with three seeds and the updated feature
+pipeline. On the combined holdout, GBDT winner losses were 0.49201, 0.49051,
+0.49181, 0.49100, 0.49118 and 0.49972. The new-only fit again lost to all
+five mixes. The 25% mix had the lowest mean winner loss. The 100% mix had
+the lowest mean setup-pair loss (0.43483).
+
+The ordinary equipment check also compares refitted and bundled weights
+with the serving blend and bound on actual alternatives for the same eight.
+On 939 frozen comparisons the winner model's equipment-free log loss was
+0.43652, the bundled correction gave 0.43683 and the ordinary refit gave
+0.43712. The bundled correction increased loss in both time slices. On all
+3,337 ordinary matches the change was −0.00005. Among 1,012 matches with
+reference odds within 2:1 it was +0.00062, with a six-hour-block 95% lower
+bound of +0.00020. At BR 8.7 the selector uses a zero teammate correction
+since this review. The same-roster search still evaluates alternative
+loadouts and reserves with the base and neural assignment scores. The
+cap-specific review lives in `setup-equipment-seed.json`.
+
+Map pool, exact mission and named-opponent effects failed their BR 8.7 gates.
+The physical-side holdout had no qualifying rows. The BR-weighted
+partial-opener check on the snapshot through December 6 at 21:47 UTC passed
+at BR 8.7 (22,673 matches, 0.609398 to 0.609064 log loss, upper bound
+−0.000211) and BR 7.3 (22,675 matches, 0.615340 to 0.615061, upper bound
+−0.000178). BR 7.3 had no same-cap context rows.
+
+Hybrid tuning uses earlier winner forecasts and same-roster equipment changes
+to shortlist assignment heads and choose their ensemble weights and blend.
+When at least 80 tuning pairs are available, the selected blend must improve
+winner loss and preserve BR-weighted pair loss. Pair features share the first
+decision's history, and closer prior odds are preferred when enough qualify.
+Hybrid promotion requires at least 500 fresh battles at the target BR across three
+UTC dates. A nightly specialist also requires at least 30 fresh matches from
+its squadron at that BR across three UTC dates. It must preserve winner log
+loss on those matches. Nightly fits serve at their validated cap. The shared
+model serves elsewhere, including for previously saved nightly fits with a
+cross-BR scope.
+
+The report includes `capCloseSameRoster` for equipment changes whose prior
+odds are within 2:1, and `capSameOpponentRoster` for games where the opposing
+eight also stayed the same. `capSameOpponentAssignment` requires those eight
+to keep their player-to-vehicle assignments, and can also compare directly
+with the incumbent. `capDistinctMatchPairs` counts the underlying battles
+once when both sides changed assignments in the same pair of games. The
+earlier game must finish by the next start. A candidate must preserve close
+comparisons when at least 80 qualify. The shared and transfer fits serve
+across BRs.
+
+**Replay holdout through December 6 at 21:40 UTC.** With the exact 2.61.0.60
+catalog supplied, 4,195 fresh BR 8.7 battles and 1,167 frozen same-roster
+comparisons qualified. The bundled shared model had 76.42% winner accuracy.
+Winner log loss was 0.48475 for the bundle and 0.48573 for the joint refit.
+Across the 360 close setup pairs, losses were 0.67514 and 0.67429 respectively,
+with a six-hour-block 95% upper bound of +0.00149 for the change. The refit
+failed the promotion checks. The cold-start transfer refit reduced winner
+loss from 0.49777 to 0.49709, with a six-hour-block 95% upper bound of
++0.00068, and also failed promotion. The snapshot contained zero recorded
+setup decisions.
+
+**Assignment supervision experiment.** An isolated hybrid fit added frozen
+same-roster pairs to assignment training at 15% of ordinary-match weight
+before recency weighting. Both outcomes had to be available in the training
+split. The control and experimental fits used the same tuning objective.
+On the December BR 8.7 holdout the additional pairs changed close-pair loss
+from 0.67429 to 0.67342 and winner loss from 0.48573 to 0.48593.
+An independent October 20 cutoff at BR 7.0 gave close-pair loss
+0.66366 to 0.66309 (384 pairs) and winner loss 0.49491 to 0.49538
+(4,286 battles). The pair-supervised fits failed promotion.
+
+Using the bundled player head as a fixed offset for the pair-supervised
+assignment fit gave BR 8.7 winner log loss 0.48457 against 0.48475 for the
+bundle. The six-hour-block 95% upper bound for the change was +0.00050.
+Close-pair loss was 0.67375 against 0.67514, with an upper bound of
+−0.00014. This fit failed the winner promotion check.
+
+With fold-local equipment weights, the all-BR pair validation reduced log
+loss from 0.49656 to 0.49293 on 12,552 recorded-BR pairs and from 0.50355
+to 0.50020 on 17,920 withheld-BR pairs. A candidate fit available at the
+December 2 cutoff also reduced loss on the 1,163 fresh BR 8.7 equipment
+pairs from 0.43186 to 0.42895. On the same cohort's 4,195 individual
+battles, the correction raised winner loss from 0.48481 to 0.49063
+(six-hour-block 95% interval for the change +0.00209 to +0.00954). The
+BR 8.7 review still calls for a zero teammate correction.
+
+To compare a fresh shared fit with the bundled model, run the read-only CLI.
+
 ```sh
-npm run platoons:train -- <snapshot.db> --hybrid --holdout-days 3
-npm run platoons:train -- <snapshot.db> --hybrid --publish
+npm run platoons:train -- <snapshot.db> 8.7 <cutoff-ISO> <report.json> \
+  --shared-br --hybrid --holdout-days 4 --previous src/platoons/setup-neural-shared.json
 ```
 
 **One model across BRs, 2026-11-29.** The shared player network lowered
@@ -863,6 +1131,12 @@ npm run platoons:train-equipment -- <snapshot.db> --all-br \
   --holdout-before 2026-11-29T10:44:43Z --archive <earlier.db> \
   --vehicle-ratings <ratings.json>
 ```
+
+The current all-BR trainer fits a fresh set of coefficients before each test
+window. On recorded BRs it compares against the equipment fit that was
+validated and eligible to serve at the window boundary. Withheld-BR folds
+use the equipment-free reference because the bundled fits may already have
+seen their target BR.
 
 **BR 9.7 replay check, 2026-11-29.** The trainer used 3,206 earlier
 same-eight equipment changes. Each held-out comparison uses the history

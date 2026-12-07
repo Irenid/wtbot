@@ -40,6 +40,7 @@ your task from the table below; do not read unrelated subsystem docs.
 | Architecture, startup/shutdown, concurrency, env vars, Docker deploy | `docs/architecture-ops.md` | `.env.example`, `src/config.ts`, `src/runtime-options.ts` |
 | `src/db/**`, SQLite schema, queries, migrations, backups | `src/db/AGENTS.md` | `docs/database.md` |
 | `src/workers/**`, worker pool, CPU/blocking tasks | `src/workers/AGENTS.md` | `docs/performance.md` |
+| War Thunder upstream API selection, `wt:char`, credentials and response formats | `docs/war-thunder-api.md` | `src/parsers/AGENTS.md`, `docs/wt-access.md` |
 | `src/parsers/**`, warthunder.com transport, cookies, SSO, Cloudflare | `src/parsers/AGENTS.md` | `docs/wt-access.md`, `docs/squadrons.md` |
 | `src/wrpl/**`, `src/tactical-map/**`, WRPL decoders, ingest, media, maps | `src/wrpl/AGENTS.md` | `docs/wt-access.md`, `docs/bot-and-site.md`, `docs/replay-data-quality.md`, `docs/tactical-maps.md`, `docs/game-assets.md` |
 | `src/bot/**`, `src/i18n/**` (Discord commands, `/settings`, announcer) | `src/bot/AGENTS.md` | `docs/bot-and-site.md` |

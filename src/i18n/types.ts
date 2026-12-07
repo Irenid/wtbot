@@ -30,6 +30,7 @@ export interface BotText {
   commands: {
     battle: { description: string; id: string }
     language: { description: string; language: string }
+    market: { description: string; item: string }
     ping: { description: string }
     stats: { description: string }
     playerBoard: { description: string; setup: string; channel: string; status: string; refresh: string; disable: string }
@@ -46,6 +47,9 @@ export interface BotText {
       voice: string
       voiceAdd: string
       voiceRemove: string
+      news: string
+      newsAdd: string
+      newsRemove: string
       stats: string
       statsSet: string
       statsCategory: string
@@ -59,6 +63,16 @@ export interface BotText {
       squadron: string
       squadronRemove: string
     }
+  }
+
+  /** Localized news & patchnote announcer embeds (/settings news). */
+  news: {
+    patchnoteBadge: string
+    newsBadge: string
+    forumBadge: string
+    worldwarBadge: string
+    version(version: string): string
+    footer: string
   }
 
   /** /language: the server's language. */
@@ -96,6 +110,9 @@ export interface BotText {
     voiceExists(channel: string): string
     /** `othersLeft` false — the board shows every voice channel again. */
     voiceRemoved(channel: string, othersLeft: boolean): string
+    newsAdded(channel: string): string
+    newsExists(channel: string): string
+    newsRemoved(channel: string): string
     notSet(channel: string): string
     /** No category picked and the bot lacks `permissions` on the server (it creates and renames the stats channels). */
     statsNeedsPermissions(permissions: string): string
@@ -117,6 +134,8 @@ export interface BotText {
       battles: string
       scout: string
       voice: string
+      news: string
+      noNews: string
       playerBoard: string
       stats: string
       noStats: string
@@ -346,8 +365,8 @@ export interface BotText {
         side(side: 'A' | 'B'): string
         unknownSide: string
         teams(count: number): string
-        chanceLegend: string
-        namedGround: string
+          chanceLegend(radius: number): string
+          namedGround(radius: number): string
         namedAir: string
         contextHint: string
         insufficient: string
@@ -487,6 +506,23 @@ export interface BotText {
       unknownAction: string
       failed: string
     }
+  }
+
+  /** /market: Gaijin Marketplace price, order book, and history lookup. */
+  market: {
+    unavailable: string
+    notFound(query: string): string
+    error: string
+    bestSell: string
+    bestBuy: string
+    spread: string
+    orderBook: string
+    history24h: string
+    history7d: string
+    noOrders: string
+    noTrades: string
+    otherMatches: string
+    footer: string
   }
 }
 

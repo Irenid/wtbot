@@ -7,6 +7,8 @@ import {
   type KnownPlayerMatch,
 } from '../db/index.js'
 import { findReplayAccounts } from '../parsers/sources/wt-player.js'
+import { isCharServiceReady } from '../parsers/sources/wt-char-service.js'
+import { findUsersByExternalIds, resolveNicksBatch } from './char-identity.js'
 import { platformFromNick } from './comparison.js'
 import { COMPANION_PROFILE_SOURCE, searchCompanionNicks } from './providers/companion-profile.js'
 import { searchStatSharkNicks, StatSharkClientError } from './statshark-client.js'
@@ -60,6 +62,8 @@ const MAX_PENDING = 32
 const ACCOUNT_ID = /^[1-9]\d{0,19}$/
 /** The companion host is not the warthunder.com queue; one request a second is its only pacing. */
 const COMPANION_INTERVAL_MS = 1_000
+/** Nick Server shares the CHAR/WT request slot (1.5 s spacing). */
+const NICK_SERVER_INTERVAL_MS = 1_500
 /** The Replay API shares the warthunder.com queue (1.5 s spacing) with wt-replays: at most 6 a minute here. */
 const REPLAY_API_INTERVAL_MS = 10_000
 const STATSHARK_INTERVAL_MS = 10_000
@@ -163,6 +167,63 @@ export class WtUserIdResolver {
   /** For authenticated bot integrations that may submit a player's first known nick. */
   discover(nick: string): Promise<WtUserIdLookupResult> {
     return this.resolveNick(nick, true)
+  }
+
+  /**
+   * Resolves up to 100 known nicks in a single Nick Server batch when CHAR is
+   * ready, then falls back to sequential `resolve()` for any remaining nicks.
+   */
+  async resolveBatch(nicks: readonly string[]): Promise<Map<string, WtUserIdLookupResult>> {
+    const results = new Map<string, WtUserIdLookupResult>()
+    const toBatch: string[] = []
+    for (const raw of nicks) {
+      const query = raw.trim()
+      if (query === '' || query.length > 64 || /\p{Cc}/u.test(query)) {
+        results.set(raw, { status: 'unknown_player' })
+        continue
+      }
+      if (this.stopped) {
+        results.set(raw, { status: 'error', error: 'stopping' })
+        continue
+      }
+      const local = localResult(query)
+      if (local !== null) {
+        results.set(raw, local)
+        continue
+      }
+      toBatch.push(query)
+    }
+
+    const unresolved: string[] = []
+    if (toBatch.length > 0 && isCharServiceReady()) {
+      try {
+        const resolved = await resolveNicksBatch(toBatch)
+        const nowSec = Math.floor(this.now() / 1_000)
+        const byKey = new Map<string, { wtUserId: string; nick: string }>()
+        for (const [nick, wtUserId] of resolved) {
+          if (ACCOUNT_ID.test(wtUserId)) byKey.set(normalizePlayerSearchKey(nick), { wtUserId, nick })
+        }
+        for (const query of toBatch) {
+          const hit = byKey.get(normalizePlayerSearchKey(query))
+          if (hit) {
+            linkAccount(query, hit, 'nick-server', nowSec)
+            results.set(query, { status: 'found', wtUserId: hit.wtUserId })
+          } else {
+            unresolved.push(query)
+          }
+        }
+      } catch (error) {
+        this.log(`[player-id] batch resolve_nicks unavailable: ${errorMessage(error)}`)
+        unresolved.push(...toBatch)
+      }
+    } else {
+      unresolved.push(...toBatch)
+    }
+
+    for (const query of unresolved) {
+      results.set(query, await this.resolve(query))
+    }
+    return results
   }
 
   private resolveNick(nick: string, allowUnknown: boolean): Promise<WtUserIdLookupResult> {
@@ -272,18 +333,52 @@ export class WtUserIdResolver {
 }
 
 /**
- * The public companion-app nick search (any account, a prefix list of 100),
- * then the Replay API by name (random battles of the last page, WT_COOKIE).
+ * Lookup chain: Nick Server exact match (when CHAR is enabled), public
+ * companion-app nick search (any account, a prefix list of 100), Replay API
+ * by name (random battles of the last page, WT_COOKIE), and StatShark.
  */
-export function defaultWtUserIdLookupSteps(withReplayApi: boolean, withStatShark = false): WtUserIdLookupStep[] {
-  const steps: WtUserIdLookupStep[] = [{
+export function defaultWtUserIdLookupSteps(
+  withReplayApi: boolean,
+  withStatShark = false,
+  withChar = false,
+): WtUserIdLookupStep[] {
+  const steps: WtUserIdLookupStep[] = []
+  if (withChar) {
+    steps.push({
+      source: 'nick-server',
+      minIntervalMs: NICK_SERVER_INTERVAL_MS,
+      async find(nick) {
+        if (!isCharServiceReady()) return []
+        const resolved = await resolveNicksBatch([nick])
+        const out: WtAccountCandidate[] = []
+        for (const [resolvedNick, wtUserId] of resolved) {
+          out.push({ wtUserId, nick: resolvedNick })
+        }
+        if (out.length > 0) return out
+        const lower = nick.toLowerCase()
+        if (lower.endsWith('@psn') && nick.length > 4) {
+          const ext = nick.slice(0, -4)
+          const found = await findUsersByExternalIds('p', [ext])
+          const uid = found.get(ext)
+          if (uid) out.push({ wtUserId: uid, nick })
+        } else if (lower.endsWith('@live') && nick.length > 5) {
+          const ext = nick.slice(0, -5)
+          const found = await findUsersByExternalIds('x', [ext])
+          const uid = found.get(ext)
+          if (uid) out.push({ wtUserId: uid, nick })
+        }
+        return out
+      },
+    })
+  }
+  steps.push({
     source: COMPANION_PROFILE_SOURCE,
     minIntervalMs: COMPANION_INTERVAL_MS,
     find: async (nick) => (await searchCompanionNicks(nick)).flatMap((reference) => {
       const wtUserId = reference.wtUserId ?? reference.sourcePlayerId
       return wtUserId === null ? [] : [{ wtUserId, nick: reference.nick }]
     }),
-  }]
+  })
   if (withReplayApi) {
     steps.push({
       source: 'wt-players',

@@ -3,12 +3,26 @@
 Full transport, SSO, cookie jar, Cloudflare and `claninfo` specs:
 [docs/wt-access.md](../../docs/wt-access.md) and
 [docs/squadrons.md](../../docs/squadrons.md).
+For upstream source selection, access requirements, and `wt:char` request and
+response contracts, start with [docs/war-thunder-api.md](../../docs/war-thunder-api.md).
 
 - **Sources (`src/parsers/sources/`)**: `wt-replays` (10 s + CDN retention
-  recovery), `wt-clans` (20 min top-100, 12 h full crawl + rosters;
-  `followed-rosters.ts` 15 min), `wt-clan-season` (6 h,
-  `forum.warthunder.ru/raw/2509/1`). On-demand player profiles for the voice
-  board go through `collectPlayerItem` (`wt-player.ts`).
+  recovery), `wt-clans` (20 min top-100, 12 h full crawl + rosters, CHAR first
+  via `wt-clans-char.ts` with warthunder.com fallback; `followed-rosters.ts`
+  15 min), `wt-clan-season` (6 h, `forum.warthunder.ru/raw/2509/1`),
+  `wt-game-version` (10 min prod/dev + CHAR `cmn_get_config_bin` BR sync),
+  `wt-news` (15 min patchnotes + Discourse forum news), `wt-status` (10 min
+  Steam online + CHAR World War alerts), `wt-store` (30 min store GUIDs +
+  GE/SL price drops), and optional `wt-tournaments` (`WT_TSS_ENABLED`, 15 min
+  TSS tracking + CDN `.wrpl` worker ingest). On-demand player profiles for the
+  voice board go through `collectPlayerItem` (`wt-player.ts`).
+- **CHAR service session (`wt-char-service.ts`)**: dedicated service-account
+  JWT file (`WT_CHAR_SESSION_FILE`, 0600, refreshed daily via `refreshJwt` and
+  automatically re-authenticated through `wt-browser.ts` Gaijin SSO using
+  optional `wt-char-login.json` or the persistent `wt-browser-profile` session
+  if revoked/expired; bridged over the `parsers` RPC socket in Docker). Enforces
+  a strict non-personal action allowlist (`SERVICE_CHAR_READ_ACTIONS`); personal
+  account endpoints stay CLI-only.
 - **New source contract**: implement `ParserSource` (`name`, `intervalMs`,
   `run(signal)` checking `signal` between requests) and register in
   `src/parsers/sources/index.ts`; unchanged items yield `unchanged`. The

@@ -3,16 +3,21 @@
 Detailed subsystem specs: [docs/bot-and-site.md](../../docs/bot-and-site.md).
 
 - **Per-server settings & permissions**: `/settings` (`MAX_GUILD_CHANNELS`,
-  `NEEDS`) owns battle-post, scout and voice channels; `ChannelDelete` and
-  `GuildDelete` clean up rows. Access is gated solely by Discord per-command
-  permissions (`src/bot/access.ts` — no hardcoded role checks; renaming a
-  command wipes per-server overrides). Ask for `MessageContent` only when
-  enabled on the app (4014 otherwise); do not cache messages.
+  `NEEDS`) owns battle-post, scout, voice, and news channels; `ChannelDelete`
+  and `GuildDelete` clean up rows. Access is gated solely by Discord
+  per-command permissions (`src/bot/access.ts` — no hardcoded role checks;
+  renaming a command wipes per-server overrides). Ask for `MessageContent`
+  only when enabled on the app (4014 otherwise); do not cache messages.
 - **Server features**:
   - `/settings stats` (`squadron-stats.ts`): 3 voice channels, 60 s tick (only
     with `WT_ANNOUNCE_ENABLED`), `RENAME_GAP_SEC` (5 min), keep View Channel +
     Connect on bot overwrite.
+  - `/settings news` (`news-announcer.ts`): 60 s poll over `wt-news` items
+    (patchnotes, forum news, World War alerts, store discounts), localized per
+    guild locale (`WT_ANNOUNCE_ENABLED` + `WT_NEWS_MONITOR_ENABLED`).
   - `/settings platoons` (`platoons.ts`): see [src/platoons/AGENTS.md](../platoons/AGENTS.md).
+  - `/market` (`commands/market.ts`): Gaijin Marketplace lookup (`cln_market_search`,
+    `cln_books_brief`, `cln_get_pair_stat`) via `wt-char-service.ts`.
   - `/playerboard`: one editable message; publication hash written via worker.
   - Server nickname formatting belongs to rulebot (never request `GuildMembers`
     or edit nicknames).

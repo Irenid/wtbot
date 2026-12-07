@@ -1,8 +1,10 @@
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from 'fastify'
+import { getLatestGameStatusSnapshot } from '../../parsers/sources/wt-status.js'
 import {
   findKnownPlayerMatches,
   findSimilarSitePlayers,
   getClanSeasonContext,
+  getClanLogEvents,
   getClanRatingsWithDelta,
   getOfficialClanSeason,
   getDbWorkerPath,
@@ -33,7 +35,10 @@ import {
   getSiteReplayNick,
   getSiteReplayPlayerCount,
   getSiteReplayUserIdsByNick,
+  getTssTournament,
   listSiteBattles,
+  listTssBattles,
+  listTssTournaments,
   normalizePlayerSearchKey,
   normalizeWtNick,
   resolveSiteSessionId,
@@ -45,6 +50,7 @@ import {
 } from '../../db/index.js'
 import type { PlayerReplayInsights, SiteClanRosterDetails } from '../../db/index.js'
 import type { PlayerAccount, PlayerAccountSquadron } from '../../player-stats/account.js'
+import { CHAR_USERSTAT_SOURCE } from '../../player-stats/char-userstat-normalizer.js'
 import { OFFICIAL_PROFILE_SOURCE } from '../../player-stats/normalizer.js'
 import { PLAYER_STATS_TTL_SECONDS, type PlayerIdentity } from '../../player-stats/types.js'
 import { runWorkerTask, type WorkerPriority } from '../../workers/pool.js'
@@ -83,7 +89,7 @@ import {
  * the warthunder.com profile, then StatShark. The SPA takes each block from the
  * first source that has it, so the order decides whose numbers are shown.
  */
-const SITE_ACCOUNT_SOURCES = ['companion-profile', OFFICIAL_PROFILE_SOURCE, 'statshark'] as const
+const SITE_ACCOUNT_SOURCES = [CHAR_USERSTAT_SOURCE, 'companion-profile', OFFICIAL_PROFILE_SOURCE, 'statshark'] as const
 
 const RATE_WINDOW_MS = 60_000
 const PER_IP_LIMIT = 60
@@ -1143,6 +1149,7 @@ export const siteRoutes: FastifyPluginAsync<{ site?: SiteRoutesOptions }> = asyn
       ? null
       : { coreTag: row.coreTag, displayTag: clanDisplayName(row.group.displayTag), rank: row.rank, rating: row.rating }
     const profile = group.official === null ? null : getSiteClanProfile(group.official.tag)
+    const renameLog = profile?.clanId ? getClanLogEvents(profile.clanId) : []
 
     return {
       ok: true,
@@ -1199,6 +1206,7 @@ export const siteRoutes: FastifyPluginAsync<{ site?: SiteRoutesOptions }> = asyn
         official: group.official !== null,
       },
       roster,
+      renameLog,
       battles: {
         days,
         total: battlesTotal,
@@ -1434,5 +1442,105 @@ export const siteRoutes: FastifyPluginAsync<{ site?: SiteRoutesOptions }> = asyn
     } finally {
       if (timeout !== undefined) clearTimeout(timeout)
     }
+  })
+
+  app.get<{ Querystring: { status?: string; limit?: number } }>('/api/tournaments', {
+    schema: {
+      querystring: {
+        type: 'object',
+        additionalProperties: false,
+        properties: {
+          status: { type: 'string', minLength: 1, maxLength: 32 },
+          limit: { type: 'integer', minimum: 1, maximum: 100 },
+        },
+      },
+    },
+  }, async (request, reply) => {
+    if (!passRateLimit(request, reply)) return reply
+    const tournaments = listTssTournaments({
+      ...(request.query.status ? { status: request.query.status } : {}),
+      limit: request.query.limit ?? 30,
+    }).map((t) => ({
+      tournamentId: t.tournamentId,
+      name: t.name,
+      type: t.type,
+      gameMode: t.gameMode,
+      statisticGroup: t.statisticGroup,
+      teamSize: t.teamSize,
+      status: t.status,
+      startsAt: t.startsAt,
+      endsAt: t.endsAt,
+      prizePool: t.prizePool,
+      updatedAt: t.updatedAt,
+    }))
+    void reply.header('Cache-Control', 'public, max-age=60')
+    return { ok: true, tournaments }
+  })
+
+  app.get<{ Params: { id: string } }>('/api/tournaments/:id', {
+    schema: {
+      params: {
+        type: 'object',
+        additionalProperties: false,
+        required: ['id'],
+        properties: { id: { type: 'string', pattern: '^[1-9]\\d{0,19}$' } },
+      },
+    },
+  }, async (request, reply) => {
+    if (!passRateLimit(request, reply)) return reply
+    const tournament = getTssTournament(request.params.id)
+    if (!tournament) {
+      return reply.code(404).send({ ok: false, code: 'TOURNAMENT_NOT_FOUND', error: 'Tournament not found' })
+    }
+    const safeParse = (raw: string | null): unknown => {
+      if (raw === null) return null
+      try {
+        return JSON.parse(raw) as unknown
+      } catch {
+        return null
+      }
+    }
+    const battles = listTssBattles(tournament.tournamentId).map((battle) => ({
+      sessionId: battle.sessionId,
+      matchId: battle.matchId,
+      bracketType: battle.bracketType,
+      battleName: battle.battleName,
+      teamA: battle.teamA,
+      teamB: battle.teamB,
+      winner: battle.winner,
+      statusReplay: battle.statusReplay,
+      cdnUrl: battle.cdnUrl,
+      ingestStatus: battle.ingestStatus,
+      parsed: safeParse(battle.parsedJson),
+      discoveredAt: battle.discoveredAt,
+    }))
+    void reply.header('Cache-Control', 'public, max-age=60')
+    return {
+      ok: true,
+      tournament: {
+        tournamentId: tournament.tournamentId,
+        name: tournament.name,
+        type: tournament.type,
+        gameMode: tournament.gameMode,
+        statisticGroup: tournament.statisticGroup,
+        teamSize: tournament.teamSize,
+        status: tournament.status,
+        startsAt: tournament.startsAt,
+        endsAt: tournament.endsAt,
+        prizePool: tournament.prizePool,
+        details: safeParse(tournament.detailsJson),
+        teams: safeParse(tournament.teamsJson),
+        standings: safeParse(tournament.standingsJson),
+        schedule: safeParse(tournament.scheduleJson),
+        updatedAt: tournament.updatedAt,
+      },
+      battles,
+    }
+  })
+
+  app.get('/api/game-status', async (request, reply) => {
+    if (!passRateLimit(request, reply)) return reply
+    void reply.header('Cache-Control', 'public, max-age=60')
+    return { ok: true, ...getLatestGameStatusSnapshot() }
   })
 }

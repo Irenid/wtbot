@@ -393,12 +393,29 @@ test('version 9 decomposed hybrid combines 2-layer SiLU MLP and GBDT additively 
   assert.equal(setupNeuralAssignmentAdjustment(roundTrip, features, true, 9.7), 0)
 })
 
-test('trainSetupHybridParallel fits and validates a decomposed v9 hybrid model across threads', async () => {
+/** Adjacent games share the same simulated players and frozen histories, with independent vehicle choices. */
+function addHybridFixturePairs(data: SetupNeuralExamples, width: number): void {
+  const matches: number[] = []
+  for (let first = 0; first + 1 < data.startsAt.length; first += 2) {
+    const second = first + 1
+    for (const side of [0, 1]) data.rosters[2 * second + side] = data.rosters[2 * first + side]!
+    if (data.winner[first] !== data.winner[second]) matches.push(first, second)
+  }
+  const features = new Float32Array(matches.length * (SEATS / 2) * width)
+  for (const [index, match] of matches.entries()) {
+    const firstSeat = SEATS * match
+    features.set(data.features.subarray(firstSeat * width, (firstSeat + SEATS / 2) * width), index * (SEATS / 2) * width)
+  }
+  data.frozenPairs = { features, teams: Uint32Array.from(matches, match => 2 * match),
+    support: new Uint8Array(matches.length * (SEATS / 2)).fill(1), baseline: Float32Array.from(matches, match => data.baseline[match]!) }
+}
+
+test('trainSetupHybridParallel validates wins and setup changes, and waits for fresh results before replacing a model', async () => {
   const width = SETUP_NEURAL_FEATURES.length
   const expIdx = SETUP_NEURAL_FEATURES.indexOf('experience')
   const crossIdx = SETUP_NEURAL_FEATURES.indexOf('crossVehiclePrior')
   const days = 16
-  const perDay = 550
+  const perDay = 640
   const count = days * perDay
   const features = new Float32Array(count * SEATS * width)
   const baseline = new Float32Array(count)
@@ -412,6 +429,7 @@ test('trainSetupHybridParallel fits and validates a decomposed v9 hybrid model a
   const assignments = Uint32Array.from({ length: 2 * count }, (_, team) => team + 1)
   const clans = new Uint32Array(2 * count)
   const withheldClans = new Set([99])
+  const playerSkill = new Float32Array(SEATS)
   let state = 777
   const rand = () => ((state = (Math.imul(1_664_525, state) + 1_013_904_223) >>> 0) / 0x1_0000_0000)
   for (let m = 0; m < count; m++) {
@@ -419,13 +437,14 @@ test('trainSetupHybridParallel fits and validates a decomposed v9 hybrid model a
     startsAt[m] = NOW - (days - day) * DAY + Math.floor((m % perDay) * DAY / perDay)
     availableAt[m] = startsAt[m]! + 90
     baseline[m] = 0.6 * (2 * rand() - 1)
-    clans[2 * m] = m % 6 === 0 ? 99 : 1
+    clans[2 * m] = Math.floor(m / 2) % 3 === 0 ? 99 : 1
     clans[2 * m + 1] = 2
     let pSignal = 0
     let aSignal = 0
     for (let s = 0; s < SEATS; s++) {
       const off = (m * SEATS + s) * width
-      const skill = 2 * rand() - 1
+      if (m % 2 === 0) playerSkill[s] = 2 * rand() - 1
+      const skill = playerSkill[s]!
       const meta = 2 * rand() - 1
       features[off] = skill
       features[off + expIdx] = 2.5
@@ -442,6 +461,10 @@ test('trainSetupHybridParallel fits and validates a decomposed v9 hybrid model a
     matchRoles: { clans, mixes: new Uint8Array(2 * count), opposition: new Float32Array(count) },
     withheldClans,
   }
+  addHybridFixturePairs(data, width)
+  const specialist = await trainSetupHybridParallel(data, NOW, { requireSquadronHoldout: true, holdoutDays: 3, tuningDays: 3 })
+  assert.equal(specialist.reason, 'insufficient-new-results')
+  assert.equal(specialist.fitCount, 0)
   const result = await trainSetupHybridParallel(data, NOW, { threads: availableParallelism(), holdoutDays: 3, tuningDays: 3 })
   assert.equal(result.adopted, true)
   assert.equal(result.reason, 'adopted')
@@ -452,6 +475,19 @@ test('trainSetupHybridParallel fits and validates a decomposed v9 hybrid model a
   assert.ok((result.evaluation?.all.difference ?? 0) < -0.02)
   assert.ok((result.evaluation?.reserved?.all.difference ?? 0) < -0.02)
   assert.ok((result.evaluation?.all.candidateLoss ?? 1) < (result.evaluation?.playerOnly.candidateLoss ?? 0))
+  assert.ok((result.evaluation?.capSameRoster.count ?? 0) >= 80)
+  assert.ok((result.evaluation?.assignmentSameRoster.difference ?? 0) < 0)
+  const retry = await trainSetupHybridParallel(data, NOW, { previous: result.model, holdoutDays: 3, tuningDays: 3 })
+  assert.equal(retry.reason, 'insufficient-new-results')
+  assert.equal(retry.holdoutCount, 0)
+  assert.equal(retry.fitCount, 0)
+  assert.equal(retry.adopted, false)
+  const incumbentCutoff = NOW - 2 * DAY
+  const recentIncumbent = { ...result.model, validatedThrough: incumbentCutoff }
+  const fresh = await trainSetupHybridParallel(data, NOW, { previous: recentIncumbent, holdoutDays: 3, tuningDays: 3 })
+  assert.equal(fresh.split.holdoutStartsAt, incumbentCutoff + 1)
+  assert.equal(fresh.holdoutCount, 2 * perDay - 1)
+  assert.equal(fresh.reason, 'insufficient-new-results')
 })
 
 test('width-100 v9 hybrid models remain compatible with width-115 feature vectors and transfer mode fits decomposed heads', async () => {
@@ -492,6 +528,7 @@ test('width-100 v9 hybrid models remain compatible with width-115 feature vector
   const availableAt = new Uint32Array(count)
   const support = new Uint8Array(count * SEATS).fill(1)
   const caps = new Uint8Array(count).fill(87)
+  const playerSkill = new Float32Array(SEATS)
   let state = 909
   const rand = () => ((state = (Math.imul(1_664_525, state) + 1_013_904_223) >>> 0) / 0x1_0000_0000)
   for (let m = 0; m < count; m++) {
@@ -501,7 +538,8 @@ test('width-100 v9 hybrid models remain compatible with width-115 feature vector
     let sig = 0
     for (let s = 0; s < SEATS; s++) {
       const off = (m * SEATS + s) * width
-      const skill = 2 * rand() - 1
+      if (m % 2 === 0) playerSkill[s] = 2 * rand() - 1
+      const skill = playerSkill[s]!
       const gap = rand() * 2
       features[off] = skill
       features[off + expIdx] = 2.5
@@ -516,6 +554,7 @@ test('width-100 v9 hybrid models remain compatible with width-115 feature vector
     assignments: Uint32Array.from({ length: 2 * count }, (_, i) => i + 1),
     productionCap: 87, transfer: {},
   }
+  addHybridFixturePairs(transferData, width)
   const fit = await trainSetupHybridParallel(transferData, NOW, {
     threads: availableParallelism(), holdoutDays: 3, tuningDays: 3, transferWithoutBrHistory: true,
   })

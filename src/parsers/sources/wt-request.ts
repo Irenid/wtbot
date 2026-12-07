@@ -435,6 +435,7 @@ let transportDeps = defaultTransportDeps
 
 /** Resets route modes and the session state (test isolation); overrides replace the queue, the browser and the jar. */
 export function resetWtTransportState(overrides: Partial<WtTransportDeps> = {}): void {
+  nextRequestAt = 0
   routeTransports.clear()
   sessionRefreshTail = null
   nextSessionRefreshAt = 0

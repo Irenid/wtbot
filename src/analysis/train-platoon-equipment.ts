@@ -14,10 +14,12 @@ import {
   SetupEquipmentHistory, setupEquipmentHabitScore, setupEquipmentSynergyScore,
   type SetupEquipmentHabits, type SetupEquipmentSeat, type SetupEquipmentSynergy,
 } from '../platoons/setup-equipment-history.js'
+import { setupEquipmentWeights, validatedEquipmentFit, type SetupEquipmentFit } from '../platoons/setup-equipment-model.js'
 import { validateSetupEquipmentByBr, type SetupEquipmentComparison } from '../platoons/setup-equipment-validation.js'
 import { collectSetupTrainingExamples, readSetupVehicleRatings, type SetupNeuralExamples } from '../platoons/setup-neural-data.js'
 import { SETUP_NEURAL_FEATURES, SETUP_NEURAL_V5_FEATURE_COUNT } from '../platoons/setup-neural-features.js'
-import { compatibleSetupNeuralModel, setupNeuralAdjustment, setupNeuralFeatureWidth, usesSetupOpening, type SetupNeuralModel } from '../platoons/setup-neural-model.js'
+import { compatibleSetupNeuralModel, setupNeuralAdjustment, setupNeuralFeatureWidth, supportsSetupNeuralCap, usesSetupOpening,
+  type SetupNeuralModel } from '../platoons/setup-neural-model.js'
 import { teamWon } from '../platoons/setup-neural-pairs.js'
 import { buildSetupTrainingFeatures, loadSetupTrainingOpenings, type SetupTrainingFeatures } from '../platoons/setup-neural-seats.js'
 import { loadCachedVehicleDict } from '../wrpl/vehicles.js'
@@ -34,12 +36,12 @@ const USAGE = 'Usage: train-platoon-equipment <snapshot.db> --cap 9.7 --train-be
 interface Calibration { intercept: number; slope: number }
 
 function incumbentScore(model: SetupNeuralModel | undefined, source: Pick<SetupNeuralExamples, 'features' | 'support'>,
-  team: number, width: number): number {
+  team: number, width: number, cap: number): number {
   if (!model) return 0
   let score = 0
   const first = team * PLATOON_SIZE
   for (let seat = first; seat < first + PLATOON_SIZE; seat++) {
-    score += setupNeuralAdjustment(model, source.features.subarray(seat * width, (seat + 1) * width), source.support[seat] === 1)
+    score += setupNeuralAdjustment(model, source.features.subarray(seat * width, (seat + 1) * width), source.support[seat] === 1, cap / 10)
   }
   return score
 }
@@ -51,8 +53,12 @@ function calibrateReference(data: SetupNeuralExamples, model: SetupNeuralModel |
     const starts = data.startsAt[match]!
     if (starts < from || starts >= before || data.availableAt[match]! >= before || data.caps[match] === withheldCap) continue
     const first = 2 * match
-    const role = (team: number) => model?.roleMix?.[data.matchRoles!.mixes[team]!] ?? 0
-    const margin = data.baseline[match]! + incumbentScore(model, data, first, width) - incumbentScore(model, data, first + 1, width)
+    if (data.withheldClans && data.matchRoles
+      && (data.withheldClans.has(data.matchRoles.clans[first]!) || data.withheldClans.has(data.matchRoles.clans[first + 1]!))) continue
+    const cap = data.caps[match]!
+    const roleMix = model?.roleMix && supportsSetupNeuralCap(model, cap / 10) ? model.roleMix : undefined
+    const role = (team: number) => roleMix?.[data.matchRoles!.mixes[team]!] ?? 0
+    const margin = data.baseline[match]! + incumbentScore(model, data, first, width, cap) - incumbentScore(model, data, first + 1, width, cap)
       + role(first) - role(first + 1)
     rows.push({ margin, won: data.winner[match]! })
   }
@@ -82,8 +88,9 @@ function calibrateReference(data: SetupNeuralExamples, model: SetupNeuralModel |
 }
 
 function opaquePlayers(data: SetupNeuralExamples, work: SetupTrainingFeatures): Uint32Array {
+  if (!data.support.length) return new Uint32Array(0)
   const chunkSize = work.histories[0]?.previous.length
-  if (!chunkSize || !work.openingRows) return new Uint32Array(0)
+  if (!chunkSize || !work.matchHistoryRows) throw new Error('Equipment fitting requires match history indices')
   const keys = new Uint32Array(chunkSize * work.histories.length)
   let accounts = 0
   for (const [index, chunk] of work.histories.entries()) {
@@ -94,16 +101,23 @@ function opaquePlayers(data: SetupNeuralExamples, work: SetupTrainingFeatures): 
   }
   const players = new Uint32Array(data.support.length)
   for (let match = 0; match < data.startsAt.length; match++) {
-    const start = work.openingRows[match]!
+    const start = work.matchHistoryRows[match]!
     players.set(keys.subarray(start, start + SEATS), match * SEATS)
   }
   return players
 }
 
+interface EquipmentReplayPair extends SetupEquipmentComparison {
+  synergyDifference?: SetupEquipmentSynergy
+}
+
 function comparisons(data: SetupNeuralExamples, work: SetupTrainingFeatures, model: SetupNeuralModel | undefined,
-  reference: Calibration, from: number, before: number, trainBefore: number, cap?: number, withheldCap?: number): SetupEquipmentComparison[] {
+  reference: Calibration, from: number, before: number, trainBefore: number, cap?: number, withheldCap?: number,
+  withSynergy = false,
+): EquipmentReplayPair[] {
   const frozen = data.frozenPairs
   if (!frozen) return []
+  const useCapHistory = !work.transfer || withSynergy
   const players = opaquePlayers(data, work)
   const selected = new Map<number, number[]>()
   const relevant = new Set<number>()
@@ -140,7 +154,7 @@ function comparisons(data: SetupNeuralExamples, work: SetupTrainingFeatures, mod
   const arrivals = Uint32Array.from(data.availableAt, (_, index) => index)
   arrivals.sort((a, b) => data.availableAt[a]! - data.availableAt[b]!)
   const history = new SetupEquipmentHistory()
-  const rows: SetupEquipmentComparison[] = []
+  const rows: EquipmentReplayPair[] = []
   const clans = data.matchRoles!.clans
   let next = 0
   for (const match of [...selected.keys()].sort((a, b) => a - b)) {
@@ -148,8 +162,11 @@ function comparisons(data: SetupNeuralExamples, work: SetupTrainingFeatures, mod
     // An earlier-listed battle only contributes once both its replay and result were available.
     while (next < arrivals.length && data.availableAt[arrivals[next]!]! < earlierAt) {
       const available = arrivals[next++]!
+      const expected = data.matchRoles?.lineupExpected?.[available] ?? 0.5
+      const residual = data.winner[available]! - expected
       for (const team of [2 * available, 2 * available + 1]) {
-        history.add(data.availableAt[available]!, data.caps[available]! / 10, seatsFor(team))
+        history.add(data.availableAt[available]!, data.caps[available]! / 10, seatsFor(team),
+          withSynergy ? (team % 2 === 0 ? residual : -residual) : undefined, data.startsAt[available]!)
       }
     }
     for (const index of selected.get(match)!) {
@@ -158,12 +175,16 @@ function comparisons(data: SetupNeuralExamples, work: SetupTrainingFeatures, mod
       const later = Math.floor(secondTeam / 2)
       const matchCap = data.caps[later]!
       const firstSeats = seatsFor(firstTeam)
+      const secondSeats = seatsFor(secondTeam)
       const first = history.features(earlierAt, matchCap / 10, firstSeats)
-      const second = history.features(earlierAt, matchCap / 10, seatsFor(secondTeam))
+      const second = history.features(earlierAt, matchCap / 10, secondSeats)
+      const synergy = withSynergy ? history.synergyFeatures(earlierAt, matchCap / 10, firstSeats) : undefined
+      const otherSynergy = withSynergy ? history.synergyFeatures(earlierAt, matchCap / 10, secondSeats) : undefined
       let incumbentDifference = frozen.baseline[index]! - frozen.baseline[index + 1]!
       if (model?.scope !== 'player') {
-        incumbentDifference += incumbentScore(model, frozen, index, work.width) - incumbentScore(model, frozen, index + 1, work.width)
-          + (model?.roleMix?.[data.matchRoles!.mixes[firstTeam]!] ?? 0) - (model?.roleMix?.[data.matchRoles!.mixes[secondTeam]!] ?? 0)
+        const roleMix = model?.roleMix && supportsSetupNeuralCap(model, matchCap / 10) ? model.roleMix : undefined
+        incumbentDifference += incumbentScore(model, frozen, index, work.width, matchCap) - incumbentScore(model, frozen, index + 1, work.width, matchCap)
+          + (roleMix?.[data.matchRoles!.mixes[firstTeam]!] ?? 0) - (roleMix?.[data.matchRoles!.mixes[secondTeam]!] ?? 0)
       }
       const sideDifference = 2 * (secondTeam % 2 - firstTeam % 2)
       rows.push({ cap: matchCap, earlierAt, laterAt: data.startsAt[later]!, sideDifference,
@@ -171,8 +192,10 @@ function comparisons(data: SetupNeuralExamples, work: SetupTrainingFeatures, mod
         firstWon: teamWon(data.winner, firstTeam) === 1, incumbentDifference,
         incumbentLogOdds: sideDifference * reference.intercept + reference.slope * incumbentDifference,
         difference: [first[0] - second[0], first[1] - second[1], first[2] - second[2],
-          work.transfer ? 0 : first[3] - second[3], work.transfer ? 0 : first[4] - second[4], work.transfer ? 0 : first[5] - second[5]],
-        capMatches: cap === undefined ? history.capMatches(earlierAt, matchCap / 10, firstSeats.map(seat => seat.accountId)) : 0,
+            useCapHistory ? first[3] - second[3] : 0, useCapHistory ? first[4] - second[4] : 0, useCapHistory ? first[5] - second[5] : 0],
+        ...(synergy && otherSynergy ? { synergyDifference: [synergy[0] - otherSynergy[0], synergy[1] - otherSynergy[1],
+          synergy[2] - otherSynergy[2], synergy[3] - otherSynergy[3]] } : {}),
+        capMatches: cap === undefined || withSynergy ? history.capMatches(earlierAt, matchCap / 10, firstSeats.map(seat => seat.accountId)) : 0,
         sameOpponent: clans[firstTeam ^ 1] === clans[secondTeam ^ 1],
         sameOpponentRoster: data.rosters[firstTeam ^ 1] === data.rosters[secondTeam ^ 1],
         withheld: !!data.withheldClans && [firstTeam, firstTeam ^ 1, secondTeam ^ 1].some(team => data.withheldClans!.has(clans[team]!)),
@@ -183,7 +206,7 @@ function comparisons(data: SetupNeuralExamples, work: SetupTrainingFeatures, mod
 }
 
 function ordinaryExamples(data: SetupNeuralExamples, work: SetupTrainingFeatures, model: SetupNeuralModel | undefined,
-  reference: Calibration, from: number, before: number, withheldCap?: number): (SetupEquipmentOrdinaryExample & { cap: number; withheld: boolean })[] {
+  reference: Calibration, from: number, before: number): (SetupEquipmentOrdinaryExample & { cap: number; withheld: boolean })[] {
   const players = opaquePlayers(data, work)
   const arrivals = Uint32Array.from(data.availableAt, (_, index) => index)
   arrivals.sort((a, b) => data.availableAt[a]! - data.availableAt[b]!)
@@ -200,7 +223,7 @@ function ordinaryExamples(data: SetupNeuralExamples, work: SetupTrainingFeatures
   const history = new SetupEquipmentHistory()
   const rows: (SetupEquipmentOrdinaryExample & { cap: number; withheld: boolean })[] = []
   const clans = data.matchRoles!.clans
-  const opposition = data.matchRoles!.opposition
+  const expected = data.matchRoles!.lineupExpected!
   let next = 0
   for (let match = 0; match < data.startsAt.length; match++) {
     const startsAt = data.startsAt[match]!
@@ -208,12 +231,12 @@ function ordinaryExamples(data: SetupNeuralExamples, work: SetupTrainingFeatures
     if (startsAt >= before || availableAt >= before) continue
     while (next < arrivals.length && data.availableAt[arrivals[next]!]! < startsAt) {
       const a = arrivals[next++]!
-      const oppExp = 1 / (1 + Math.exp(-opposition[a]!))
       const won1 = Number(data.winner[a] === 1)
-      history.add(data.availableAt[a]!, data.caps[a]! / 10, seatsFor(2 * a), won1 - oppExp)
-      history.add(data.availableAt[a]!, data.caps[a]! / 10, seatsFor(2 * a + 1), (1 - won1) - (1 - oppExp))
+      const residual = won1 - expected[a]!
+      history.add(data.availableAt[a]!, data.caps[a]! / 10, seatsFor(2 * a), residual, data.startsAt[a]!)
+      history.add(data.availableAt[a]!, data.caps[a]! / 10, seatsFor(2 * a + 1), -residual, data.startsAt[a]!)
     }
-    if (startsAt < from || data.caps[match] === withheldCap) continue
+    if (startsAt < from) continue
     const first = 2 * match
     const matchCap = data.caps[match]!
     const s1 = seatsFor(first)
@@ -222,8 +245,9 @@ function ordinaryExamples(data: SetupNeuralExamples, work: SetupTrainingFeatures
     const h2 = history.features(startsAt, matchCap / 10, s2)
     const syn1 = history.synergyFeatures(startsAt, matchCap / 10, s1)
     const syn2 = history.synergyFeatures(startsAt, matchCap / 10, s2)
-    const role = (team: number) => model?.roleMix?.[data.matchRoles!.mixes[team]!] ?? 0
-    const margin = data.baseline[match]! + incumbentScore(model, data, first, work.width) - incumbentScore(model, data, first + 1, work.width)
+    const roleMix = model?.roleMix && supportsSetupNeuralCap(model, matchCap / 10) ? model.roleMix : undefined
+    const role = (team: number) => roleMix?.[data.matchRoles!.mixes[team]!] ?? 0
+    const margin = data.baseline[match]! + incumbentScore(model, data, first, work.width, matchCap) - incumbentScore(model, data, first + 1, work.width, matchCap)
       + role(first) - role(first + 1)
     rows.push({
       cap: matchCap, startsAt, availableAt, firstWon: data.winner[match] === 1,
@@ -236,22 +260,21 @@ function ordinaryExamples(data: SetupNeuralExamples, work: SetupTrainingFeatures
   return rows
 }
 
-function evaluateOrdinary(
-  rows: readonly SetupEquipmentOrdinaryExample[], habits: SetupEquipmentHabits, synergy: SetupEquipmentSynergy,
-  blend: number, maxPairLogit: number,
-) {
+function compareForecasts(rows: readonly { at: number; won: boolean; reference: number; candidate: number }[]) {
   const loss = (logit: number, won: boolean) => Math.max(logit, 0) + Math.log1p(Math.exp(-Math.abs(logit))) - Number(won) * logit
   let ref = 0
   let cand = 0
+  let refCorrect = 0
+  let candCorrect = 0
   const blocks = new Map<number, { n: number; diff: number }>()
   for (const row of rows) {
-    const raw = blend * (setupEquipmentHabitScore(row.habits, habits) + setupEquipmentSynergyScore(row.synergy, synergy))
-    const delta = Math.max(-maxPairLogit, Math.min(maxPairLogit, raw))
-    const r = loss(row.incumbentLogOdds, row.firstWon)
-    const c = loss(row.incumbentLogOdds + delta, row.firstWon)
+    const r = loss(row.reference, row.won)
+    const c = loss(row.candidate, row.won)
     ref += r
     cand += c
-    const blk = Math.floor(row.startsAt / (6 * 3_600))
+    refCorrect += row.reference === 0 ? 0.5 : Number((row.reference > 0) === row.won)
+    candCorrect += row.candidate === 0 ? 0.5 : Number((row.candidate > 0) === row.won)
+    const blk = Math.floor(row.at / (6 * 3_600))
     const cur = blocks.get(blk) ?? { n: 0, diff: 0 }
     cur.n++
     cur.diff += c - r
@@ -261,8 +284,50 @@ function evaluateOrdinary(
   const diff = n ? (cand - ref) / n : null
   let sq = 0
   if (diff !== null) for (const b of blocks.values()) sq += (b.diff - diff * b.n) ** 2
-  const upper95 = diff !== null && blocks.size > 1 ? diff + 1.645 * Math.sqrt(sq * blocks.size / (blocks.size - 1)) / n : null
-  return { matches: n, referenceLoss: n ? ref / n : null, candidateLoss: n ? cand / n : null, difference: diff, upper95 }
+  const radius = blocks.size > 1 ? 1.645 * Math.sqrt(sq * blocks.size / (blocks.size - 1)) / n : null
+  return { matches: n, referenceLoss: n ? ref / n : null, candidateLoss: n ? cand / n : null,
+    referenceAccuracy: n ? refCorrect / n : null, candidateAccuracy: n ? candCorrect / n : null, difference: diff,
+    lower95: diff !== null && radius !== null ? diff - radius : null,
+    upper95: diff !== null && radius !== null ? diff + radius : null }
+}
+
+function evaluateOrdinary(
+  rows: readonly SetupEquipmentOrdinaryExample[], habits: SetupEquipmentHabits, synergy: SetupEquipmentSynergy,
+  blend: number, maxPairLogit: number,
+) {
+  return compareForecasts(rows.map(row => {
+    const raw = blend * (setupEquipmentHabitScore(row.habits, habits) + setupEquipmentSynergyScore(row.synergy, synergy))
+    return { at: row.startsAt, won: row.firstWon, reference: row.incumbentLogOdds,
+      candidate: row.incumbentLogOdds + Math.max(-maxPairLogit, Math.min(maxPairLogit, raw)) }
+  }))
+}
+
+/** Use the serving blend and bound on actual equipment alternatives for the same eight. */
+function evaluateReplayPairs(rows: readonly EquipmentReplayPair[], slope: number, candidate: SetupEquipmentFit, packaged?: SetupEquipmentFit) {
+  const logit = (row: EquipmentReplayPair, fit?: SetupEquipmentFit): number => {
+    if (!fit) return row.incumbentLogOdds
+    const { weights, synergyWeights, maxDelta } = setupEquipmentWeights(fit, row.cap / 10, row.capMatches)
+    const change = setupEquipmentHabitScore(row.difference, weights) + (row.synergyDifference && synergyWeights
+      ? setupEquipmentSynergyScore(row.synergyDifference, synergyWeights) : 0)
+    return row.incumbentLogOdds + slope * Math.max(-maxDelta, Math.min(maxDelta, change))
+  }
+  const trials = rows.map(row => ({ at: row.laterAt, won: row.firstWon, baseline: logit(row),
+    reference: logit(row, packaged), candidate: logit(row, candidate), close: Math.abs(row.incumbentLogOdds) <= Math.LN2,
+    withheld: row.withheld, sameOpponentRoster: row.sameOpponentRoster }))
+  const packagedTrials = packaged ? trials.map(row => ({ ...row, reference: row.baseline, candidate: row.reference })) : undefined
+  const neutralTrials = trials.map(row => ({ ...row, reference: row.baseline }))
+  return {
+    packagedAgainstBaseline: packagedTrials ? compareForecasts(packagedTrials) : null,
+    packagedClose: packagedTrials ? compareForecasts(packagedTrials.filter(row => row.close)) : null,
+    packagedSameOpponentRoster: packagedTrials ? compareForecasts(packagedTrials.filter(row => row.sameOpponentRoster)) : null,
+    refitAgainstBaseline: compareForecasts(neutralTrials),
+    refitCloseAgainstBaseline: compareForecasts(neutralTrials.filter(row => row.close)),
+    reference: packaged ? 'packaged' : 'baseline',
+    refit: compareForecasts(trials),
+    close: compareForecasts(trials.filter(row => row.close)),
+    reserved: compareForecasts(trials.filter(row => row.withheld)),
+    sameOpponentRoster: compareForecasts(trials.filter(row => row.sameOpponentRoster)),
+  }
 }
 
 function timestamp(value: string | undefined): number {
@@ -311,13 +376,14 @@ async function main(): Promise<void> {
   const archives = values.archive?.map(file => resolve(file)) ?? []
   const threads = availableParallelism()
   const observeOpening = model !== undefined && usesSetupOpening(model)
+  const referenceTransfer = model ? model.transfer === true : transfer
   const { data, work, openingBatches, recoveredBattles, stages } = (() => {
     using database = new DatabaseSync(dbPath, { readOnly: true })
     database.exec('PRAGMA busy_timeout = 5000; BEGIN;')
     const recoveredBattles = archives.length ? recoverPlatoonNeuralAvailability(archives, 0, holdoutBefore, database) : 0
     const examples = collectSetupTrainingExamples('', holdoutBefore, vehicles, database, recoveredBattles > 0, true, ratings,
-      observeOpening ? threads : 1, model ? setupNeuralFeatureWidth(model) : SETUP_NEURAL_V5_FEATURE_COUNT,
-      { transfer, brHistory: model?.brHistory === true, population: allBr || ordinary })
+      observeOpening ? threads : 0, model ? setupNeuralFeatureWidth(model) : SETUP_NEURAL_V5_FEATURE_COUNT,
+      { transfer: referenceTransfer, brHistory: model?.brHistory === true, population: allBr || ordinary, recordHistoryRows: true })
     const stages = allBr ? getScoutStages(database).map(({ startsAt, endsAt, maxBr }) => ({
       from: startsAt + STAGE_SWITCH_DELAY_SEC, until: endsAt + STAGE_SWITCH_DELAY_SEC, cap: Math.round(maxBr * 10),
     })) : []
@@ -336,8 +402,9 @@ async function main(): Promise<void> {
   }
   const { calibration, matches: calibrationMatches } = calibrateReference(data, model, work.width, trainFrom, trainBefore, withheldCap)
   if (ordinary) {
-    const allRows = ordinaryExamples(data, work, model, calibration, trainFrom, holdoutBefore, withheldCap)
-    const trainRows = allRows.filter(row => row.startsAt < trainBefore && row.availableAt < trainBefore)
+    const allRows = ordinaryExamples(data, work, model, calibration, trainFrom, holdoutBefore)
+    const trainRows = allRows.filter(row => row.startsAt < trainBefore && row.availableAt < trainBefore && !row.withheld
+      && row.cap !== withheldCap)
     const holdoutRows = allRows.filter(row => row.startsAt >= trainBefore && (row.cap === cap || cap === 0))
     const freshRows = holdoutRows.filter(row => row.startsAt >= freshFrom)
     const fit = fitSetupEquipmentOrdinary(trainRows, trainFrom, trainBefore)
@@ -347,6 +414,10 @@ async function main(): Promise<void> {
     const synergyWeights = fit.synergy.map(round6) as unknown as SetupEquipmentSynergy
     const blend = 0.75
     const maxPairLogit = 0.25
+    const candidate: SetupEquipmentFit = { trainedThrough: trainBefore, validatedThrough: holdoutBefore,
+      weights, synergyWeights, baselineSlope: round6(calibration.slope), blend, maxPairLogit }
+    const packaged = validatedEquipmentFit(cap / 10, freshFrom)
+    const pairs = comparisons(data, work, model, calibration, freshFrom, holdoutBefore, freshFrom, cap, withheldCap, true)
     console.log(JSON.stringify({
       mode: 'ordinary', cap: cap / 10, trainFrom, trainedThrough: trainBefore, validatedThrough: holdoutBefore, freshFrom,
       eligibleMatches: data.winner.length, trainingMatches: trainRows.length, calibrationMatches, threads,
@@ -355,6 +426,7 @@ async function main(): Promise<void> {
       holdoutReserved: evaluateOrdinary(holdoutRows.filter(r => r.withheld), weights, synergyWeights, blend, maxPairLogit),
       fresh: evaluateOrdinary(freshRows, weights, synergyWeights, blend, maxPairLogit),
       freshReserved: evaluateOrdinary(freshRows.filter(r => r.withheld), weights, synergyWeights, blend, maxPairLogit),
+      freshSetupComparisons: evaluateReplayPairs(pairs, calibration.slope, candidate, packaged),
     }, null, 2))
     return
   }
@@ -373,7 +445,7 @@ async function main(): Promise<void> {
     weights, baselineSlope: calibration.slope, blend: BLEND, maxPairLogit: MAX_PAIR_LOGIT,
     holdout: summarize(holdout, trainBefore), fresh: summarize(holdout, freshFrom), freshClose: summarize(close, freshFrom),
     sameOpponent: summarize(holdout.filter(row => row.sameOpponent), freshFrom),
-    sameOpponentRoster: summarize(holdout.filter(row => row.sameOpponentRoster), trainBefore),
+    sameOpponentRoster: summarize(holdout.filter(row => row.sameOpponentRoster), freshFrom),
   }, null, 2))
 }
 

@@ -636,6 +636,15 @@ the CDN while their parts are there (~2 weeks).
   opening-spawn confirmations and replay outcomes. The pending
   index orders due checks and a replay side can be linked to one decision.
   Restore the pre-v33 backup when rolling back to an older image. [Setup workflow](platoons.md#confirmed-setups-and-replay-outcomes)
+- **v34** adds `battles.setup_ingested_at` and `battles.events_updated_at` to
+  retain setup training availability independently of replay revisions. Old
+  rows use their existing ingest time. Restore the pre-v34 backup when
+  rolling back to an older image.
+- **v35** records `battles.player_facts_updated_at` when a stored player repair
+  changes the full spawn list or another derived field. The setup scorer can
+  use the attested scoreboard and first spawn at their earlier time while
+  keeping revised player details behind their own cutoff. Restore the
+  pre-v35 backup when rolling back to an older image.
 
 ## Should we move to PostgreSQL
 

@@ -655,7 +655,8 @@ async function readScoutHistory(
     database.exec('PRAGMA busy_timeout = 5000;')
     database.exec('PRAGMA mmap_size = 1073741824;')
     database.exec('PRAGMA cache_size = -16384;')
-    const rows = getScoutTeamRows(input.tags, input.fromTs, input.toTs, database)
+    database.exec('BEGIN')
+    const rows = getScoutTeamRows(input.tags, input.fromTs, input.toTs, database, input.toTs)
     const stages = getScoutStages(database)
     const stage = recommendedStageAt(stages, input.toTs - 1)
     const capFrom = stage ? periodBounds(stage).from : input.toTs - 7 * 86_400
@@ -667,7 +668,7 @@ async function readScoutHistory(
       const merged = new Map<string, number>()
       for (const period of priorStagePeriods(stages, stage, input.toTs)) {
         const w = period.exact ? 1 : 0.6
-        for (const [vid, cnt] of getScoutCapSpawns(period.from, period.to, database)) {
+        for (const [vid, cnt] of getScoutCapSpawns(period.from, period.to, database, input.toTs)) {
           merged.set(vid, (merged.get(vid) ?? 0) + cnt * w)
         }
       }
@@ -735,6 +736,7 @@ async function readScoutPlayers(
   try {
     database.exec('PRAGMA busy_timeout = 5000;')
     database.exec('PRAGMA mmap_size = 1073741824;')
+    database.exec('BEGIN')
     const stages = db.getScoutStages(database)
     const stage = recommendedStageAt(stages, input.toTs - 1)
     const capFrom = stage ? periodBounds(stage).from : input.toTs - 7 * 86_400
@@ -745,7 +747,7 @@ async function readScoutPlayers(
     if (hidden && hidden.unread.length > 0) {
       const names = fakeFirstNames(db.getScoutFakeNames(database))
       const clanCandidates = hidden.tags.length > 0
-        ? db.getScoutAnonymousPlayers(hidden.tags.slice(0, 8), input.toTs - ANONYMOUS_WINDOWS_SEC.at(-1)!, database)
+        ? db.getScoutAnonymousPlayers(hidden.tags.slice(0, 8), input.toTs - ANONYMOUS_WINDOWS_SEC.at(-1)!, database, input.toTs)
         : []
       if (input.recognisedRows && input.unreadRows && input.unreadRows.length === hidden.unread.length) {
         // Identify recent co-play anchor sessions (>= 3 recognised enemies on the same team within 6 h).
@@ -808,10 +810,10 @@ async function readScoutPlayers(
       ? previousCapPeriods(stages, stage, input.toTs).flatMap(({ from, to }) =>
           db.getScoutPlayerRows(userIds, from, to, database, input.toTs))
       : []
-    const allyRows = input.allyTags.length > 0 ? db.getScoutTeamRows(input.allyTags, input.allyFromTs, input.toTs, database) : []
+    const allyRows = input.allyTags.length > 0 ? db.getScoutTeamRows(input.allyTags, input.allyFromTs, input.toTs, database, input.toTs) : []
     const enemyTags = input.enemyTags ?? hidden?.tags ?? []
     const enemySqRows = enemyTags.length > 0 && capFrom < input.toTs
-      ? db.getScoutTeamRows(enemyTags.slice(0, 8), capFrom, input.toTs, database)
+      ? db.getScoutTeamRows(enemyTags.slice(0, 8), capFrom, input.toTs, database, input.toTs)
       : []
     const capSpawns = capFrom < input.toTs ? db.getScoutCapSpawns(capFrom, input.toTs, database) : []
     let capTotal = 0
@@ -821,7 +823,7 @@ async function readScoutPlayers(
       const merged = new Map<string, number>()
       for (const period of priorStagePeriods(stages, stage, input.toTs)) {
         const w = period.exact ? 1 : 0.6
-        for (const [vid, cnt] of db.getScoutCapSpawns(period.from, period.to, database)) {
+        for (const [vid, cnt] of db.getScoutCapSpawns(period.from, period.to, database, input.toTs)) {
           merged.set(vid, (merged.get(vid) ?? 0) + cnt * w)
         }
       }
@@ -1554,6 +1556,7 @@ async function execute(task: AnyWorkerTask): Promise<{ value: unknown; transfer:
         ? await trainSetupHybridParallel(examples, now, {
           threads: limit, publish, ...(holdoutDays !== undefined ? { holdoutDays } : {}),
           transferWithoutBrHistory: transfer === 'pooled' || transfer === 'withhold-cap',
+          requireSquadronHoldout: populationCap === undefined && clan.length > 0,
           ...(benchmark ? { benchmark } : {}),
           ...(previous ? { previous } : {}),
         })

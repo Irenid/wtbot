@@ -6,23 +6,25 @@
 //
 // Architecture:
 //   1. Single fast main-thread pass builds compact read-only global indices (stages,
-//      clans.position, StatShark snapshots, packed Int32/Uint16 SharedArrayBuffer
+//      leaderboard crawls, StatShark snapshots, packed Int32/Uint16 SharedArrayBuffer
 //      stage/squadron spawns, compact teamStats, squadron history & rematch meetings).
 //   2. Every heavy stage (warm extraction/fitting, new-vehicle extraction/fitting,
 //      495-state factor graph prep/fitting, setup calibration, air knots, and full
 //      holdout evaluation) runs across ALL logical threads via dynamic work-stealing
 //      (`SharedArrayBuffer` + `Atomics.add`) over small chunks so hybrid P+E cores
 //      stay flat ~98–100% utilized with zero swap and strict training/serving parity.
-// Read-only; never point it at the live data/wtbot.db while the bot writes it.
+// The benchmark uses read-only SQLite connections and an explicit evidence cutoff.
 import { readFileSync, writeFileSync } from 'node:fs'
 import { DatabaseSync } from 'node:sqlite'
 import { Worker, isMainThread, parentPort, workerData } from 'node:worker_threads'
 import { recommendedStageAt } from '../clan-season.js'
+import { getClanCrawls, SCOUT_HUMAN_SQUADRON } from '../db/index.js'
 import {
   capFlagPrior, dictionaryFlags, IN_VEHICLE_WITH_ICON, IN_VEHICLE_WITHOUT_ICON,
   inferOperatorPriorFromAllyFlags, type FlagEvidence,
 } from '../scout/flag-evidence.js'
 import { previousCapPeriods, priorStagePeriods } from '../scout/history.js'
+import { likelyScoutClass } from '../scout/format.js'
 import {
   AIR_CALIBRATION,
   COMPOSITION_CALIBRATION,
@@ -54,6 +56,7 @@ import {
   capClassShares,
   compositionCalibrationFeatures,
   exactTeamDist5,
+  mapChance,
   newVehicleFeatures,
   opponentAir,
   periodBounds,
@@ -94,12 +97,9 @@ import type { VehicleClass, VehicleDict } from '../wrpl/vehicles.js'
 import { attachVehicleRatingHistory, vehicleBrOf } from '../wrpl/vehicle-ratings.js'
 
 const QUERY_DELAY_SEC = 20
-const SIMULATED_INGEST_SEC = 40
-const LIVE_INGEST_MAX_SEC = 600
 const IMAGE_HISTORY_SEC = 9 * 86_400
 const BACKGROUND_SEC = 120 * 86_400
 const ALLY_AIR_SEC = 14 * 86_400
-const SHARK_UPDATE_SEC = 300
 const MOMENTS = ['all', 10, 30, 60, 120, 180, 300] as const
 type Moment = (typeof MOMENTS)[number]
 const EARLY_FIT_MOMENTS = ['all', 30] as const
@@ -169,7 +169,7 @@ export interface KnownWeights {
 }
 
 type ModelKind = 'before' | 'guess' | 'full'
-type FitMode = 'train' | 'all' | 'context' | 'usage' | 'first-vehicle'
+type FitMode = 'train' | 'all' | 'air' | 'warm' | 'first-vehicle'
 
 interface Variant {
   name: string
@@ -309,12 +309,11 @@ interface SharedGlobalIndex {
   vehList: string[]
   coreList: string[]
   stages: ScoutStage[]
-  clanPosSab: SharedArrayBuffer // Int32Array(coreList.length), -1 if unknown
+  topClans: readonly (readonly [capturedAt: number, cores: readonly number[]])[]
   // Concatenated stage spawns sorted by avail per stage
   stageAvailSab: SharedArrayBuffer // Int32Array
   stageVidSab: SharedArrayBuffer // Uint16Array
   stageMeta: [number, number, number][] // [from, start, len]
-  stageFullSpawns: [number, [number, number][]][] // [from, [vehIdx, count][]]
   // Concatenated per-squadron-cap spawns indexed by sorted (BigInt(from) << 20n) | BigInt(coreIdx)
   sqCapKeySab: SharedArrayBuffer // BigUint64Array
   sqCapSpanSab: SharedArrayBuffer // Int32Array, stride 2: [start, len]
@@ -471,12 +470,10 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
   const stages = g.stages
   const vehList = g.vehList
   const coreList = g.coreList
-  const clanPos = new Int32Array(g.clanPosSab)
   const stageAvail = new Int32Array(g.stageAvailSab)
   const stageVid = new Uint16Array(g.stageVidSab)
   const stageMeta = new Map<number, [number, number]>()
   for (const [from, start, len] of g.stageMeta) stageMeta.set(from, [start, len])
-  const stageFullSpawns = new Map<number, [number, number][]>(g.stageFullSpawns)
   const sqCapKeys = new BigUint64Array(g.sqCapKeySab)
   const sqCapSpan = new Int32Array(g.sqCapSpanSab)
   const sqCapAvail = new Int32Array(g.sqCapAvailSab)
@@ -550,7 +547,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
     let hi = len
     while (lo < hi) {
       const mid = (lo + hi) >>> 1
-      if (avail[start + mid]! <= now) lo = mid + 1
+      if (avail[start + mid]! < now) lo = mid + 1
       else hi = mid
     }
     for (let i = 0; i < lo; i += 1) {
@@ -573,22 +570,21 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
     return spanSpawnsUpTo(sqCapAvail, sqCapVid, sqCapSpan[idx * 2]!, sqCapSpan[idx * 2 + 1]!, now)
   }
 
-  const priorCapCache = new Map<number, Map<string, number>>()
+  const priorCapCache = new Map<string, Map<string, number>>()
   const priorCapFor = (stage: ScoutStage, now: number): Map<string, number> | undefined => {
     const capFrom = periodBounds(stage).from
-    const cached = priorCapCache.get(capFrom)
+    const key = `${capFrom}:${Math.floor(now / 300)}`
+    const cached = priorCapCache.get(key)
     if (cached) return cached.size > 0 ? cached : undefined
     const merged = new Map<string, number>()
     for (const period of priorStagePeriods(stages, stage, now)) {
-      const fm = stageFullSpawns.get(period.from)
-      if (!fm) continue
       const w = period.exact ? 1 : 0.6
-      for (const [vid, cnt] of fm) {
-        const v = vehList[vid]!
-        merged.set(v, (merged.get(v) ?? 0) + cnt * w)
+      for (const [vehicle, count] of stageSpawnsUpTo(period.from, now)) {
+        merged.set(vehicle, (merged.get(vehicle) ?? 0) + count * w)
       }
     }
-    priorCapCache.set(capFrom, merged)
+    if (priorCapCache.size >= 256) priorCapCache.clear()
+    priorCapCache.set(key, merged)
     return merged.size > 0 ? merged : undefined
   }
 
@@ -604,7 +600,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
     for (let i = 0; i < snapLen; i += 1) {
       const sIdx = snapStart + i
       const fetchedAt = sharkSnap[sIdx * 3]!
-      if (fetchedAt > now + SHARK_UPDATE_SEC) break
+      if (fetchedAt >= now) break
       bestSnap = sIdx
       bestFetched = fetchedAt
     }
@@ -722,20 +718,28 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
       air4Rate = s4 / recentAir.length
       airMean = sAir / recentAir.length
     }
-    const pos = clanPos[myCoreIdx]!
-    return { air0Rate, air4Rate, airMean, lossStreak2, isTop20: pos >= 0 && pos <= 20 }
+    let firstFuture = g.topClans.length
+    let firstPossible = 0
+    while (firstPossible < firstFuture) {
+      const mid = (firstPossible + firstFuture) >>> 1
+      if (g.topClans[mid]![0] < now) firstPossible = mid + 1
+      else firstFuture = mid
+    }
+    return { air0Rate, air4Rate, airMean, lossStreak2, isTop20: g.topClans[firstPossible - 1]?.[1].includes(myCoreIdx) ?? false }
   }
 
   const qTeamRoster = db.prepare(`
-    SELECT bp.user_id, bp.bot_user_id, bp.nick, bp.vehicle, bp.clan_tag, b.game_version
-    FROM battle_players bp JOIN battles b ON b.session_id = bp.session_id
-    WHERE bp.session_id = ? AND bp.team = ? AND bp.user_id NOT LIKE '-%'
+    SELECT bp.user_id, bp.bot_user_id, bp.nick, bp.vehicle, bp.clan_tag
+    FROM battle_players bp
+    WHERE bp.session_id = ? AND bp.team = ? AND bp.played_vehicles IS NOT NULL AND ${SCOUT_HUMAN_SQUADRON}
   `)
   const qPlayerHist = db.prepare(`
-    SELECT bp.session_id, bp.team, bp.user_id, bp.nick, bp.vehicle, bp.vehicles,
+    SELECT bp.session_id, bp.team, bp.user_id, bp.nick,
+           CASE WHEN bp.played_vehicles IS NOT NULL THEN bp.vehicle END AS vehicle, bp.vehicles,
            bp.kills, bp.ground_kills, bp.deaths, b.team_won, b.start_time, b.duration_sec, b.ingested_at, b.game_version
     FROM battle_players bp JOIN battles b ON b.session_id = bp.session_id
-    WHERE bp.user_id = ? AND b.start_time >= ? AND b.start_time < ? AND bp.team IN (1, 2) AND b.duration_sec > 0
+    WHERE bp.user_id = ? AND b.start_time >= ? AND b.start_time < ? AND b.duration_sec > 0
+      AND ${SCOUT_HUMAN_SQUADRON}
     ORDER BY b.start_time
   `)
 
@@ -749,7 +753,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
     userId: string; botUserId: string | null; nick: string; vehicle: string; core: string
   }
   interface RosterQueryRow {
-    user_id: string; bot_user_id: string | null; nick: string; vehicle: string | null; clan_tag: string; game_version: string | null
+    user_id: string; bot_user_id: string | null; nick: string; vehicle: string | null; clan_tag: string
   }
 
   /** Loads all chunk rosters + indexed player histories for one small chunk (zero duplicate scans). */
@@ -757,7 +761,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
     const minStart = chunk[0]!.startTime
     const maxStart = chunk[chunk.length - 1]!.startTime
     const chunkTeams: {
-      cand: CandTeam; roster: LoadedRosterRow[]; oppRoster: LoadedRosterRow[]; gameVersion: string | null
+      cand: CandTeam; roster: LoadedRosterRow[]; oppRoster: LoadedRosterRow[]
       order: LoadedRosterRow[]; oppOrder: LoadedRosterRow[]; place: Map<string, number>
     }[] = []
     const chunkPlayers = new Set<string>()
@@ -774,7 +778,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
       const order = [...roster].sort((a, b) => (a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0))
       const oppOrder = [...oppRoster].sort((a, b) => (a.userId < b.userId ? -1 : a.userId > b.userId ? 1 : 0))
       const place = new Map(order.map((r, i) => [r.userId, i]))
-      chunkTeams.push({ cand, roster, oppRoster, order, oppOrder, place, gameVersion: rows[0]!.game_version })
+      chunkTeams.push({ cand, roster, oppRoster, order, oppOrder, place })
       for (const r of roster) chunkPlayers.add(r.userId)
     }
     const pHist = new Map<string, HistRow[]>()
@@ -790,8 +794,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
       for (let i = 0; i < rows.length; i += 1) {
         const r = rows[i]!
         const endTime = r.start_time + r.duration_sec
-        const lag = r.ingested_at - endTime
-        const availableAt = lag >= 0 && lag <= LIVE_INGEST_MAX_SEC ? r.ingested_at : endTime + SIMULATED_INGEST_SEC
+        const availableAt = Math.max(endTime, r.ingested_at)
         let lu = lineupCache.get(r.vehicles)
         if (!lu) { lu = JSON.parse(r.vehicles) as string[]; lineupCache.set(r.vehicles, lu) }
         list[i] = {
@@ -831,7 +834,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
     }
     const rawCapSpawns = capCache.map
     const priorCapSpawns = capCache.total < PRIOR_CAP_BLEND_THRESHOLD ? priorCapFor(stage, now) : undefined
-    const lookup = vehicleBrOf(dict, start, ct.gameVersion)
+    const lookup = vehicleBrOf(dict, now)
     const brOf = (id: string) => lookup(id) ?? null
     const effectiveCapSpawns = blendPriorCapSpawns(rawCapSpawns, priorCapSpawns, stage.maxBr, brOf)
     if (effectiveCapSpawns.size === 0) return null
@@ -858,7 +861,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
       const seen = new Set<string>()
       for (const row of pHist.get(member.userId) ?? []) {
         if (row.startTime >= start) break
-        if (row.availableAt > now || row.endTime > now) continue
+        if (row.availableAt >= now) continue
         if (prevPeriods.some((p) => row.startTime >= p.from && row.startTime < p.to)) past.push(row)
         if (row.startTime < now - BACKGROUND_SEC) continue
         bgRows.push({ vehicle: row.vehicle, lineup: row.lineup, startTime: row.startTime, cap: stageAt(stages, row.startTime)?.maxBr ?? null })
@@ -918,12 +921,17 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
     }
   }
 
+  let lastTimeline: { sessionId: string; value: Map<string, Timeline> | null } | undefined
   const timelineOf = (ct: ReturnType<typeof loadChunk>['chunkTeams'][number]) => {
+    // Both sides of the same replay share one decoded timeline.
+    if (lastTimeline?.sessionId === ct.cand.sessionId) return lastTimeline.value
     const teamOf = new Map<string, number>()
     for (const r of ct.roster) { teamOf.set(r.userId, ct.cand.team); if (r.botUserId) teamOf.set(r.botUserId, ct.cand.team) }
     const oppT = ct.cand.team === 1 ? 2 : 1
     for (const r of ct.oppRoster) { teamOf.set(r.userId, oppT); if (r.botUserId) teamOf.set(r.botUserId, oppT) }
-    return battleTimeline(db, ct.cand.sessionId, teamOf, classOf)
+    const value = battleTimeline(db, ct.cand.sessionId, teamOf, classOf)
+    lastTimeline = { sessionId: ct.cand.sessionId, value }
+    return value
   }
 
   const inVehicleAt = (times: Map<string, Timeline> | null, row: LoadedRosterRow, moment: Moment): boolean => {
@@ -1159,13 +1167,11 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
       const feats = new Float32Array(msg.featsSab)
       const maxEvents: number = msg.maxEvents
       const maxRows: number = msg.maxRows
-      const nonSharkStride: number = msg.nonSharkStride
-      const includeTest: boolean = Boolean(msg.includeTest)
-      let nonSharkCounter = 0
+      const sampleStride: number = msg.sampleStride
       while (true) {
         const ci = Atomics.add(ctrl, 0, 1)
         if (ci >= numChunks) break
-        const chunk = getChunkCands(ci, (_idx, train, test) => train || (includeTest && test))
+        const chunk = getChunkCands(ci, (_idx, train) => train)
         if (chunk.length === 0) continue
         const { chunkTeams, pHist } = loadChunk(chunk)
         for (const ct of chunkTeams) {
@@ -1218,8 +1224,10 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
             const seen = b.seenAtCap.get(member.userId)!
             if (seen.has(member.vehicle)) continue
             const bg = b.backgrounds.get(member.userId)!
-            // Always keep 100% of StatShark events; stride plain events only if corpus exceeds SAB budget.
-            if (ct.cand.train && bg.battles === null && nonSharkStride > 1 && (nonSharkCounter++ % nonSharkStride !== 0)) continue
+            // Sample across the whole timeline independently of which worker gets the chunk.
+            const stride = bg.battles === null ? sampleStride : Math.max(1, Math.floor(sampleStride / 3))
+            const key = Math.imul(ct.cand.idx * TEAM_SIZE + idx, 2654435761) >>> 0
+            if (key % stride !== 0) continue
             const own = histories.get(member.userId) ?? []
             const isSub = anchorFresh && b.anchorCount >= 4 && b.anchorCount <= 7 && !anchorMemberSet.has(member.userId)
             const nf = newVehicleFeatures(
@@ -1336,8 +1344,9 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
       const stride: number = msg.stride
       const kind: 'setup' | 'air' = msg.kind
       const wantTest: boolean = msg.test
+      const preSpawnOnly = msg.preSpawnOnly === true
       const plainAirW: KnownWeights = { ...weights, airKnots: { flags: [], noFlags: [], flagsAllIn: [] } }
-      const moments = kind === 'setup'
+      const moments = preSpawnOnly ? [null] : kind === 'setup'
         ? (boot.fullMoments ? ([null, ...FIT_MOMENTS] as const) : ([null, ...EARLY_FIT_MOMENTS] as const))
         : (boot.fullMoments ? MOMENTS_ALL : EARLY_AIR_MOMENTS)
       const samples: number[] = []
@@ -1358,8 +1367,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
           if (!knownCls) continue
           const b = buildTeamBundle(ct, pHist, capCache)
           if (!b) continue
-          const times = timelineOf(ct)
-          if (kind === 'air' && !times) continue
+          const times = preSpawnOnly ? null : timelineOf(ct)
           for (const moment of moments) {
             const flags = evidenceAt(ct, times, moment, 'operator', true, b.effectiveCapSpawns)
             if (flags === null) continue
@@ -1458,7 +1466,7 @@ async function runStreamWorker(boot: WorkerBoot): Promise<void> {
                 const cLoss = -Math.log(Math.max(1e-9, player.classChances[actualClass]))
                 tally.classN += 1
                 tally.classLoss += cLoss
-                if (first && classOf(first.vehicleId) === actualClass) tally.classTop1 += 1
+                if (likelyScoutClass(player, dict) === actualClass) tally.classTop1 += 1
                 if (player.battlesAtCap === 0) {
                   tally.coldClassN += 1
                   tally.coldClassLoss += cLoss
@@ -1896,6 +1904,43 @@ function fitLogistic(xs: readonly number[][], ys: readonly number[]): Promise<nu
   }, new Array<number>(dim).fill(1e-2))
 }
 
+/** Recalibrate the shipped pre-spawn probabilities while shrinking toward their current odds. */
+async function fitPreSpawnAirOdds(points: readonly [probability: number, outcome: number][], knots: ChanceKnots): Promise<ChanceKnots> {
+  if (points.length < 1_000 || points.filter(([, outcome]) => outcome === 0).length < 50
+    || points.filter(([, outcome]) => outcome === 1).length < 50) throw new Error('Insufficient earlier pre-spawn air outcomes')
+  const logits = points.map(([raw]) => {
+    const p = probabilityFloor(mapChance(raw, knots))
+    return Math.log(p / (1 - p))
+  })
+  const [offset, scaleChange] = await dampedNewton([0, 0], async ([offset, scaleChange]) => {
+    const grad = [0, 0]
+    const hess = [0, 0, 0, 0]
+    let ll = 0
+    for (const [i, [, outcome]] of points.entries()) {
+      const x = logits[i]!
+      const p = probabilityFloor(1 / (1 + Math.exp(-(offset! + (1 + scaleChange!) * x))))
+      const residual = outcome - p
+      const curvature = p * (1 - p)
+      grad[0]! += residual
+      grad[1]! += residual * x
+      hess[0]! += curvature
+      hess[1]! += curvature * x
+      hess[2]! += curvature * x
+      hess[3]! += curvature * x * x
+      ll += Math.log(outcome === 1 ? p : 1 - p)
+    }
+    return { grad, hess, ll }
+  }, [25, 50])
+  const scale = 1 + scaleChange!
+  if (scale <= 0) throw new Error('Fitted air calibration must preserve probability ordering')
+  console.log(`  Pre-spawn air odds: offset ${offset!.toFixed(4)}, slope ${scale.toFixed(4)} over ${points.length} earlier teams`)
+  const grid = knots.length ? knots : Array.from({ length: 41 }, (_, i) => [i / 40, i / 40] as const)
+  return grid.map(([x, chance]) => {
+    const p = probabilityFloor(chance)
+    return [x, 1 / (1 + Math.exp(-(offset! + scale * Math.log(p / (1 - p)))))]
+  })
+}
+
 const AIR_KNOT_BINS = 20
 export function isotonicKnots(points: { x: number; y: number }[]): [number, number][] {
   if (points.length < AIR_KNOT_BINS * 50) return []
@@ -1941,6 +1986,7 @@ function loadGlobalIndex(
   fit: FitMode | null,
   fitFrom: number,
   statsharkEnabled: boolean,
+  until: number,
 ): { globalIdx: SharedGlobalIndex; trainCount: number; testCount: number; sharedBytes: number } {
   const db = new DatabaseSync(dbPath, { readOnly: true })
   db.exec('PRAGMA mmap_size = 1073741824;')
@@ -1963,14 +2009,6 @@ function loadGlobalIndex(
     let i = coreIdxMap.get(c)
     if (i === undefined) { i = coreList.length; coreList.push(c); coreIdxMap.set(c, i) }
     return i
-  }
-
-  const clanPosMap = new Map<number, number>()
-  for (const r of db.prepare('SELECT tag, position FROM clans WHERE position IS NOT NULL').all() as { tag: string; position: number }[]) {
-    const c = core(r.tag)
-    if (!c) continue
-    const ci = coreIdx(c)
-    if (!clanPosMap.has(ci) || r.position < clanPosMap.get(ci)!) clanPosMap.set(ci, r.position)
   }
 
   let sharkUsers: string[] = []
@@ -2037,9 +2075,12 @@ function loadGlobalIndex(
   const firstStage = stageAt(stages, studyFrom)
   const statsFrom = Math.max(0, Math.min(studyFrom - ALLY_AIR_SEC, firstStage ? periodBounds(firstStage).from : studyFrom))
   const priorStagesFrom = Math.max(0, studyFrom - 180 * 86_400)
+  const topClans = db.prepare("SELECT 1 FROM sqlite_schema WHERE name = 'clan_crawls'").get()
+    ? getClanCrawls(Math.max(0, studyFrom - ALLY_AIR_SEC), db).filter(crawl => crawl.capturedAt < until)
+      .map(crawl => [crawl.capturedAt, crawl.cores.slice(0, 20).map(coreIdx)] as const)
+    : []
 
   const stageBuf = new Map<number, { avail: number[]; vid: number[] }>()
-  const stageFull = new Map<number, Map<number, number>>()
   const sqCapBuf = new Map<bigint, { avail: number[]; vid: number[] }>()
   interface RawStat {
     sessionId: string; sessBig: bigint; team: number; f: number; h: number; t: number; l: number; aa: number
@@ -2049,38 +2090,36 @@ function loadGlobalIndex(
   const rawStats = new Map<string, RawStat>()
 
   for (const r of db.prepare(`
-    SELECT bp.session_id, bp.team, bp.clan_tag, bp.vehicle, b.team_won, b.start_time, b.duration_sec, b.ingested_at
+    SELECT bp.session_id, bp.team, bp.clan_tag,
+           CASE WHEN bp.played_vehicles IS NOT NULL THEN bp.vehicle END AS vehicle,
+           b.team_won, b.start_time, b.duration_sec, b.ingested_at
     FROM battle_players bp JOIN battles b ON b.session_id = bp.session_id
-    WHERE b.start_time >= ? AND bp.team IN (1, 2) AND b.duration_sec > 0 AND bp.user_id NOT LIKE '-%'
-  `).iterate(priorStagesFrom) as Iterable<{
+    WHERE b.start_time >= ? AND b.start_time < ? AND b.ingested_at < ?
+      AND b.duration_sec > 0 AND ${SCOUT_HUMAN_SQUADRON}
+  `).iterate(priorStagesFrom, until, until) as Iterable<{
     session_id: string; team: number; clan_tag: string; vehicle: string | null
     team_won: number; start_time: number; duration_sec: number; ingested_at: number
   }>) {
     const endTime = r.start_time + r.duration_sec
-    const lag = r.ingested_at - endTime
-    const availableAt = lag >= 0 && lag <= LIVE_INGEST_MAX_SEC ? r.ingested_at : endTime + SIMULATED_INGEST_SEC
+    const availableAt = Math.max(endTime, r.ingested_at)
     const st = stageAt(stages, r.start_time)
     const vId = r.vehicle ? vehIdx(r.vehicle) : -1
     if (vId >= 0 && st) {
       const from = periodBounds(st).from
-      let fm = stageFull.get(from)
-      if (!fm) stageFull.set(from, (fm = new Map()))
-      fm.set(vId, (fm.get(vId) ?? 0) + 1)
+      let sb = stageBuf.get(from)
+      if (!sb) stageBuf.set(from, (sb = { avail: [], vid: [] }))
+      sb.avail.push(availableAt); sb.vid.push(vId)
     }
     if (r.start_time < statsFrom) continue
     const cStr = core(r.clan_tag)
     const ci = coreIdx(cStr)
     if (vId >= 0 && st && periodBounds(st).to >= studyFrom) {
       const from = periodBounds(st).from
-      const knownAt = Math.max(availableAt, endTime)
-      let sb = stageBuf.get(from)
-      if (!sb) stageBuf.set(from, (sb = { avail: [], vid: [] }))
-      sb.avail.push(knownAt); sb.vid.push(vId)
       if (ci > 0) {
         const sk = (BigInt(from) << 20n) | BigInt(ci)
         let qb = sqCapBuf.get(sk)
         if (!qb) sqCapBuf.set(sk, (qb = { avail: [], vid: [] }))
-        qb.avail.push(knownAt); qb.vid.push(vId)
+        qb.avail.push(availableAt); qb.vid.push(vId)
       }
     }
     const key = `${r.session_id}:${r.team}`
@@ -2106,12 +2145,6 @@ function loadGlobalIndex(
     }
   }
   db.close()
-
-  // Pack clanPos into Int32Array(coreList.length)
-  const clanPosSab = new SharedArrayBuffer(coreList.length * 4)
-  const clanPosArr = new Int32Array(clanPosSab)
-  clanPosArr.fill(-1)
-  for (const [ci, pos] of clanPosMap) clanPosArr[ci] = pos
 
   // Pack stageSpawns into ONE concatenated Int32/Uint16 SAB pair
   let totalStageSpawns = 0
@@ -2179,9 +2212,9 @@ function loadGlobalIndex(
       const wonCode = rs.won === true ? 2 : rs.won === false ? 1 : 0
       arr.push([rs.startTime, rs.endTime, rs.availableAt, (air & 0xff) | (wonCode << 8)])
     }
-    if (rs.players === TEAM_SIZE && rs.validVeh === TEAM_SIZE) {
-      const test = rs.startTime >= split
-      const train = rs.startTime >= fitFrom && (fit === 'all' || (fit !== null && rs.startTime < split))
+    if (rs.players === TEAM_SIZE && rs.validVeh === TEAM_SIZE && bestN > TEAM_SIZE / 2 && rs.availableAt < until) {
+      const test = fit !== 'all' && rs.startTime >= split
+      const train = fit !== null && rs.startTime >= fitFrom && (fit === 'all' || rs.availableAt < split)
       if (train || test) {
         rawCands.push({ sessBig: rs.sessBig, sessionId: rs.sessionId, team: rs.team, startTime: rs.startTime, train, test })
         if (train) trainCount += 1
@@ -2282,7 +2315,7 @@ function loadGlobalIndex(
   }
   const numChunks = Math.ceil(numCands / CHUNK_TEAMS_EXTRACT)
 
-  const sharedBytes = clanPosSab.byteLength + stageAvailSab.byteLength + stageVidSab.byteLength
+  const sharedBytes = stageAvailSab.byteLength + stageVidSab.byteLength
     + sqCapKeySab.byteLength + sqCapSpanSab.byteLength + sqCapAvailSab.byteLength + sqCapVidSab.byteLength
     + tsSessSab.byteLength + tsValSab.byteLength + sqTeamsSpanSab.byteLength + sqTeamsDataSab.byteLength
     + meetPairSab.byteLength + meetSpanSab.byteLength + meetDataSab.byteLength
@@ -2290,9 +2323,8 @@ function loadGlobalIndex(
     + candSessSab.byteLength + candMetaSab.byteLength
 
   const globalIdx: SharedGlobalIndex = {
-    vehList, coreList, stages, clanPosSab,
+    vehList, coreList, stages, topClans,
     stageAvailSab, stageVidSab, stageMeta,
-    stageFullSpawns: [...stageFull].map(([k, m]) => [k, [...m]]),
     sqCapKeySab, sqCapSpanSab, sqCapAvailSab, sqCapVidSab,
     tsSessSab, tsValSab, sqTeamsSpanSab, sqTeamsDataSab,
     meetPairSab, meetSpanSab, meetDataSab,
@@ -2337,6 +2369,7 @@ export async function knownTeamBacktest(
   options: {
     fit: FitMode | null
     fitFrom: number
+    until: number
     statshark: boolean
     threads: number
     variants?: RegExp | undefined
@@ -2352,7 +2385,7 @@ export async function knownTeamBacktest(
   const parts = Math.max(1, options.threads)
 
   const { globalIdx, trainCount, testCount, sharedBytes } = loadGlobalIndex(
-    dbPath, dict, split, options.fit, options.fitFrom, options.statshark,
+    dbPath, dict, split, options.fit, options.fitFrom, options.statshark, options.until,
   )
   console.log(`known team v7: ${testCount} holdout teams from ${new Date(split * 1000).toISOString().slice(0, 10)}, ${trainCount} train teams (${globalIdx.numChunks} work-stealing chunks on ${parts} threads, ${(sharedBytes / 1048576).toFixed(1)} MiB zero-copy SAB; index built in ${elapsed()})`)
 
@@ -2550,7 +2583,7 @@ export async function knownTeamBacktest(
     }
   }
 
-  if (options.fit === 'train' || options.fit === 'all') {
+  if (options.fit === 'train' || options.fit === 'all' || options.fit === 'warm' || options.fit === 'first-vehicle') {
     const useAll = options.fit === 'all'
     // === STAGE A: Warm Regime-Split Linear + Cross-Option Set-MLP (D=91, H=32) ===
     // Cap warm SAB strictly <= 2.75 GiB (7.5M rows * 91 * 4 bytes) with uniform stride so zero late chunks truncate!
@@ -2584,13 +2617,15 @@ export async function knownTeamBacktest(
       weights.vehicle = { session: fittedWarm.linPrimary, break: fittedWarm.linSecondary }
       weights.vehicleNeural = fittedWarm.mlp
     }
+  }
 
+  if (options.fit === 'train' || options.fit === 'all' || options.fit === 'first-vehicle') {
     // === STAGE B: Cold & Warm-Unseen Split Linear + Cross-Option Set-MLP (D=42, H=24) ===
-    // Cap new-vehicle SAB strictly <= 2.95 GiB (17.5M rows * 42 * 4 bytes) with uniform stride (zero truncation).
-    const estNewEvents = Math.round((trainCount + (useAll ? 0 : Math.min(testCount, 40_000))) * 0.72)
-    const nonSharkStride = Math.max(1, Math.ceil(estNewEvents / 85_000))
-    const maxNewEvents = 140_000
-    const maxNewRows = 17_500_000
+    // Unseen outcomes can become the majority after bulk replay reparses.
+    // Bound the fit by resampling the whole chronology if the sample exceeds the buffer.
+    let sampleStride = Math.max(1, Math.ceil(trainCount * TEAM_SIZE / 20_000))
+    const maxNewEvents = 32_000
+    const maxNewRows = 3_600_000
     {
       const extCtrlSab = new SharedArrayBuffer(12)
       const extCtrl = new Int32Array(extCtrlSab)
@@ -2599,24 +2634,32 @@ export async function knownTeamBacktest(
       const evChosenSab = new SharedArrayBuffer(maxNewEvents * 2)
       const evFlagsSab = new SharedArrayBuffer(maxNewEvents)
       const featsSab = new SharedArrayBuffer(maxNewRows * NEW_DIM * 4)
-      await runStream({
-        op: 'extractNew', ctrlSab: extCtrlSab, evStartSab, evCountSab, evChosenSab, evFlagsSab, featsSab,
-        maxEvents: maxNewEvents, maxRows: maxNewRows, nonSharkStride, includeTest: !useAll,
-      })
-      const numNewEvents = Math.min(maxNewEvents, extCtrl[1]!)
-      const usedNewRows = Math.min(maxNewRows, extCtrl[2]!)
-      console.log(`Stage B (new-vehicle): extracted ${numNewEvents} events (${usedNewRows} rows, ${(featsSab.byteLength / 1e9).toFixed(2)} GB SAB, stride=${nonSharkStride}) in ${elapsed()}`)
+      while (true) {
+        extCtrl.fill(0)
+        await runStream({
+          op: 'extractNew', ctrlSab: extCtrlSab, evStartSab, evCountSab, evChosenSab, evFlagsSab, featsSab,
+          maxEvents: maxNewEvents, maxRows: maxNewRows, sampleStride,
+        })
+        const overflow = Math.max(extCtrl[1]! / maxNewEvents, extCtrl[2]! / maxNewRows)
+        if (overflow <= 1) break
+        sampleStride = Math.ceil(sampleStride * overflow * 1.15)
+      }
+      const numNewEvents = extCtrl[1]!
+      const usedNewRows = extCtrl[2]!
+      console.log(`Stage B (new-vehicle): extracted ${numNewEvents} events (${usedNewRows} rows, ${(featsSab.byteLength / 1e9).toFixed(2)} GB SAB, stride=${sampleStride}) in ${elapsed()}`)
       const newPenalties = NEW_VEHICLE_FEATURES.map((f) => (f === 'logBattles' || f === 'notPlayed' || f === 'sharkRbLogBattles') ? SHARK_L2 : L2)
       const fittedNew = await trainSetMlpOnSab({
         label: 'NEW', dim: NEW_DIM, hidden: NEW_MLP_HIDDEN, numEvents: numNewEvents,
         chunkSize: CHUNK_EVENTS_NEW, secBitIsPrimary: true,
         evStartSab, evCountSab, evChosenSab, evFlagsSab, featsSab,
-        penalties: newPenalties, epochs: 60, lr0: 0.025, wdMlp: 4e-4, seed: 2026,
+        penalties: newPenalties, epochs: 40, lr0: 0.025, wdMlp: 4e-4, seed: 2026,
       })
       weights.newVehicle = { cold: fittedNew.linPrimary, warm: fittedNew.linSecondary }
       weights.newVehicleNeural = fittedNew.mlp
     }
+  }
 
+  if (options.fit === 'train' || options.fit === 'all') {
     // === STAGE C: Exact 495-State 5-Class Joint Team Factor Graph (noFlags & flags) ===
     {
       const targetPotTeams = 80_000
@@ -2721,12 +2764,23 @@ export async function knownTeamBacktest(
       console.log(`  KNOWN_TEAM_AIR_KNOTS fitted (${elapsed()})`)
     }
 
+  }
+  if (options.fit === 'air') {
+    const parts = await runStream<number[]>({ op: 'setupAndAir', kind: 'air', test: false, stride: 1,
+      ctrlSab: new SharedArrayBuffer(4), weights, preSpawnOnly: true })
+    const points: [number, number][] = []
+    for (const part of parts) {
+      for (let i = 0; i + 2 < part.length; i += 3) points.push([part[i + 1]!, part[i + 2]!])
+    }
+    weights.airKnots.noFlags = await fitPreSpawnAirOdds(points, weights.airKnots.noFlags)
+  }
+  if (options.fit) {
     if (options.saveWeights) {
       writeFileSync(options.saveWeights, JSON.stringify(weights, null, 2))
       console.log(`Saved fitted v7 weights to ${options.saveWeights}`)
     }
     if (options.writeBundle) {
-      const trainedThrough = new Date((split - 86_400) * 1000).toISOString().slice(0, 10)
+      const trainedThrough = new Date((Math.min(options.fit === 'all' ? options.until : split, options.until) - 1) * 1000).toISOString().slice(0, 10)
       const bundle = await saveScoutWeightsBundle(options.writeBundle, {
         trainedThrough,
         knownTeam: {

@@ -204,7 +204,11 @@ export function buildServer(
   app.register(apiRoutes, { deps })
   app.register(playerDiscoveryRoutes, { deps })
   app.register(squadronDayRoutes, { refreshLeaderboard: deps.requestSquadronLeaderboardRefresh })
-  app.register(squadronSetupRoutes, { recommend: deps.requestSquadronSetup ?? requestSquadronSetup, decisions: deps.setupDecisions })
+  app.register(squadronSetupRoutes, {
+    recommend: deps.requestSquadronSetup
+      ?? ((request, now, observation) => requestSquadronSetup(request, now, 'interactive', undefined, observation)),
+    decisions: deps.setupDecisions,
+  })
   // The public site: every route registered in this context, its plugins'
   // included, is flagged publicSite and needs no WEB_TOKEN (isProtectedRequest).
   // The SPA is served only from a built frontend/dist: without it the bot,

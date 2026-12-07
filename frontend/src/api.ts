@@ -74,6 +74,43 @@ export function searchPlayers(query: string, limit = 20): Promise<{ ok: true; pl
   return getJson(`/api/players?query=${encodeURIComponent(query)}&limit=${limit}`)
 }
 
+export interface PlayerAutocompleteItem {
+  wtUserId: string | null
+  nick: string
+  platform: string | null
+  source: 'local' | 'companion'
+}
+
+export function autocompletePlayers(q: string, limit = 10): Promise<{ ok: true; query: string; results: PlayerAutocompleteItem[] }> {
+  return getJson(`/api/players/autocomplete?q=${encodeURIComponent(q)}&limit=${limit}`)
+}
+
+export interface GameStatusSnapshot {
+  ok: true
+  versions: {
+    production: { version: string; observedAt: number; configVersion: number | null } | null
+    dev: { version: string; observedAt: number } | null
+  }
+  online: {
+    steam: number | null
+    steamPeak24h: number | null
+    updatedAt: number | null
+  }
+  worldWar: {
+    active: boolean
+    seasonName: string | null
+    operationCount: number
+    activeOperations: string[]
+    checkedAt: number
+  } | null
+  storeDiscounts: unknown
+  configDiff: unknown
+}
+
+export function fetchGameStatus(): Promise<GameStatusSnapshot> {
+  return getJson('/api/game-status')
+}
+
 export interface ExternalTotal {
   gameType: string | null
   mode: string | null
@@ -745,7 +782,14 @@ export function battleMapUrl(key: string, options: {
   return `/api/battles/${encodeURIComponent(key)}/map.png${search ? `?${search}` : ''}`
 }
 
-export interface VehicleInfo { name: string; cls: 'F' | 'H' | 'T' | 'L' | 'AA' | '?'; country: string }
+export interface VehicleInfo {
+  name: string
+  cls: 'F' | 'H' | 'T' | 'L' | 'AA' | '?'
+  country: string
+  groundRbBr?: number
+  groundRbMaxBr?: number
+  airRbBr?: number
+}
 export type VehicleDict = Record<string, VehicleInfo>
 
 let vehicleDictPromise: Promise<VehicleDict> | null = null

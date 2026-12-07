@@ -1210,6 +1210,7 @@ export interface ReplayPartsFetchOptions {
   retryRateLimited?: boolean
   /** Reuse a verified same-path redirect within one stored archive replay. */
   reusePartRedirect?: boolean
+  fallbackSessionId?: string | undefined
   /** Only for isolated benchmarks and smoke checks. Undefined uses the production cache. */
   cacheDirectory?: string | null
   /** Null disables the process budget for isolated benchmarks and tests. */
@@ -1380,12 +1381,13 @@ export async function fetchReplayPartsRetained(
       const index = nextIndex
       nextIndex += 1
       if (index >= partUrls.length) return
+      const partUrl = partUrls[index]!
 
       let reserved = 0
       let activeStarted = false
       let retainProcessReservation = false
       const claimBeforeFetch = !claimWholeReplay && partUrls.length === 1
-        && (!exactProcessReservation || hasReplayPartCachePath(partUrls[index]!, options.cacheDirectory))
+        && (!exactProcessReservation || hasReplayPartCachePath(partUrl, options.cacheDirectory, options.fallbackSessionId))
       const releasePartReservation = (): void => {
         if (!claimWholeReplay) releaseProcessReservation()
         if (reserved > 0) {
@@ -1435,11 +1437,12 @@ export async function fetchReplayPartsRetained(
         active += 1
         activeStarted = true
         peakActive = Math.max(peakActive, active)
-        const part = await fetchReplayPart(partUrls[index]!, {
+        const part = await fetchReplayPart(partUrl, {
           signal: combinedSignal,
+          fallbackSessionId: options.fallbackSessionId,
           ...(options.priority === undefined ? {} : { priority: options.priority }),
           ...(options.retryRateLimited === undefined ? {} : { retryRateLimited: options.retryRateLimited }),
-            ...(redirectHints ? { redirectHints } : {}),
+          ...(redirectHints ? { redirectHints } : {}),
           ...(options.cacheDirectory === undefined
             ? {}
             : { cacheDirectory: options.cacheDirectory }),

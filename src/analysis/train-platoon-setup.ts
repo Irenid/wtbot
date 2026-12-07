@@ -25,6 +25,7 @@ const population = values.population || transfer
 const populationCap = population ? Math.round(Number(subject) * 10) : undefined
 const clan = population ? '' : plainClanTag(subject ?? '')
 const now = Math.floor((cutoff ? Date.parse(cutoff) : Date.now()) / 1_000)
+const holdoutDays = values['holdout-days'] === undefined ? undefined : Number(values['holdout-days'])
 const validSubject = population ? validBattleRating(Number(subject)) : !!clan
 if (!database || !validSubject || !Number.isSafeInteger(now) || now <= 0 || extra.length > 0
   || (sharedBr && values.transfer) || (values['withhold-br'] && !transfer)
@@ -32,6 +33,12 @@ if (!database || !validSubject || !Number.isSafeInteger(now) || now <= 0 || extr
   throw new Error('Usage: npm run platoons:train -- <snapshot.db> <squadron> [cutoff UTC] [report.json] [--full-history] [--archive older.db] '
     + '[--vehicle-ratings ratings.json] [--benchmark earlier-fit.json] [--previous incumbent-fit.json] [--first-sortie] [--first-sortie-targets]\n'
     + 'For a cross-squadron fit, use <snapshot.db> <BR> [cutoff UTC] [report.json] --population, --transfer, or --shared-br [--withhold-br]')
+}
+if (holdoutDays !== undefined && (!values.hybrid || !Number.isSafeInteger(holdoutDays) || holdoutDays < 1)) {
+  throw new Error('--holdout-days requires --hybrid and a positive whole number of days')
+}
+if (values.publish && (!values.hybrid || values.previous || values.benchmark || holdoutDays !== undefined)) {
+  throw new Error('--publish requires --hybrid and cannot be combined with holdout or comparison options')
 }
 const dbPath = resolve(database)
 const archives = [...new Set(values.archive?.map(file => resolve(file)) ?? [])]
@@ -43,7 +50,8 @@ if (output && (!output.endsWith('.json') || [dbPath, ...archives, benchmarkPath,
 }
 async function readModel(file: string | undefined, label: string) {
   if (!file) return undefined
-  const { model } = JSON.parse(await readFile(file, 'utf8')) as { model?: unknown }
+  const parsed: unknown = JSON.parse(await readFile(file, 'utf8'))
+  const model = parsed && typeof parsed === 'object' && 'model' in parsed ? parsed.model : parsed
   if (!compatibleSetupNeuralModel(model, SETUP_NEURAL_FEATURES.length)) throw new Error(`${label} report has no compatible fitted model`)
   return model
 }
@@ -54,13 +62,12 @@ const firstSortie = values['first-sortie'] === true || [benchmark, previous].som
 const threads = availableParallelism()
 const startedAt = performance.now()
 try {
-  const holdoutDays = values['holdout-days'] === undefined ? undefined : Number(values['holdout-days'])
   const result = await runWorkerTask({ kind: 'train-setup-neural', input: {
     dbPath, clan, now, threads, fullHistory: values['full-history'] === true, firstSortie,
     firstSortieTargets: values['first-sortie-targets'] ?? false,
     ...(values.hybrid ? { hybrid: true } : {}),
     ...(values.publish ? { publish: true } : {}),
-    ...(holdoutDays !== undefined && Number.isInteger(holdoutDays) && holdoutDays >= 0 ? { holdoutDays } : {}),
+    ...(holdoutDays !== undefined ? { holdoutDays } : {}),
     ...(populationCap === undefined ? {} : { populationCap }),
     ...(transfer ? { transfer: sharedBr ? (values['withhold-br'] ? 'shared-withhold-cap' : 'shared')
       : (values['withhold-br'] ? 'withhold-cap' : 'pooled') } as const : {}),

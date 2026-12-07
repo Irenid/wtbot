@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { VehicleDict } from '../wrpl/vehicles.js'
-import { fitSetupMatchContext, setupContextRoleMix, type SetupMatchContextModel } from './setup-match-context.js'
+import { fitSetupMatchContext, setupContextRoleMix, setupCounterScenarios, type SetupMatchContextModel } from './setup-match-context.js'
 import { setupRoleMixKey, SETUP_ROLE_MIX_SIZE } from './setup-role-mix.js'
 
 const DAY = 86_400
@@ -55,9 +55,40 @@ test('shrinks a verified opponent toward the pool and uses only legal observatio
   const full = setupContextRoleMix(known, vehicles, { enemyVehicles: ['air', 'air', 'air', 'air', 'aa', 'tank', 'tank', 'tank'] })![mix]!
   assert.ok(withSight > 0 && withSight < withOpponent && withOpponent < full)
   assert.equal(setupContextRoleMix(known, vehicles, { enemyVehicles: ['high'] }), undefined)
+  assert.deepEqual(setupContextRoleMix(known, vehicles, { enemyVehicles: ['high', 'air'] }),
+    setupContextRoleMix(known, vehicles, { enemyVehicles: ['air'] }))
   assert.equal(setupContextRoleMix(known, vehicles, { enemyVehicles: Array<string>(5).fill('air') }), undefined)
   assert.equal(setupContextRoleMix(known, vehicles, { opponent: 'constructor' }), undefined)
   assert.equal(setupContextRoleMix(model({ enemy: true }), vehicles, { opponent: 'sample' }), undefined)
+})
+
+test('reserve scenarios use validated enemy effects and the observed mix frequencies only before scouting', () => {
+  const known = model({ enemy: true })
+  known.appearances = mixes(60, 20)
+  const scenarios = setupCounterScenarios(known)!
+  assert.deepEqual(scenarios.map(({ air, spaa, weight }) => [air, spaa, weight]), [[1, 1, 0.75], [4, 1, 0.25]])
+  const defence = setupRoleMixKey(1, 1)
+  assert.ok(scenarios[0]!.adjustments[defence]! < scenarios[1]!.adjustments[defence]!)
+  assert.equal(setupCounterScenarios(model({})), undefined)
+  assert.equal(setupCounterScenarios(known, undefined, { enemyVehicles: ['air'] }), undefined)
+})
+
+test('reserve scenario scores match fully observed openers and use the opponent prior only for their frequency', () => {
+  const known = model({ mission: true, side: true, opponent: true, enemy: true })
+  known.counters = [4, 0, 0, 0, 0]
+  const observation = { mission: MISSION_A, side: 'A', opponent: 'sample' } as const
+  const neural = mixes(-0.02, .07)
+  const scenarios = setupCounterScenarios(known, neural, observation)!
+  assert.deepEqual(scenarios.map(({ weight }) => weight), [12 / 94, 82 / 94])
+  for (const { air, spaa, adjustments } of scenarios) {
+    const enemyVehicles = [
+      ...Array<string>(air).fill('air'),
+      ...Array<string>(spaa).fill('aa'),
+      ...Array<string>(8 - air - spaa).fill('tank'),
+    ]
+    const observed = setupContextRoleMix(known, vehicles, { ...observation, enemyVehicles })!
+    assert.deepEqual(adjustments, observed.map((score, mix) => score + neural[mix]!))
+  }
 })
 
 const names = Array.from({ length: 32 }, (_, index) => `squad${index}`)
@@ -89,15 +120,24 @@ test('mission fitting uses chronological labels and requires held-out improvemen
   const delayed = fitSetupMatchContext(outcomes(false, true), END, 9.7, names)
   assert.equal(delayed.trainingMatches, 0)
   assert.equal(setupContextRoleMix(delayed, vehicles, { mission: MISSION_A }), undefined)
+  const delayedMission = fitSetupMatchContext(outcomes(false, false).map(row => ({ ...row, missionAvailableAt: END - 1 })), END, 9.7, names)
+  assert.equal(delayedMission.trainingMatches, fit.trainingMatches)
+  assert.deepEqual(delayedMission.appearances, fit.appearances)
+  assert.deepEqual(Object.keys(delayedMission.missions), [])
+  const delayedTracks = fitSetupMatchContext(outcomes(false, false).map((row, index) => ({
+    ...row, side: index % 8 < 4 ? 'A' : 'B', sideAvailableAt: END - 1,
+  })), END, 9.7, names)
+  assert.ok(delayedTracks.validation.mission.accepted)
+  assert.ok(Object.values(delayedTracks.missions).every(mission => mission.side.length === 0))
 })
 
-test('cross-cap counter-picks train and validate even on a fresh BR stage and capture all five interactions', () => {
+function counterOutcomes() {
   const mkRoles = (air: number, spaa: number) => [
     ...Array<number>(air).fill(0),
     ...Array<number>(spaa).fill(1),
     ...Array<number>(8 - air - spaa).fill(2),
   ]
-  const crossRows = Array.from({ length: 12 * 160 }, (_, index) => {
+  return Array.from({ length: 12 * 160 }, (_, index) => {
     const day = Math.floor(index / 160)
     const startsAt = START + day * DAY + (index % 160) * 300
     const mode = index % 4
@@ -120,8 +160,11 @@ test('cross-cap counter-picks train and validate even on a fresh BR stage and ca
       startsAt, availableAt: startsAt + 120, won, opposition: [0, 0],
     }
   })
-  // Target BR 9.7 has zero same-cap matches (fresh stage), while cross-cap rows at 9.0 and 10.7 still train and validate counters.
-  const fit = fitSetupMatchContext([], START + 12 * DAY, 9.7, names, crossRows)
+}
+
+test('cross-cap counter-picks train and validate even on a fresh BR stage and capture all five interactions', () => {
+  // Target BR 9.7 has no current-stage rows. The cross-cap history includes earlier BR 9.7 and BR 10.7 stages.
+  const fit = fitSetupMatchContext([], START + 12 * DAY, 9.7, names, counterOutcomes())
   assert.equal(fit.matches, 0)
   assert.equal(fit.counters.length, 5)
   assert.ok(fit.validation.enemy.accepted)
@@ -135,13 +178,26 @@ test('cross-cap counter-picks train and validate even on a fresh BR stage and ca
   assert.ok(vsNoAir[setupRoleMixKey(0, 0)]! > vsNoAir[setupRoleMixKey(0, 2)]!)
 })
 
+test('distant BR gains cannot hide a local counter-pick regression on holdout', () => {
+  const rows = counterOutcomes().flatMap(row => Array.from({ length: 4 }, (_, index) => ({
+    ...row, startsAt: row.startsAt + 4 * index, availableAt: row.availableAt + 4 * index,
+    cap: index === 0 ? 7.3 : 14.7, won: index === 0 && row.startsAt >= START + 9 * DAY ? 1 - row.won : row.won,
+  })))
+  const nearby = fitSetupMatchContext([], START + 12 * DAY, 7.3, names, rows).validation.enemy
+  const distant = fitSetupMatchContext([], START + 12 * DAY, 14.7, names, rows).validation.enemy
+  assert.ok(nearby.matches >= 400)
+  assert.ok(nearby.contextLoss! > nearby.referenceLoss!)
+  assert.equal(nearby.accepted, false)
+  assert.ok(distant.accepted)
+})
+
 test('reparse-resilient validation advances split while remaining strictly causal', () => {
-  // Simulate a bulk reparse on day 7 (so default 78% split at day 7 has zero causal rows), followed by 3 fresh days (days 8-10).
+  // Most rows become available after the default split on day 7. A single
+  // available row must not stop the split from advancing to day 8.
   const totalDays = 11
   const reparseAt = START + 7 * DAY + 3_600
-  const rows = Array.from({ length: totalDays * 180 }, (_, index) => {
-    const day = Math.floor(index / 180)
-    const startsAt = START + day * DAY + (index % 180) * 300
+  const rows = Array.from({ length: totalDays }, (_, day) => Array.from({ length: day < 7 ? 360 : 180 }, (_, index) => {
+    const startsAt = START + day * DAY + index * 200
     const a = index % 4 < 2
     const firstAir = index % 2 === 0 ? 4 : 1
     const secondAir = 5 - firstAir
@@ -150,12 +206,12 @@ test('reparse-resilient validation advances split while remaining strictly causa
       firstRoles: roles(firstAir), secondRoles: roles(secondAir),
       firstMix: setupRoleMixKey(firstAir, 1), secondMix: setupRoleMixKey(secondAir, 1),
       firstClan: index % 32, secondClan: (index + 9) % 32,
-      startsAt, availableAt: day < 7 ? reparseAt : startsAt + 80,
+      startsAt, availableAt: day < 7 && (day > 0 || index > 0) ? reparseAt : startsAt + 80,
       won: Number(a === (firstAir > secondAir)), opposition: [0, 0],
     }
-  })
+  })).flat()
   const fit = fitSetupMatchContext(rows, START + totalDays * DAY, 9.7, names)
-  assert.ok(fit.trainingMatches > 0, 'recovers strictly causal training once >= 3 post-reparse days exist')
+  assert.equal(fit.trainingMatches, 2_700)
   assert.ok(fit.validation.mission.accepted)
   assert.equal(fit.validation.mission.days, 3)
 })

@@ -1,14 +1,19 @@
 import {
+  getClanIdByTag,
   getClanSeasonContext,
   getClanNameByTag,
   getClanRatingsWithDelta,
+  saveClanLeaderboard,
   saveClanRatingSnapshots,
   type ClanRating,
 } from '../db/index.js'
 import { mapConcurrent } from '../concurrency.js'
 import { decodeHtmlEntities } from '../html-text.js'
 import { readResponseText } from '../http-response.js'
+import { isCharServiceReady } from '../parsers/sources/wt-char-service.js'
+import { fetchCharClanRoster, findCharClansByTagPrefix } from '../parsers/sources/wt-clans-char.js'
 import { deferRequestSlot, retryAfterMs, waitForRequestSlot } from '../parsers/sources/wt-request.js'
+import { plainClanTag } from './render-battle.js'
 
 /**
  * Members' personal squadron rating (PSR) from the squadron page
@@ -138,6 +143,36 @@ export function unknownClanTags(tags: readonly string[]): string[] {
  * for it and starts the next one. A tag still unknown afterwards is retried
  * with backoff (lookupRetryMs). Never throws.
  */
+async function resolveMissingTagsViaChar(missing: readonly string[]): Promise<string[]> {
+  if (!isCharServiceReady() || missing.length === 0) return [...missing]
+  const unresolved: string[] = []
+  const nowSec = Math.floor(Date.now() / 1_000)
+  for (const tag of missing) {
+    const core = plainClanTag(tag)
+    if (!core) {
+      unresolved.push(tag)
+      continue
+    }
+    try {
+      const matches = await findCharClansByTagPrefix(core)
+      const exact = matches.find((entry) => entry.tag === tag)
+        ?? matches.find((entry) => plainClanTag(entry.tag) === core)
+      if (exact) {
+        saveClanLeaderboard(
+          [{ ...exact, tag }],
+          nowSec,
+          { targeted: true },
+        )
+        continue
+      }
+    } catch (error) {
+      console.warn(`[clan-info] CHAR prefix lookup failed for ${tag}: ${error instanceof Error ? error.message : String(error)}`)
+    }
+    unresolved.push(tag)
+  }
+  return unresolved
+}
+
 export async function lookupUnknownClanTags(tags: readonly string[]): Promise<void> {
   for (;;) {
     const lookup = clanTagLookup
@@ -162,10 +197,11 @@ export async function lookupUnknownClanTags(tags: readonly string[]): Promise<vo
       if (now - miss.at >= 2 * LOOKUP_RETRY_MAX_MS) lookupMisses.delete(tag)
     }
     for (const tag of missing) lookupMisses.set(tag, { at: now, misses: (lookupMisses.get(tag)?.misses ?? 0) + 1 })
-    console.log(`[clan-info] squadrons missing from the dictionary, reading the leaderboard: ${missing.join(', ')}`)
+    console.log(`[clan-info] squadrons missing from the dictionary, looking up: ${missing.join(', ')}`)
     const run: Promise<void> = (async () => {
       try {
-        await lookup(missing)
+        const remaining = await resolveMissingTagsViaChar(missing)
+        if (remaining.length > 0) await lookup(remaining)
         const unresolved = new Set(unknownClanTags(missing))
         for (const tag of missing) {
           if (!unresolved.has(tag)) lookupMisses.delete(tag)
@@ -347,16 +383,35 @@ export async function fetchRatingsForTags(
         const allowed = opts.force
           || (now >= pagesDownUntil && now - (lastFailure.get(tag) ?? 0) > FAILURE_COOLDOWN_MS)
         if (due && allowed) {
-          try {
-            const members = await fetchClanMembers(name)
-            saveClanRatingSnapshots(tag, members)
-            lastFetch.set(tag, { at: Date.now(), seasonId })
-            lastFailure.delete(tag)
-            notFoundTags.clear()
-          } catch (err) {
-            noteClanPageFailure(tag, err)
-            throw err
+          let members: ClanPageMember[] | null = null
+          if (isCharServiceReady()) {
+            try {
+              const clanId = getClanIdByTag(tag)
+              const charRoster = await fetchCharClanRoster(clanId ?? name)
+              members = charRoster.members
+              if (charRoster.clan?.clanId && clanId === null) {
+                saveClanLeaderboard([{ ...charRoster.clan, tag, rating: null }], Math.floor(Date.now() / 1_000), { targeted: true })
+              }
+            } catch (charErr) {
+              console.warn(
+                `[clan-info] CHAR roster unavailable for ${tag}, falling back to web claninfo: ${
+                  charErr instanceof Error ? charErr.message : String(charErr)
+                }`,
+              )
+            }
           }
+          if (members === null) {
+            try {
+              members = await fetchClanMembers(name)
+            } catch (err) {
+              noteClanPageFailure(tag, err)
+              throw err
+            }
+          }
+          saveClanRatingSnapshots(tag, members)
+          lastFetch.set(tag, { at: Date.now(), seasonId })
+          lastFailure.delete(tag)
+          notFoundTags.clear()
         }
         return getClanRatingsWithDelta(tag)
       } catch (err) {

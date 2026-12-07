@@ -7,6 +7,7 @@ import { startCommandSync, stopCommandSync } from './command-sync.js'
 import { commands } from './commands/index.js'
 import { handleBattleButton, stopBattlePostUpdates } from './commands/battle.js'
 import { startBattleAnnouncer, stopBattleAnnouncer } from './battle-announcer.js'
+import { startNewsAnnouncer, stopNewsAnnouncer } from './news-announcer.js'
 import {
   forgetSquadronStatsChannel,
   forgetSquadronStatsGuild,
@@ -92,6 +93,7 @@ export async function startBot(options: BotOptions = {}): Promise<Client> {
         if (config.announceEnabled) startSquadronStats(readyClient)
         // Posts in real servers' channels: the same switch.
         if (config.announceEnabled) startPlatoons(readyClient, options.refreshSetupSources)
+        if (config.announceEnabled && config.newsMonitorEnabled) startNewsAnnouncer(readyClient)
       })
   })
   client.on(Events.MessageCreate, (message) => {
@@ -213,6 +215,7 @@ export async function stopBotWork(graceMs = 10_000): Promise<void> {
   // Each call sets its stopping flag at once, so all start before the wait.
   const drain = Promise.allSettled([
     stopBattleAnnouncer(),
+    stopNewsAnnouncer(),
     stopSquadronStats(),
     stopPlatoons(),
     stopPlayerBoardPublisher(),

@@ -1,16 +1,18 @@
 import { availableParallelism } from 'node:os'
 import { isMainThread, parentPort, Worker, workerData } from 'node:worker_threads'
 import { PLATOON_SIZE } from './plan.js'
-import { trainSetupGbdt, type SetupGbdtModel, type SetupGbdtTrainOptions } from './setup-gbdt.js'
+import { evaluateSetupGbdt, trainSetupGbdt, type SetupGbdtModel, type SetupGbdtTrainOptions } from './setup-gbdt.js'
 import type { SetupNeuralExamples } from './setup-neural-data.js'
 import {
   SETUP_NEURAL_FEATURES, SETUP_NEURAL_TRANSFER_ASSIGN_INPUTS, SETUP_NEURAL_TRANSFER_PLAYER_INPUTS,
   SETUP_NEURAL_V10_ASSIGN_INPUTS, SETUP_NEURAL_V9_PLAYER_INPUTS, setupNeuralPlayerSupported,
 } from './setup-neural-features.js'
 import {
-  boundSetupNeuralAdjustment, quantizeSetupNeuralFeature, SETUP_NEURAL_FEATURE_QUANTIZATION, SETUP_NEURAL_HYBRID_VERSION,
-  setupNeuralAdjustment, validSetupNeuralModel, type SetupHybridComponent, type SetupNeuralModel, type SetupNeuralWeights,
+  boundSetupNeuralAdjustment, compatibleSetupNeuralModel, quantizeSetupNeuralFeature, SETUP_NEURAL_FEATURE_QUANTIZATION,
+  SETUP_NEURAL_HYBRID_VERSION, setupNeuralAdjustment, supportsSetupNeuralCap, usesSetupNeuralBrHistory, usesSetupOpening,
+  validSetupNeuralModel, type SetupHybridComponent, type SetupNeuralModel, type SetupNeuralWeights,
 } from './setup-neural-model.js'
+import { fitSetupPairOrderIntercept, frozenPairIndices, setupFrozenPairControls, setupPairLogit, teamWon } from './setup-neural-pairs.js'
 import { setupSharedArray, setupTrainingWorkerUrl } from './setup-neural-workers.js'
 
 const DAY = 86_400
@@ -19,8 +21,16 @@ const SEATS = 2 * PLATOON_SIZE
 const MIN_TRAINING = 4_000
 const MIN_TUNING = 1_200
 const MIN_HOLDOUT = 500
+const MIN_HOLDOUT_DAYS = 3
+const MIN_TARGET_MATCHES = 30
+const MIN_RESERVED_MATCHES = 100
+const MIN_CAP_PAIRS = 80
+const MIN_IMPROVEMENT = 0.0001
+const PAIR_TUNING_WEIGHT = 0.3
+const LATE_REPLAY_WEIGHT = 0.25
 const GBDT_WEIGHTS = [0, 0.2, 0.35, 0.5, 0.65, 0.75, 0.85, 1] as const
 const BLENDS = [0.25, 0.4, 0.55, 0.7, 0.85, 1] as const
+const ASSIGNMENT_BLENDS = [0.0625, 0.1, 0.16, ...BLENDS] as const
 const BATCH_SIZE = 192
 
 const clamp = (value: number, min: number, max: number) => Math.max(min, Math.min(max, value))
@@ -29,6 +39,23 @@ const logLoss = (target: number, logit: number) => Math.max(0, logit) + Math.log
 const round6 = (value: number) => Math.round(1e6 * value) / 1e6
 
 interface Calibration { intercept: number; slope: number }
+type GbdtSpec = SetupGbdtTrainOptions & { downweightLate?: boolean }
+
+interface AssignmentTuningSeats {
+  features: Float32Array
+  support: Uint8Array
+}
+
+interface AssignmentTuningPair {
+  base: number
+  target: number
+  weight: number
+}
+
+interface AssignmentTuning extends AssignmentTuningSeats {
+  pairs: AssignmentTuningPair[]
+  slope: number
+}
 
 interface Mlp2Options {
   h1: number
@@ -41,6 +68,7 @@ interface Mlp2Options {
   seed: number
   activation: 'tanh' | 'silu'
   linear: boolean
+  downweightLate?: boolean
 }
 
 interface Mlp2Work {
@@ -56,7 +84,9 @@ interface Mlp2Work {
   startsAt: Uint32Array
   baseOffset: Float64Array
   trainIndices: Uint32Array
+  matchWeights?: Float32Array
   tuneIndices: Uint32Array
+  assignmentTuning?: AssignmentTuningSeats
   tuneStartsAt: number
   calibration: Calibration
   options: Mlp2Options
@@ -73,7 +103,9 @@ interface GbdtWork {
   startsAt: Uint32Array
   baseOffset: Float64Array
   trainIndices: Uint32Array
+  matchWeights?: Float32Array
   tuneIndices: Uint32Array
+  assignmentTuning?: AssignmentTuningSeats
   tuneStartsAt: number
   calibration: Calibration
   options: SetupGbdtTrainOptions
@@ -98,7 +130,7 @@ interface ComponentCandidate {
   family: 'mlp' | 'gbdt'
   mlp?: SetupNeuralWeights
   gbdt?: SetupGbdtModel
-  /** Per-seat raw predictions on `tuneIndices` (length `tuneIndices.length * SEATS`). */
+  /** Per-seat predictions for tuning matches, followed by both sides of each frozen assignment pair. */
   tuneSeats: Float32Array
   tuneLoss: number
 }
@@ -121,6 +153,7 @@ export interface SetupHybridTrainOptions {
   tuningDays?: number
   playerOnly?: boolean
   transferWithoutBrHistory?: boolean
+  requireSquadronHoldout?: boolean
   /** When true, trains on all data up to `now` (last `tuningDays` as tuning) for production publishing. */
   publish?: boolean
   benchmark?: SetupNeuralModel | null
@@ -130,21 +163,41 @@ export interface SetupHybridTrainOptions {
 export interface SetupHybridTrainResult {
   model: SetupNeuralModel | null
   adopted: boolean
-  reason: 'adopted' | 'published' | 'insufficient-history' | 'no-improvement'
+  reason: 'adopted' | 'published' | 'insufficient-history' | 'insufficient-new-results' | 'no-improvement'
   trainingCount: number
   tuningCount: number
   holdoutCount: number
   fitCount: number
   workers: number
+  split: {
+    tuningStartsAt: number
+    holdoutStartsAt: number
+    earlierLabelsFromReservedSquadrons: number
+    delayedTrainingLabels: number
+    trainingLabelsMoreThanOneDayLate: number
+  }
   evaluation: {
     all: SetupHybridMetric
     cap: SetupHybridMetric
+    clan: SetupHybridMetric
     playerOnly: SetupHybridMetric
-    reserved?: { squadrons: number; all: SetupHybridMetric; cap: SetupHybridMetric; playerOnly: SetupHybridMetric }
+    capSameRoster: SetupHybridMetric
+    capCloseSameRoster: SetupHybridMetric
+    capSameOpponentRoster: SetupHybridMetric
+    capSameOpponentAssignment: SetupHybridMetric
+    capDistinctMatchPairs: number
+    assignmentSameRoster: SetupHybridMetric
+    reserved?: { squadrons: number; all: SetupHybridMetric; cap: SetupHybridMetric; playerOnly: SetupHybridMetric; capSameRoster: SetupHybridMetric }
     benchmark?: SetupHybridMetric
     benchmarkReserved?: SetupHybridMetric
     previous?: SetupHybridMetric
+    previousCap?: SetupHybridMetric
+    previousClan?: SetupHybridMetric
     previousReserved?: SetupHybridMetric
+    previousReservedCap?: SetupHybridMetric
+    previousCapSameRoster?: SetupHybridMetric
+    previousCapCloseSameRoster?: SetupHybridMetric
+    previousCapSameOpponentAssignment?: SetupHybridMetric
   } | null
 }
 
@@ -235,34 +288,35 @@ function computeNorm(features: Float32Array, width: number, columns: readonly nu
 }
 
 function runMlp2Worker(work: Mlp2Work): ComponentCandidate {
-  const { features, width, columns, means, scales, support, winner, startsAt, baseOffset, trainIndices, tuneIndices, tuneStartsAt, calibration, options } = work
+  const { width, columns, means, scales, winner, startsAt, baseOffset, trainIndices, matchWeights,
+    tuneIndices, tuneStartsAt, calibration, options } = work
   const d = columns.length
   const nTrain = trainIndices.length
   const nTune = tuneIndices.length
   const q = SETUP_NEURAL_FEATURE_QUANTIZATION
 
-  const quantizeSubset = (indices: ArrayLike<number>, count: number) => {
+  const quantizeSubset = (source: AssignmentTuningSeats, count: number, indices?: ArrayLike<number>) => {
     const norm = new Int8Array(count * SEATS * d)
     const sup = new Uint8Array(count * SEATS)
     for (let i = 0; i < count; i++) {
-      const gFirst = indices[i]! * SEATS
+      const gFirst = (indices?.[i] ?? i) * SEATS
       const lFirst = i * SEATS
       for (let s = 0; s < SEATS; s++) {
         const gSeat = gFirst + s
-        if (!support[gSeat]) continue
+        if (!source.support[gSeat]) continue
         const lSeat = lFirst + s
         sup[lSeat] = 1
         const srcOff = gSeat * width
         const dstOff = lSeat * d
         for (let j = 0; j < d; j++) {
-          norm[dstOff + j] = quantizeSetupNeuralFeature(features[srcOff + columns[j]!]!, means[j]!, scales[j]!)
+          norm[dstOff + j] = quantizeSetupNeuralFeature(source.features[srcOff + columns[j]!]!, means[j]!, scales[j]!)
         }
       }
     }
     return { norm, sup }
   }
-  const { norm: trainNorm, sup: trainSup } = quantizeSubset(trainIndices, nTrain)
-  const { norm: tuneNorm, sup: tuneSup } = quantizeSubset(tuneIndices, nTune)
+  const { norm: trainNorm, sup: trainSup } = quantizeSubset(work, nTrain, trainIndices)
+  const { norm: tuneNorm, sup: tuneSup } = quantizeSubset(work, nTune, tuneIndices)
 
   let rng = options.seed | 0
   const rand = () => {
@@ -372,7 +426,8 @@ function runMlp2Worker(work: Mlp2Work): ComponentCandidate {
   const mWeights = new Float64Array(nTrain)
   for (let i = 0; i < nTrain; i++) {
     const m = trainIndices[i]!
-    mWeights[i] = options.halfLifeDays === null ? 1 : 2 ** ((startsAt[m]! - tuneStartsAt) / (DAY * options.halfLifeDays))
+    const recency = options.halfLifeDays === null ? 1 : 2 ** ((startsAt[m]! - tuneStartsAt) / (DAY * options.halfLifeDays))
+    mWeights[i] = (matchWeights?.[m] ?? 1) * recency
   }
   const totalSteps = options.epochs * Math.ceil(nTrain / BATCH_SIZE)
   let step = 0
@@ -435,10 +490,15 @@ function runMlp2Worker(work: Mlp2Work): ComponentCandidate {
   }
   for (let i = 0; i < pCount; i++) params[i] = round6(bestParams[i]!)
 
-  const tuneSeats = new Float32Array(nTune * SEATS)
+  const pairSeats = work.assignmentTuning?.support.length ?? 0
+  const tuneSeats = new Float32Array(nTune * SEATS + pairSeats)
   for (let i = 0; i < nTune; i++) {
     const first = i * SEATS
     for (let s = 0; s < SEATS; s++) tuneSeats[first + s] = forwardSeat(tuneNorm, tuneSup, first + s, 0)
+  }
+  if (work.assignmentTuning) {
+    const { norm, sup } = quantizeSubset(work.assignmentTuning, pairSeats / SEATS)
+    for (let s = 0; s < pairSeats; s++) tuneSeats[nTune * SEATS + s] = forwardSeat(norm, sup, s, 0)
   }
   const mlp: SetupNeuralWeights = {
     inputWeights: Array.from(params.subarray(0, b1S)),
@@ -457,9 +517,20 @@ function runGbdtWorker(work: GbdtWork): ComponentCandidate {
   const result = trainSetupGbdt({
     features: work.features, width: work.width, columns: work.columns, support: work.support,
     winner: work.winner, startsAt: work.startsAt, baseOffset: work.baseOffset,
-    trainIndices: work.trainIndices, tuneIndices: work.tuneIndices, tuneStartsAt: work.tuneStartsAt, calibration: work.calibration,
+      trainIndices: work.trainIndices, ...(work.matchWeights ? { matchWeights: work.matchWeights } : {}), tuneIndices: work.tuneIndices,
+      tuneStartsAt: work.tuneStartsAt, calibration: work.calibration,
   }, { ...work.options, skipAllMatchPredictions: true })
-  return { id: work.id, family: 'gbdt', gbdt: result.model, tuneSeats: result.tuneSeatPredictions, tuneLoss: result.bestTuneLoss }
+  const pairs = work.assignmentTuning
+  let tuneSeats = result.tuneSeatPredictions
+  if (pairs) {
+    const offset = tuneSeats.length
+    tuneSeats = new Float32Array(offset + pairs.support.length)
+    tuneSeats.set(result.tuneSeatPredictions)
+    for (let s = 0; s < pairs.support.length; s++) {
+      if (pairs.support[s]) tuneSeats[offset + s] = evaluateSetupGbdt(result.model, pairs.features, s * work.width)
+    }
+  }
+  return { id: work.id, family: 'gbdt', gbdt: result.model, tuneSeats, tuneLoss: result.bestTuneLoss }
 }
 
 function runScoreWorker(work: ScoreWork): null {
@@ -485,18 +556,48 @@ function runScoreWorker(work: ScoreWork): null {
 function selectHybridComponent(
   candidates: readonly ComponentCandidate[], columns: readonly number[], means: readonly number[], scales: readonly number[],
   maxAdjustment: number, winner: Uint8Array, tuneIndices: Uint32Array, baseOffset: Float64Array,
-): { component: SetupHybridComponent; tuneLoss: number; calibration: Calibration } {
-  const topMlps = candidates.filter(c => c.family === 'mlp').sort((a, b) => a.tuneLoss - b.tuneLoss).slice(0, 4)
-  const topGbdts = candidates.filter(c => c.family === 'gbdt').sort((a, b) => a.tuneLoss - b.tuneLoss).slice(0, 4)
+  assignment?: AssignmentTuning,
+): { component: SetupHybridComponent; lossChange: number } {
   const nTune = tuneIndices.length
-  const nTuneSeats = nTune * SEATS
+  const pairCount = assignment?.pairs.length ?? 0
+  const count = nTune + pairCount
+  const baseCal = calibrate(winner, tuneIndices, baseOffset)
+  let baseLoss = 0
+  for (const match of tuneIndices) baseLoss += logLoss(winner[match]!, baseCal.intercept + baseCal.slope * baseOffset[match]!)
+  baseLoss /= nTune
+  const pairMass = assignment?.pairs.reduce((sum, pair) => sum + pair.weight, 0) ?? 0
+  const pairChange = (differences: Float64Array, blend: number): number => {
+    if (!assignment) return 0
+    let change = 0
+    for (let i = 0; i < pairCount; i++) {
+      const { base, target, weight } = assignment.pairs[i]!
+      change += weight * (logLoss(target, base + assignment.slope * blend * differences[nTune + i]!) - logLoss(target, base))
+    }
+    return change / pairMass
+  }
+  const boundedDifference = (seats: ArrayLike<number>, index: number) => {
+    let diff = 0
+    for (let s = 0; s < SEATS; s++) {
+      diff += (s < PLATOON_SIZE ? 1 : -1) * boundSetupNeuralAdjustment(seats[index * SEATS + s]!, maxAdjustment)
+    }
+    return diff
+  }
+  // Keep the strongest candidates on both objectives before searching the ensemble blends.
+  const ranked = candidates.map(candidate => {
+    if (!assignment) return { candidate, loss: candidate.tuneLoss }
+    const differences = new Float64Array(count)
+    for (let i = nTune; i < count; i++) differences[i] = boundedDifference(candidate.tuneSeats, i)
+    return { candidate, loss: candidate.tuneLoss + PAIR_TUNING_WEIGHT * pairChange(differences, 1) }
+  }).sort((a, b) => a.loss - b.loss).map(row => row.candidate)
+  const topMlps = ranked.filter(c => c.family === 'mlp').slice(0, 4)
+  const topGbdts = ranked.filter(c => c.family === 'gbdt').slice(0, 4)
   const avgSeats = (items: readonly ComponentCandidate[]): Float64Array => {
-    const out = new Float64Array(nTuneSeats)
+    const out = new Float64Array(count * SEATS)
     if (!items.length) return out
     const inv = 1 / items.length
     for (const item of items) {
       const seats = item.tuneSeats
-      for (let idx = 0; idx < nTuneSeats; idx++) out[idx] = out[idx]! + seats[idx]! * inv
+      for (let idx = 0; idx < out.length; idx++) out[idx] = out[idx]! + seats[idx]! * inv
     }
     return out
   }
@@ -506,8 +607,8 @@ function selectHybridComponent(
   let bestGbdts = topGbdts.slice(0, 2)
   let bestWeight = 0.5
   let bestBlend = 1
-  let bestCal = calibrate(winner, tuneIndices, baseOffset)
-  const matchBounded = new Float64Array(nTune)
+  const matchBounded = new Float64Array(count)
+  const combined = new Float64Array(count * SEATS)
 
   const mlpCounts = topMlps.length >= 2 ? [...new Set([2, Math.min(3, topMlps.length), Math.min(4, topMlps.length)])] : [topMlps.length]
   const gbdtCounts = topGbdts.length >= 2 ? [...new Set([2, Math.min(3, topGbdts.length), Math.min(4, topGbdts.length)])] : [topGbdts.length]
@@ -519,35 +620,29 @@ function selectHybridComponent(
       const gAvg = avgSeats(gSlice)
       const weights = mSlice.length && gSlice.length ? GBDT_WEIGHTS : gSlice.length ? [1] : [0]
       for (const gw of weights) {
-        // Compute exact seat-level bounded contribution once per (mc, gc, gw); blend scales it linearly.
-        for (let i = 0; i < nTune; i++) {
-          const baseSeat = i * SEATS
-          let diff = 0
-          for (let s = 0; s < SEATS; s++) {
-            const idx = baseSeat + s
-            const combined = mSlice.length && gSlice.length
-              ? gw * gAvg[idx]! + (1 - gw) * mAvg[idx]!
-              : gSlice.length ? gAvg[idx]! : mAvg[idx]!
-            const bounded = combined === 0 ? 0 : boundSetupNeuralAdjustment(combined, maxAdjustment)
-            diff += (s < PLATOON_SIZE ? 1 : -1) * bounded
-          }
-          matchBounded[i] = diff
+        // The ensemble bound applies to each seat before summing either kind of comparison.
+        for (let i = 0; i < combined.length; i++) {
+          combined[i] = gSlice.length && mSlice.length ? gw * gAvg[i]! + (1 - gw) * mAvg[i]! : gSlice.length ? gAvg[i]! : mAvg[i]!
         }
-        for (const blend of BLENDS) {
+        for (let i = 0; i < count; i++) matchBounded[i] = boundedDifference(combined, i)
+        for (const blend of assignment ? ASSIGNMENT_BLENDS : BLENDS) {
+          const pairLossChange = pairChange(matchBounded, blend)
+          if (pairLossChange > 0) continue
           const cal = calibrateSubset(winner, tuneIndices, baseOffset, matchBounded, blend)
           let loss = 0
           for (let i = 0; i < nTune; i++) {
             const m = tuneIndices[i]!
             loss += logLoss(winner[m]!, cal.intercept + cal.slope * (baseOffset[m]! + blend * matchBounded[i]!))
           }
-          loss /= Math.max(1, nTune)
+          loss = loss / nTune - baseLoss
+          if (assignment && loss >= 0) continue
+          loss += PAIR_TUNING_WEIGHT * pairLossChange
           if (loss < bestLoss) {
             bestLoss = loss
             bestMlps = gw === 1 ? [] : mSlice
             bestGbdts = gw === 0 ? [] : gSlice
             bestWeight = gw
             bestBlend = blend
-            bestCal = cal
           }
         }
       }
@@ -561,12 +656,12 @@ function selectHybridComponent(
     ...(bestMlps.length && bestGbdts.length ? { gbdtWeight: bestWeight } : {}),
     blend: bestBlend, maxAdjustment,
   }
-  return { component, tuneLoss: bestLoss, calibration: bestCal }
+  return { component, lossChange: bestLoss }
 }
 
 function summarizeComparison(
-  winner: Uint8Array, startsAt: Uint32Array, indices: readonly number[],
-  refLogit: (match: number) => number, candLogit: (match: number) => number,
+  indices: readonly number[] | Uint32Array, startOf: (index: number) => number, winnerOf: (index: number) => number,
+  refLogit: (index: number) => number, candLogit: (index: number) => number,
 ): SetupHybridMetric {
   if (!indices.length) {
     return { count: 0, referenceLoss: null, candidateLoss: null, referenceAccuracy: null, candidateAccuracy: null,
@@ -578,21 +673,22 @@ function summarizeComparison(
   let candAcc = 0
   const blocks = new Map<number, { count: number; diff: number }>()
   const days = new Map<number, { count: number; diff: number }>()
-  for (const m of indices) {
-    const y = winner[m]!
-    const rl = logLoss(y, refLogit(m))
-    const cl = logLoss(y, candLogit(m))
+  for (const index of indices) {
+    const y = winnerOf(index)
+    const start = startOf(index)
+    const rl = logLoss(y, refLogit(index))
+    const cl = logLoss(y, candLogit(index))
     ref += rl
     cand += cl
     refAcc += rl === Math.LN2 ? 0.5 : Number(rl < Math.LN2)
     candAcc += cl === Math.LN2 ? 0.5 : Number(cl < Math.LN2)
     const diff = cl - rl
-    const bKey = Math.floor(startsAt[m]! / SIX_HOURS)
+    const bKey = Math.floor(start / SIX_HOURS)
     const blk = blocks.get(bKey) ?? { count: 0, diff: 0 }
     blk.count++
     blk.diff += diff
     blocks.set(bKey, blk)
-    const dKey = Math.floor(startsAt[m]! / DAY)
+    const dKey = Math.floor(start / DAY)
     const day = days.get(dKey) ?? { count: 0, diff: 0 }
     day.count++
     day.diff += diff
@@ -607,6 +703,41 @@ function summarizeComparison(
   for (const day of days.values()) if (day.diff < 0) improvedDays++
   return { count, referenceLoss: ref / count, candidateLoss: cand / count, referenceAccuracy: refAcc / count,
     candidateAccuracy: candAcc / count, difference, upper95, days: days.size, improvedDays }
+}
+
+function reliablyBetter(metric: SetupHybridMetric): boolean {
+  return (metric.difference ?? Infinity) < -MIN_IMPROVEMENT && (metric.upper95 ?? Infinity) < 0
+    && metric.days >= MIN_HOLDOUT_DAYS && metric.improvedDays >= Math.ceil(0.6 * metric.days)
+}
+
+function preservesSetupRanking(metric: SetupHybridMetric): boolean {
+  return metric.count >= MIN_CAP_PAIRS && (metric.difference ?? Infinity) <= 1e-9
+}
+
+function prepareAssignmentTuning(
+  data: SetupNeuralExamples, width: number, train: readonly number[], tune: readonly number[], calibration: Calibration,
+): AssignmentTuning | undefined {
+  const pairs = data.frozenPairs
+  const tuningPairs = frozenPairIndices(data, tune)
+  if (!pairs || tuningPairs.length < MIN_CAP_PAIRS) return undefined
+  const close = tuningPairs.filter(pair => Math.abs(setupPairLogit(pairs, 2 * pair, calibration)) <= Math.LN2)
+  const comparisons = close.length >= MIN_CAP_PAIRS ? close : tuningPairs
+  const orderIntercept = fitSetupPairOrderIntercept(data.winner, pairs, frozenPairIndices(data, train), calibration)
+  const features = setupSharedArray(Float32Array, comparisons.length * SEATS * width)
+  const support = setupSharedArray(Uint8Array, comparisons.length * SEATS)
+  const cohort = Array.from(comparisons, (pair, index) => {
+    const first = 2 * pair
+    const match = Math.floor(pairs.teams[first]! / 2)
+    const offset = index * SEATS * width
+    features.set(pairs.features.subarray(pair * SEATS * width, (pair + 1) * SEATS * width), offset)
+    for (let s = 0; s < SEATS; s++) support[index * SEATS + s] = Number(setupNeuralPlayerSupported(features, offset + s * width))
+    return {
+      target: teamWon(data.winner, pairs.teams[first]!),
+      base: setupPairLogit(pairs, first, calibration, orderIntercept),
+      weight: 2 ** (-Math.abs(data.caps[match]! - data.productionCap) / 20),
+    }
+  })
+  return { features, support, pairs: cohort, slope: calibration.slope }
 }
 
 type HybridPoolWork = Mlp2Work | GbdtWork | ScoreWork
@@ -681,12 +812,12 @@ class HybridWorkerPool {
 
 async function scoreModelMatchesParallel(
   model: SetupNeuralModel, features: Float32Array, support: Uint8Array, caps: Uint8Array, width: number,
-  indices: readonly number[], threads: number, pool: HybridWorkerPool | null, baseline?: Float32Array,
+  indices: readonly number[] | Uint32Array, threads: number, pool: HybridWorkerPool | null, baseline?: Float32Array,
 ): Promise<Float64Array> {
   const output = setupSharedArray(Float64Array, caps.length)
   const indicesShared = setupSharedArray(Uint32Array, indices.length)
   indicesShared.set(indices)
-  const workers = pool && threads > 1 && indices.length >= 2_000 ? Math.min(threads, Math.max(2, Math.floor(indices.length / 1_000))) : 1
+  const workers = pool && indices.length >= 500 ? threads : 1
   if (workers <= 1 || !pool) {
     runScoreWorker({ kind: 'setup-hybrid-score', model, features, support, caps, width, indices: indicesShared, offset: 0, stride: 1, output, ...(baseline ? { baseline } : {}) })
     return output
@@ -717,20 +848,33 @@ export async function trainSetupHybridParallel(
   const width = data.features.length / data.support.length
   const holdoutDays = options.publish ? 0 : (options.holdoutDays ?? 6)
   const tuningDays = options.tuningDays ?? 5
-  const holdoutStartsAt = now - holdoutDays * DAY
+  const transferOnly = options.transferWithoutBrHistory === true || (data.transfer !== undefined && !data.transfer.brHistory)
+  const brHistory = !transferOnly
+  const { previous, benchmark } = options
+  // A fresh comparison already excludes matches at or before the incumbent's cutoff. Use that time for both splits.
+  const holdoutStartsAt = options.publish ? now : Math.min(now, Math.max(now - holdoutDays * DAY, (previous?.validatedThrough ?? 0) + 1))
+  for (const comparator of [previous, benchmark]) {
+    if (comparator && (!compatibleSetupNeuralModel(comparator, SETUP_NEURAL_FEATURES.length) || comparator.validatedThrough > now
+      || usesSetupNeuralBrHistory(comparator) !== brHistory || !supportsSetupNeuralCap(comparator, data.productionCap / 10))) {
+      throw new Error('Compared setup models must support the target BR, use the same history and be available by the cutoff')
+    }
+  }
   const withheldClans = data.withheldClans
   const clans = data.matchRoles?.clans
   const isWithheld = (m: number) => !!withheldClans && !!clans && (withheldClans.has(clans[2 * m]!) || withheldClans.has(clans[2 * m + 1]!))
 
   const earlier: number[] = []
   const holdout: number[] = []
+  let earlierLabelsFromReservedSquadrons = 0
   for (let m = 0; m < data.winner.length; m++) {
     const start = data.startsAt[m]!
     const available = data.availableAt[m]!
     if (available <= start || available >= now || data.winner[m]! > 1 || !Number.isFinite(data.baseline[m])) continue
     if (start < holdoutStartsAt && available < holdoutStartsAt) {
       // Reserve withheld squadrons during validation, but train on all squadrons when publishing.
-      if (!data.transfer?.withheldCaps?.has(data.caps[m]!) && (options.publish || !isWithheld(m))) earlier.push(m)
+      if (data.transfer?.withheldCaps?.has(data.caps[m]!)) continue
+      if (!options.publish && isWithheld(m)) earlierLabelsFromReservedSquadrons++
+      else earlier.push(m)
     } else if (start >= holdoutStartsAt) {
       holdout.push(m)
     }
@@ -752,12 +896,27 @@ export async function trainSetupHybridParallel(
   }
   const trainArr = earlier.slice(0, firstTune).filter(m => data.availableAt[m]! < tuneStartsAt)
   const tuneArr = earlier.slice(firstTune)
+  const lateReplay = (m: number) => data.availableAt[m]! - data.startsAt[m]! > DAY
+  const split = { tuningStartsAt: tuneStartsAt, holdoutStartsAt, earlierLabelsFromReservedSquadrons,
+    delayedTrainingLabels: firstTune - trainArr.length, trainingLabelsMoreThanOneDayLate: trainArr.filter(lateReplay).length }
+  const capHoldout = holdout.filter(m => data.caps[m] === data.productionCap)
+  const targetHoldout = capHoldout.filter(m => data.targetSide[m] !== 0)
 
   if (!Number.isSafeInteger(width) || width !== SETUP_NEURAL_FEATURES.length
-    || trainArr.length < MIN_TRAINING || tuneArr.length < MIN_TUNING || (!options.publish && holdout.length < MIN_HOLDOUT)) {
+    || trainArr.length < MIN_TRAINING || tuneArr.length < MIN_TUNING || tuneDays.size < MIN_HOLDOUT_DAYS
+    || [previous, benchmark].some(comparator => comparator && usesSetupOpening(comparator) && !data.openingSeats)) {
     return {
       model: null, adopted: false, reason: 'insufficient-history',
-      trainingCount: trainArr.length, tuningCount: tuneArr.length, holdoutCount: holdout.length, fitCount: 0, workers: threads, evaluation: null,
+      trainingCount: trainArr.length, tuningCount: tuneArr.length, holdoutCount: holdout.length, fitCount: 0, workers: threads, split, evaluation: null,
+    }
+  }
+  if (!options.publish && (capHoldout.length < MIN_HOLDOUT
+    || new Set(capHoldout.map(m => Math.floor(data.startsAt[m]! / DAY))).size < MIN_HOLDOUT_DAYS
+    || (options.requireSquadronHoldout && (targetHoldout.length < MIN_TARGET_MATCHES
+      || new Set(targetHoldout.map(m => Math.floor(data.startsAt[m]! / DAY))).size < MIN_HOLDOUT_DAYS)))) {
+    return {
+      model: null, adopted: false, reason: 'insufficient-new-results',
+      trainingCount: trainArr.length, tuningCount: tuneArr.length, holdoutCount: holdout.length, fitCount: 0, workers: threads, split, evaluation: null,
     }
   }
 
@@ -771,6 +930,9 @@ export async function trainSetupHybridParallel(
   baseShared.set(data.baseline)
   const trainShared = setupSharedArray(Uint32Array, trainArr.length)
   trainShared.set(trainArr)
+  // Compare reduced weight for delayed rows with ordinary candidates. Histories use every causally available result.
+  const replayWeights = setupSharedArray(Float32Array, data.winner.length)
+  for (const m of trainArr) replayWeights[m] = lateReplay(m) ? LATE_REPLAY_WEIGHT : 1
   const tuneShared = setupSharedArray(Uint32Array, tuneArr.length)
   tuneShared.set(tuneArr)
   const playerSupport = setupSharedArray(Uint8Array, data.support.length)
@@ -778,7 +940,6 @@ export async function trainSetupHybridParallel(
     playerSupport[seat] = Number(setupNeuralPlayerSupported(data.features, seat * width))
   }
 
-  const transferOnly = options.transferWithoutBrHistory === true || (data.transfer !== undefined && !data.transfer.brHistory)
   const playerColumns = transferOnly ? SETUP_NEURAL_TRANSFER_PLAYER_INPUTS : SETUP_NEURAL_V9_PLAYER_INPUTS
   const playerNorm = computeNorm(data.features, width, playerColumns, playerSupport, trainArr)
   const trainCal = calibrate(data.winner, trainArr, baseShared)
@@ -790,14 +951,14 @@ export async function trainSetupHybridParallel(
 
   try {
   // Stage 1: 28 wall-clock-balanced jobs (20 fast histogram-subtracted GBDTs + 8 compact 2-layer MLPs) in 1 wave.
-  const playerGbdtSpecs: SetupGbdtTrainOptions[] = [
+  const playerGbdtSpecs: GbdtSpec[] = [
     { maxDepth: 4, maxTrees: 170, learningRate: 0.045, lambda: 55, minChildHessian: 40, colSample: 0.65, rowSample: 0.85, halfLifeDays: null, seed: 11, maxAdjustment: 0.35 },
     { maxDepth: 4, maxTrees: 170, learningRate: 0.045, lambda: 65, minChildHessian: 45, colSample: 0.60, rowSample: 0.80, halfLifeDays: 45, seed: 22, maxAdjustment: 0.35 },
     { maxDepth: 4, maxTrees: 170, learningRate: 0.042, lambda: 50, minChildHessian: 35, colSample: 0.70, rowSample: 0.85, halfLifeDays: 28, seed: 33, maxAdjustment: 0.35 },
     { maxDepth: 4, maxTrees: 170, learningRate: 0.042, lambda: 70, minChildHessian: 45, colSample: 0.60, rowSample: 0.85, halfLifeDays: 21, seed: 44, maxAdjustment: 0.35 },
     { maxDepth: 4, maxTrees: 170, learningRate: 0.040, lambda: 80, minChildHessian: 50, colSample: 0.55, rowSample: 0.80, halfLifeDays: 60, seed: 49, maxAdjustment: 0.35 },
     { maxDepth: 4, leafWise: true, maxLeaves: 14, maxTrees: 170, learningRate: 0.042, lambda: 60, minChildHessian: 40, colSample: 0.65, rowSample: 0.85, halfLifeDays: 35, seed: 55, maxAdjustment: 0.35 },
-    { maxDepth: 4, leafWise: true, maxLeaves: 12, maxTrees: 170, learningRate: 0.045, lambda: 50, minChildHessian: 35, colSample: 0.60, rowSample: 0.80, halfLifeDays: null, seed: 66, maxAdjustment: 0.35 },
+    { maxDepth: 4, leafWise: true, maxLeaves: 12, maxTrees: 170, learningRate: 0.045, lambda: 50, minChildHessian: 35, colSample: 0.60, rowSample: 0.80, halfLifeDays: null, seed: 66, maxAdjustment: 0.35, downweightLate: true },
     { maxDepth: 4, leafWise: true, maxLeaves: 12, maxTrees: 170, learningRate: 0.045, lambda: 55, minChildHessian: 40, colSample: 0.70, rowSample: 0.85, halfLifeDays: 28, seed: 77, maxAdjustment: 0.35 },
     { maxDepth: 4, leafWise: true, maxLeaves: 10, maxTrees: 170, learningRate: 0.048, lambda: 45, minChildHessian: 35, colSample: 0.65, rowSample: 0.80, halfLifeDays: 14, seed: 88, maxAdjustment: 0.35 },
     { maxDepth: 4, leafWise: true, maxLeaves: 10, maxTrees: 170, learningRate: 0.045, lambda: 65, minChildHessian: 45, colSample: 0.55, rowSample: 0.85, halfLifeDays: 45, seed: 93, maxAdjustment: 0.35 },
@@ -808,17 +969,17 @@ export async function trainSetupHybridParallel(
     { maxDepth: 3, maxTrees: 190, learningRate: 0.045, lambda: 60, minChildHessian: 40, colSample: 0.55, rowSample: 0.80, halfLifeDays: 60, seed: 143, maxAdjustment: 0.35 },
     { maxDepth: 3, maxTrees: 190, learningRate: 0.052, lambda: 40, minChildHessian: 30, colSample: 0.65, rowSample: 0.85, halfLifeDays: 21, seed: 154, maxAdjustment: 0.35 },
     { maxDepth: 3, maxTrees: 190, learningRate: 0.046, lambda: 55, minChildHessian: 35, colSample: 0.60, rowSample: 0.85, halfLifeDays: 35, seed: 165, maxAdjustment: 0.35 },
-    { maxDepth: 3, maxTrees: 190, learningRate: 0.048, lambda: 45, minChildHessian: 30, colSample: 0.70, rowSample: 0.80, halfLifeDays: 28, seed: 176, maxAdjustment: 0.35 },
+    { maxDepth: 3, maxTrees: 190, learningRate: 0.048, lambda: 45, minChildHessian: 30, colSample: 0.70, rowSample: 0.80, halfLifeDays: 28, seed: 176, maxAdjustment: 0.35, downweightLate: true },
     { maxDepth: 3, maxTrees: 190, learningRate: 0.045, lambda: 65, minChildHessian: 40, colSample: 0.65, rowSample: 0.85, halfLifeDays: null, seed: 187, maxAdjustment: 0.35 },
     { maxDepth: 3, maxTrees: 190, learningRate: 0.050, lambda: 50, minChildHessian: 35, colSample: 0.55, rowSample: 0.85, halfLifeDays: 14, seed: 198, maxAdjustment: 0.35 },
   ]
   const playerMlpSpecs: Mlp2Options[] = [
     { h1: 16, h2: 8, epochs: 8, learningRate: 0.0028, weightDecay: 0.14, maxAdjustment: 0.35, halfLifeDays: 28, seed: 201, activation: 'silu', linear: true },
-    { h1: 16, h2: 8, epochs: 8, learningRate: 0.0028, weightDecay: 0.14, maxAdjustment: 0.35, halfLifeDays: null, seed: 202, activation: 'tanh', linear: true },
+    { h1: 16, h2: 8, epochs: 8, learningRate: 0.0028, weightDecay: 0.14, maxAdjustment: 0.35, halfLifeDays: null, seed: 202, activation: 'tanh', linear: true, downweightLate: true },
     { h1: 16, h2: 8, epochs: 8, learningRate: 0.0026, weightDecay: 0.16, maxAdjustment: 0.35, halfLifeDays: 14, seed: 203, activation: 'silu', linear: true },
     { h1: 16, h2: 8, epochs: 8, learningRate: 0.0026, weightDecay: 0.16, maxAdjustment: 0.35, halfLifeDays: 45, seed: 204, activation: 'tanh', linear: true },
     { h1: 12, h2: 6, epochs: 9, learningRate: 0.0030, weightDecay: 0.12, maxAdjustment: 0.35, halfLifeDays: 21, seed: 205, activation: 'silu', linear: true },
-    { h1: 12, h2: 6, epochs: 9, learningRate: 0.0030, weightDecay: 0.12, maxAdjustment: 0.35, halfLifeDays: 35, seed: 206, activation: 'tanh', linear: true },
+    { h1: 12, h2: 6, epochs: 9, learningRate: 0.0030, weightDecay: 0.12, maxAdjustment: 0.35, halfLifeDays: 35, seed: 206, activation: 'tanh', linear: true, downweightLate: true },
     { h1: 12, h2: 6, epochs: 9, learningRate: 0.0028, weightDecay: 0.14, maxAdjustment: 0.35, halfLifeDays: 60, seed: 207, activation: 'silu', linear: true },
     { h1: 12, h2: 6, epochs: 9, learningRate: 0.0028, weightDecay: 0.14, maxAdjustment: 0.35, halfLifeDays: null, seed: 208, activation: 'tanh', linear: true },
   ]
@@ -827,11 +988,13 @@ export async function trainSetupHybridParallel(
       kind: 'setup-hybrid-mlp2', id: 100 + i, features: featuresShared, width, columns: playerColumns,
       means: playerNorm.means, scales: playerNorm.scales, support: playerSupport, winner: winnerShared, startsAt: startsShared,
       baseOffset: baseShared, trainIndices: trainShared, tuneIndices: tuneShared, tuneStartsAt, calibration: trainCal, options: m,
+      ...(m.downweightLate ? { matchWeights: replayWeights } : {}),
     })),
     ...playerGbdtSpecs.map((g, i): GbdtWork => ({
       kind: 'setup-hybrid-gbdt', id: i, features: featuresShared, width, columns: playerColumns, support: playerSupport,
       winner: winnerShared, startsAt: startsShared, baseOffset: baseShared, trainIndices: trainShared, tuneIndices: tuneShared,
       tuneStartsAt, calibration: trainCal, options: g,
+      ...(g.downweightLate ? { matchWeights: replayWeights } : {}),
     })),
   ]
 
@@ -858,13 +1021,18 @@ export async function trainSetupHybridParallel(
     blend: 1,
     caps: caps.length ? caps : [data.productionCap || 97],
     transfer: true,
-    ...(!transferOnly ? { brHistory: true as const } : {}),
+    ...(brHistory ? { brHistory: true as const } : {}),
     trainedThrough,
     validatedThrough: now,
   }
 
+  const pairs = data.frozenPairs
+  const baseCal = calibrate(data.winner, tuneShared, baseShared)
+  const tuningPairs = frozenPairIndices(data, tuneArr)
+  const pairOrderIntercept = pairs ? fitSetupPairOrderIntercept(data.winner, pairs, tuningPairs, baseCal) : 0
+
   // Stage 2: Decomposed BR-invariant Assignment Residual Hybrid Ensemble on exact live Stage-1 outputs.
-  let selectedAssign: ReturnType<typeof selectHybridComponent> | undefined
+  let selectedAssign: SetupHybridComponent | undefined
   if (!options.playerOnly) {
     const fitIndices = [...trainArr, ...tuneArr]
     const afterPlayer = await scoreModelMatchesParallel(
@@ -873,14 +1041,16 @@ export async function trainSetupHybridParallel(
     const assignColumns = transferOnly ? SETUP_NEURAL_TRANSFER_ASSIGN_INPUTS : SETUP_NEURAL_V10_ASSIGN_INPUTS
     const assignNorm = computeNorm(data.features, width, assignColumns, playerSupport, trainArr)
     const assignCal = calibrate(data.winner, trainArr, afterPlayer)
-    const assignGbdtSpecs: SetupGbdtTrainOptions[] = [
+    const assignmentTuning = prepareAssignmentTuning(data, width, trainArr, tuneArr, trainCal)
+    const pairInput = assignmentTuning && { features: assignmentTuning.features, support: assignmentTuning.support }
+    const assignGbdtSpecs: GbdtSpec[] = [
       { maxDepth: 4, maxTrees: 150, learningRate: 0.035, lambda: 110, minChildHessian: 60, colSample: 0.65, rowSample: 0.85, halfLifeDays: null, seed: 301, maxAdjustment: 0.22 },
       { maxDepth: 4, maxTrees: 150, learningRate: 0.035, lambda: 130, minChildHessian: 70, colSample: 0.60, rowSample: 0.80, halfLifeDays: 45, seed: 302, maxAdjustment: 0.22 },
       { maxDepth: 4, maxTrees: 150, learningRate: 0.035, lambda: 100, minChildHessian: 55, colSample: 0.70, rowSample: 0.85, halfLifeDays: 28, seed: 303, maxAdjustment: 0.22 },
       { maxDepth: 4, maxTrees: 150, learningRate: 0.032, lambda: 140, minChildHessian: 75, colSample: 0.55, rowSample: 0.85, halfLifeDays: 21, seed: 304, maxAdjustment: 0.22 },
       { maxDepth: 4, maxTrees: 150, learningRate: 0.032, lambda: 160, minChildHessian: 80, colSample: 0.60, rowSample: 0.80, halfLifeDays: 60, seed: 300, maxAdjustment: 0.22 },
       { maxDepth: 4, leafWise: true, maxLeaves: 12, maxTrees: 150, learningRate: 0.035, lambda: 115, minChildHessian: 60, colSample: 0.65, rowSample: 0.85, halfLifeDays: 35, seed: 305, maxAdjustment: 0.22 },
-      { maxDepth: 4, leafWise: true, maxLeaves: 10, maxTrees: 150, learningRate: 0.038, lambda: 100, minChildHessian: 55, colSample: 0.60, rowSample: 0.80, halfLifeDays: null, seed: 306, maxAdjustment: 0.22 },
+      { maxDepth: 4, leafWise: true, maxLeaves: 10, maxTrees: 150, learningRate: 0.038, lambda: 100, minChildHessian: 55, colSample: 0.60, rowSample: 0.80, halfLifeDays: null, seed: 306, maxAdjustment: 0.22, downweightLate: true },
       { maxDepth: 4, leafWise: true, maxLeaves: 10, maxTrees: 150, learningRate: 0.038, lambda: 110, minChildHessian: 60, colSample: 0.70, rowSample: 0.85, halfLifeDays: 28, seed: 307, maxAdjustment: 0.22 },
       { maxDepth: 4, leafWise: true, maxLeaves: 8, maxTrees: 160, learningRate: 0.040, lambda: 90, minChildHessian: 50, colSample: 0.65, rowSample: 0.80, halfLifeDays: 14, seed: 308, maxAdjustment: 0.22 },
       { maxDepth: 4, leafWise: true, maxLeaves: 8, maxTrees: 160, learningRate: 0.038, lambda: 120, minChildHessian: 65, colSample: 0.55, rowSample: 0.85, halfLifeDays: 45, seed: 315, maxAdjustment: 0.22 },
@@ -890,7 +1060,7 @@ export async function trainSetupHybridParallel(
       { maxDepth: 3, maxTrees: 170, learningRate: 0.038, lambda: 120, minChildHessian: 65, colSample: 0.65, rowSample: 0.85, halfLifeDays: 45, seed: 312, maxAdjustment: 0.22 },
       { maxDepth: 3, maxTrees: 170, learningRate: 0.036, lambda: 140, minChildHessian: 70, colSample: 0.55, rowSample: 0.80, halfLifeDays: 60, seed: 313, maxAdjustment: 0.22 },
       { maxDepth: 3, maxTrees: 170, learningRate: 0.042, lambda: 85, minChildHessian: 50, colSample: 0.70, rowSample: 0.85, halfLifeDays: 21, seed: 314, maxAdjustment: 0.22 },
-      { maxDepth: 3, maxTrees: 170, learningRate: 0.038, lambda: 110, minChildHessian: 60, colSample: 0.60, rowSample: 0.85, halfLifeDays: 35, seed: 316, maxAdjustment: 0.22 },
+      { maxDepth: 3, maxTrees: 170, learningRate: 0.038, lambda: 110, minChildHessian: 60, colSample: 0.60, rowSample: 0.85, halfLifeDays: 35, seed: 316, maxAdjustment: 0.22, downweightLate: true },
       { maxDepth: 3, maxTrees: 170, learningRate: 0.040, lambda: 95, minChildHessian: 55, colSample: 0.65, rowSample: 0.80, halfLifeDays: 28, seed: 317, maxAdjustment: 0.22 },
       { maxDepth: 3, maxTrees: 170, learningRate: 0.036, lambda: 130, minChildHessian: 65, colSample: 0.65, rowSample: 0.85, halfLifeDays: null, seed: 318, maxAdjustment: 0.22 },
       { maxDepth: 3, maxTrees: 170, learningRate: 0.042, lambda: 105, minChildHessian: 55, colSample: 0.55, rowSample: 0.85, halfLifeDays: 14, seed: 319, maxAdjustment: 0.22 },
@@ -898,11 +1068,11 @@ export async function trainSetupHybridParallel(
     const assignMlpSpecs: Mlp2Options[] = [
       // Non-linear MLPs (linear: false) prevent linear extrapolation outside training BRs.
       { h1: 14, h2: 7, epochs: 8, learningRate: 0.0022, weightDecay: 0.24, maxAdjustment: 0.22, halfLifeDays: 28, seed: 401, activation: 'silu', linear: false },
-      { h1: 14, h2: 7, epochs: 8, learningRate: 0.0022, weightDecay: 0.24, maxAdjustment: 0.22, halfLifeDays: null, seed: 402, activation: 'tanh', linear: false },
+      { h1: 14, h2: 7, epochs: 8, learningRate: 0.0022, weightDecay: 0.24, maxAdjustment: 0.22, halfLifeDays: null, seed: 402, activation: 'tanh', linear: false, downweightLate: true },
       { h1: 14, h2: 7, epochs: 8, learningRate: 0.0020, weightDecay: 0.26, maxAdjustment: 0.22, halfLifeDays: 14, seed: 403, activation: 'silu', linear: false },
       { h1: 14, h2: 7, epochs: 8, learningRate: 0.0020, weightDecay: 0.26, maxAdjustment: 0.22, halfLifeDays: 45, seed: 404, activation: 'tanh', linear: false },
       { h1: 10, h2: 6, epochs: 9, learningRate: 0.0024, weightDecay: 0.22, maxAdjustment: 0.22, halfLifeDays: 21, seed: 405, activation: 'silu', linear: false },
-      { h1: 10, h2: 6, epochs: 9, learningRate: 0.0024, weightDecay: 0.22, maxAdjustment: 0.22, halfLifeDays: 35, seed: 406, activation: 'tanh', linear: false },
+      { h1: 10, h2: 6, epochs: 9, learningRate: 0.0024, weightDecay: 0.22, maxAdjustment: 0.22, halfLifeDays: 35, seed: 406, activation: 'tanh', linear: false, downweightLate: true },
       { h1: 10, h2: 6, epochs: 9, learningRate: 0.0022, weightDecay: 0.24, maxAdjustment: 0.22, halfLifeDays: 60, seed: 407, activation: 'silu', linear: false },
       { h1: 10, h2: 6, epochs: 9, learningRate: 0.0022, weightDecay: 0.24, maxAdjustment: 0.22, halfLifeDays: null, seed: 408, activation: 'tanh', linear: false },
     ]
@@ -911,19 +1081,23 @@ export async function trainSetupHybridParallel(
         kind: 'setup-hybrid-mlp2', id: 300 + i, features: featuresShared, width, columns: assignColumns,
         means: assignNorm.means, scales: assignNorm.scales, support: playerSupport, winner: winnerShared, startsAt: startsShared,
         baseOffset: afterPlayer, trainIndices: trainShared, tuneIndices: tuneShared, tuneStartsAt, calibration: assignCal, options: m,
+        ...(pairInput ? { assignmentTuning: pairInput } : {}),
+        ...(m.downweightLate ? { matchWeights: replayWeights } : {}),
       })),
       ...assignGbdtSpecs.map((g, i): GbdtWork => ({
         kind: 'setup-hybrid-gbdt', id: 200 + i, features: featuresShared, width, columns: assignColumns, support: playerSupport,
         winner: winnerShared, startsAt: startsShared, baseOffset: afterPlayer, trainIndices: trainShared, tuneIndices: tuneShared,
         tuneStartsAt, calibration: assignCal, options: g,
+        ...(pairInput ? { assignmentTuning: pairInput } : {}),
+        ...(g.downweightLate ? { matchWeights: replayWeights } : {}),
       })),
     ]
     fitCount += assignJobs.length
     const assignCandidates = await runBatch(assignJobs)
     const candidateAssign = selectHybridComponent(
-      assignCandidates, assignColumns, assignNorm.means, assignNorm.scales, 0.22, data.winner, tuneShared, afterPlayer,
+      assignCandidates, assignColumns, assignNorm.means, assignNorm.scales, 0.22, data.winner, tuneShared, afterPlayer, assignmentTuning,
     )
-    if (candidateAssign.tuneLoss < selectedPlayer.tuneLoss - 1e-5) selectedAssign = candidateAssign
+    if (candidateAssign.lossChange < -1e-5) selectedAssign = candidateAssign.component
   }
 
   const scope = selectedAssign ? 'decomposed' as const : 'player' as const
@@ -933,15 +1107,15 @@ export async function trainSetupHybridParallel(
     hybrid: {
       width,
       player: selectedPlayer.component,
-      ...(selectedAssign ? { assignment: selectedAssign.component } : {}),
+      ...(selectedAssign ? { assignment: selectedAssign } : {}),
     },
   }
   if (!validSetupNeuralModel(model, width)) throw new Error('Hybrid trainer produced an invalid v9 model')
 
-  if (options.publish || !holdout.length) {
+  if (options.publish) {
     return {
       model, adopted: true, reason: 'published',
-      trainingCount: trainArr.length, tuningCount: tuneArr.length, holdoutCount: 0, fitCount, workers: threads, evaluation: null,
+      trainingCount: trainArr.length, tuningCount: tuneArr.length, holdoutCount: 0, fitCount, workers: threads, split, evaluation: null,
     }
   }
 
@@ -951,7 +1125,6 @@ export async function trainSetupHybridParallel(
   const playerScores = selectedAssign
     ? await scoreModelMatchesParallel(basePlayerModel, featuresShared, supportShared, capsShared, width, evalIndices, threads, pool)
     : fullScores
-  const baseCal = calibrate(data.winner, tuneShared, baseShared)
   const playerCal = calibrate(data.winner, tuneShared, baseShared, playerScores, 1)
   const fullCal = calibrate(data.winner, tuneShared, baseShared, fullScores, 1)
 
@@ -959,10 +1132,40 @@ export async function trainSetupHybridParallel(
   const playerLogit = (m: number) => playerCal.intercept + playerCal.slope * (data.baseline[m]! + playerScores[m]!)
   const candLogit = (m: number) => fullCal.intercept + fullCal.slope * (data.baseline[m]! + fullScores[m]!)
 
-  const capHoldout = data.productionCap > 0 ? holdout.filter(m => data.caps[m] === data.productionCap) : holdout
-  const allMetric = summarizeComparison(data.winner, data.startsAt, holdout, refLogit, candLogit)
-  const capMetric = summarizeComparison(data.winner, data.startsAt, capHoldout, refLogit, candLogit)
-  const playerOnlyMetric = summarizeComparison(data.winner, data.startsAt, holdout, refLogit, playerLogit)
+  const compareMatches = (indices: readonly number[], reference: (m: number) => number, candidate = candLogit) =>
+    summarizeComparison(indices, m => data.startsAt[m]!, m => data.winner[m]!, reference, candidate)
+  const allMetric = compareMatches(holdout, refLogit)
+  const capMetric = compareMatches(capHoldout, refLogit)
+  const clanMetric = compareMatches(targetHoldout, refLogit)
+  const playerOnlyMetric = compareMatches(holdout, refLogit, playerLogit)
+
+  // Both observed assignments use the first game's player histories. The pair intercept comes from earlier results.
+  const capPairs = frozenPairIndices(data, capHoldout)
+  const pairTeam = (pair: number, appearance: number) => pairs!.teams[2 * pair + appearance]!
+  const pairCaps = setupSharedArray(Uint8Array, (pairs?.teams.length ?? 0) / 2)
+  for (const pair of capPairs) pairCaps[pair] = data.productionCap
+  const pairReference = (pair: number) => setupPairLogit(pairs!, 2 * pair, baseCal, pairOrderIntercept)
+  const roleScore = (reference: SetupNeuralModel, team: number) => reference.roleMix?.[data.matchRoles?.mixes[team] ?? -1] ?? 0
+  const pairLogits = async (reference: SetupNeuralModel) => {
+    const scores = pairs && capPairs.length
+      ? await scoreModelMatchesParallel(reference, makeShared(pairs.features), makeShared(pairs.support), pairCaps, width, capPairs, threads, pool)
+      : new Float64Array()
+    return (pair: number) => pairReference(pair) + baseCal.slope * (scores[pair]!
+      + roleScore(reference, pairTeam(pair, 0)) - roleScore(reference, pairTeam(pair, 1)))
+  }
+  const candidatePairLogit = await pairLogits(model)
+  const comparePairs = (indices: Uint32Array, reference: (pair: number) => number) => summarizeComparison(
+    indices, pair => data.startsAt[Math.floor(pairTeam(pair, 1) / 2)]!, pair => teamWon(data.winner, pairTeam(pair, 0)),
+    reference, candidatePairLogit,
+  )
+  const closePairs = capPairs.filter(pair => Math.abs(setupPairLogit(pairs!, 2 * pair, baseCal)) <= Math.LN2)
+  const sameOpponents = capPairs.filter(pair => data.rosters[pairTeam(pair, 0) ^ 1] === data.rosters[pairTeam(pair, 1) ^ 1])
+  const { unchangedOpponents, distinctMatchPairs: capDistinctMatchPairs } = setupFrozenPairControls(data, capPairs)
+  const capSameRoster = comparePairs(capPairs, pairReference)
+  const capCloseSameRoster = comparePairs(closePairs, pairReference)
+  const capSameOpponentRoster = comparePairs(sameOpponents, pairReference)
+  const capSameOpponentAssignment = comparePairs(unchangedOpponents, pairReference)
+  const assignmentSameRoster = comparePairs(capPairs, selectedAssign ? await pairLogits(basePlayerModel) : candidatePairLogit)
 
   let reserved: NonNullable<SetupHybridTrainResult['evaluation']>['reserved']
   if (withheldClans && clans) {
@@ -975,46 +1178,44 @@ export async function trainSetupHybridParallel(
     }
     reserved = {
       squadrons: squads.size,
-      all: summarizeComparison(data.winner, data.startsAt, resHoldout, refLogit, candLogit),
-      cap: summarizeComparison(data.winner, data.startsAt, resCap, refLogit, candLogit),
-      playerOnly: summarizeComparison(data.winner, data.startsAt, resHoldout, refLogit, playerLogit),
+      all: compareMatches(resHoldout, refLogit),
+      cap: compareMatches(resCap, refLogit),
+      playerOnly: compareMatches(resHoldout, refLogit, playerLogit),
+      capSameRoster: comparePairs(capPairs.filter(pair => withheldClans.has(clans[pairTeam(pair, 0)]!)), pairReference),
     }
   }
 
-  let benchmarkMetric: SetupHybridMetric | undefined
-  let benchmarkReserved: SetupHybridMetric | undefined
-  if (options.benchmark) {
-    const benchScores = await scoreModelMatchesParallel(options.benchmark, featuresShared, supportShared, capsShared, width, evalIndices, threads, pool)
-    const benchCal = calibrate(data.winner, tuneShared, baseShared, benchScores, 1)
-    const benchLogit = (m: number) => benchCal.intercept + benchCal.slope * (data.baseline[m]! + benchScores[m]!)
-    benchmarkMetric = summarizeComparison(data.winner, data.startsAt, holdout, benchLogit, candLogit)
-    if (withheldClans && clans) {
-      benchmarkReserved = summarizeComparison(data.winner, data.startsAt, holdout.filter(isWithheld), benchLogit, candLogit)
+  async function compareModel(reference: SetupNeuralModel) {
+    const supported = (m: number) => supportsSetupNeuralCap(reference, data.caps[m]! / 10)
+    const fresh = holdout.filter(m => data.startsAt[m]! > reference.validatedThrough && supported(m))
+    const scores = await scoreModelMatchesParallel(reference, featuresShared, supportShared, capsShared, width, evalIndices, threads, pool)
+    for (const m of evalIndices) scores[m] = scores[m]! + roleScore(reference, 2 * m) - roleScore(reference, 2 * m + 1)
+    const calibration = calibrate(data.winner, tuneArr.filter(supported), baseShared, scores)
+    const referenceLogit = (m: number) => calibration.intercept + calibration.slope * (data.baseline[m]! + scores[m]!)
+    return {
+      all: compareMatches(fresh, referenceLogit),
+      cap: compareMatches(fresh.filter(m => data.caps[m] === data.productionCap), referenceLogit),
+      clan: compareMatches(targetHoldout.filter(m => data.startsAt[m]! > reference.validatedThrough), referenceLogit),
+      reserved: reserved ? compareMatches(fresh.filter(isWithheld), referenceLogit) : undefined,
+      reservedCap: reserved ? compareMatches(fresh.filter(m => isWithheld(m) && data.caps[m] === data.productionCap), referenceLogit) : undefined,
     }
   }
-
-  let previousMetric: SetupHybridMetric | undefined
-  let previousReserved: SetupHybridMetric | undefined
-  if (options.previous) {
-    const prevScores = await scoreModelMatchesParallel(options.previous, featuresShared, supportShared, capsShared, width, evalIndices, threads, pool)
-    const prevCal = calibrate(data.winner, tuneShared, baseShared, prevScores, 1)
-    const prevLogit = (m: number) => prevCal.intercept + prevCal.slope * (data.baseline[m]! + prevScores[m]!)
-    const fresh = holdout.filter(m => data.startsAt[m]! > options.previous!.validatedThrough)
-    const prevScope = fresh.length >= MIN_HOLDOUT ? fresh : holdout
-    previousMetric = summarizeComparison(data.winner, data.startsAt, prevScope, prevLogit, candLogit)
-    if (withheldClans && clans) {
-      previousReserved = summarizeComparison(data.winner, data.startsAt, prevScope.filter(isWithheld), prevLogit, candLogit)
-    }
-  }
-
-  const beatsPrevious = !previousMetric
-    || ((previousMetric.difference ?? Infinity) < -0.0001 && (previousMetric.upper95 ?? Infinity) < 0
-      && (!previousReserved || previousReserved.count < 100
-        || ((previousReserved.difference ?? Infinity) < -0.0001 && (previousReserved.upper95 ?? Infinity) < 0)))
-
-  const adopted = (allMetric.difference ?? Infinity) < -0.0001 && (allMetric.upper95 ?? Infinity) < 0
-    && (!reserved || ((reserved.all.difference ?? Infinity) < -0.0001 && (reserved.all.upper95 ?? Infinity) < 0))
-    && beatsPrevious
+  const bench = benchmark ? await compareModel(benchmark) : undefined
+  const incumbent = previous ? await compareModel(previous) : undefined
+  const previousPairLogit = previous ? await pairLogits(previous) : undefined
+  const previousCapSameRoster = previousPairLogit ? comparePairs(capPairs, previousPairLogit) : undefined
+  const previousCapCloseSameRoster = previousPairLogit ? comparePairs(closePairs, previousPairLogit) : undefined
+  const previousCapSameOpponentAssignment = previousPairLogit ? comparePairs(unchangedOpponents, previousPairLogit) : undefined
+  const preservesCloseRanking = (metric: SetupHybridMetric) => metric.count < MIN_CAP_PAIRS || preservesSetupRanking(metric)
+  const preservesClan = (metric: SetupHybridMetric) => metric.count < MIN_TARGET_MATCHES || (metric.difference ?? Infinity) <= 0
+  const passesReserved = (metric?: SetupHybridMetric) => !metric || (metric.count >= MIN_RESERVED_MATCHES && reliablyBetter(metric))
+  const beatsPrevious = !incumbent || (reliablyBetter(incumbent.all) && reliablyBetter(incumbent.cap) && preservesClan(incumbent.clan)
+    && passesReserved(incumbent.reserved) && passesReserved(incumbent.reservedCap) && preservesSetupRanking(previousCapSameRoster!)
+    && preservesCloseRanking(previousCapCloseSameRoster!))
+  const adopted = reliablyBetter(allMetric) && reliablyBetter(capMetric) && preservesClan(clanMetric)
+    && passesReserved(reserved?.all) && passesReserved(reserved?.cap)
+    && preservesSetupRanking(capSameRoster) && preservesSetupRanking(assignmentSameRoster) && preservesCloseRanking(capCloseSameRoster)
+    && (!reserved || !selectedAssign || preservesSetupRanking(reserved.capSameRoster)) && beatsPrevious
 
   return {
     model: adopted ? model : null,
@@ -1025,13 +1226,18 @@ export async function trainSetupHybridParallel(
     holdoutCount: holdout.length,
     fitCount,
     workers: threads,
+    split,
     evaluation: {
-      all: allMetric, cap: capMetric, playerOnly: playerOnlyMetric,
+      all: allMetric, cap: capMetric, clan: clanMetric, playerOnly: playerOnlyMetric,
+      capSameRoster, capCloseSameRoster, capSameOpponentRoster, capSameOpponentAssignment, capDistinctMatchPairs, assignmentSameRoster,
       ...(reserved ? { reserved } : {}),
-      ...(benchmarkMetric ? { benchmark: benchmarkMetric } : {}),
-      ...(benchmarkReserved ? { benchmarkReserved } : {}),
-      ...(previousMetric ? { previous: previousMetric } : {}),
-      ...(previousReserved ? { previousReserved } : {}),
+      ...(bench ? { benchmark: bench.all, ...(bench.reserved ? { benchmarkReserved: bench.reserved } : {}) } : {}),
+      ...(incumbent ? { previous: incumbent.all, previousCap: incumbent.cap, previousClan: incumbent.clan,
+        ...(incumbent.reserved ? { previousReserved: incumbent.reserved } : {}),
+        ...(incumbent.reservedCap ? { previousReservedCap: incumbent.reservedCap } : {}) } : {}),
+      ...(previousCapSameRoster ? { previousCapSameRoster } : {}),
+      ...(previousCapCloseSameRoster ? { previousCapCloseSameRoster } : {}),
+      ...(previousCapSameOpponentAssignment ? { previousCapSameOpponentAssignment } : {}),
     },
   }
   } finally {

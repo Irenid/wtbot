@@ -14,7 +14,7 @@ import { PLATOON_SIZE } from './plan.js'
 import { setupMatchHistory, setupMatchHistoryFrom, type SetupMetaSlot } from './setup-meta.js'
 import { setupNeuralRole } from './setup-neural-features.js'
 import { fitSetupRoleMix, setupRoleMixKey, SETUP_ROLE_MIX_SIZE, type RoleMixObservation } from './setup-role-mix.js'
-import { MAX_SETUP_AIR } from './setup.js'
+import { MAX_SETUP_AIR, type SetupCounterScenario } from './setup.js'
 
 export interface SetupMatchObservation {
   mission?: string
@@ -70,6 +70,8 @@ interface ContextMatch {
   secondClan: number
   startsAt: number
   availableAt: number
+  missionAvailableAt?: number
+  sideAvailableAt?: number
   won: number
   opposition: number[]
 }
@@ -169,32 +171,39 @@ function supported(rows: readonly ContextMatch[], minimum: number): boolean {
 }
 
 function compare(rows: readonly ContextMatch[], baseline: (row: ContextMatch) => number,
-  change: (row: ContextMatch) => number, minimum: number): ContextComparison {
+  change: (row: ContextMatch) => number, minimum: number, weightOf?: (row: ContextMatch) => number): ContextComparison {
   let ref = 0
   let candidate = 0
-  const blocks = new Map<number, { count: number; sum: number }>()
+  let count = 0
+  let totalWeight = 0
+  let squaredWeight = 0
+  const blocks = new Map<number, { weight: number; sum: number }>()
   const days = new Set<number>()
   for (const row of rows) {
     const margin = baseline(row)
     const adjustment = change(row)
     if (Math.abs(adjustment) < 1e-8) continue
+    const weight = weightOf?.(row) ?? 1
     const original = loss(margin, row.won)
     const updated = loss(margin + adjustment, row.won)
-    ref += original
-    candidate += updated
+    count++
+    totalWeight += weight
+    squaredWeight += weight ** 2
+    ref += weight * original
+    candidate += weight * updated
     const key = Math.floor(row.startsAt / (6 * 3_600))
-    const block = blocks.get(key) ?? { count: 0, sum: 0 }
-    block.count++
-    block.sum += updated - original
+    const block = blocks.get(key) ?? { weight: 0, sum: 0 }
+    block.weight += weight
+    block.sum += weight * (updated - original)
     blocks.set(key, block)
     days.add(Math.floor(row.startsAt / DAY))
   }
-  const count = [...blocks.values()].reduce((sum, block) => sum + block.count, 0)
-  const delta = (candidate - ref) / Math.max(1, count)
-  const variance = [...blocks.values()].reduce((sum, block) => sum + (block.sum - delta * block.count) ** 2, 0)
-  const upper95 = blocks.size < 2 ? null : delta + 1.645 * Math.sqrt(variance * blocks.size / (blocks.size - 1)) / count
-  return { matches: count, days: days.size, referenceLoss: count ? ref / count : null, contextLoss: count ? candidate / count : null,
-    upper95, accepted: count >= minimum && days.size >= 3 && upper95 !== null && upper95 < 0 && delta < -0.0001 }
+  const delta = totalWeight ? (candidate - ref) / totalWeight : 0
+  const variance = [...blocks.values()].reduce((sum, block) => sum + (block.sum - delta * block.weight) ** 2, 0)
+  const upper95 = blocks.size < 2 ? null : delta + 1.645 * Math.sqrt(variance * blocks.size / (blocks.size - 1)) / totalWeight
+  const effectiveCount = squaredWeight ? totalWeight ** 2 / squaredWeight : 0
+  return { matches: count, days: days.size, referenceLoss: count ? ref / totalWeight : null, contextLoss: count ? candidate / totalWeight : null,
+    upper95, accepted: effectiveCount >= minimum && days.size >= 3 && upper95 !== null && upper95 < 0 && delta < -0.0001 }
 }
 
 function observedMix(roles: readonly number[], appearances: readonly number[], neutral: readonly number[]): number[] {
@@ -345,23 +354,33 @@ function validationStart(rows: readonly ContextMatch[], now: number): number {
   const latest = dates.at(-3) ?? 0
   const baseDay = Math.min(Math.floor(threshold / DAY), latest)
   const baseSplit = baseDay * DAY
-  if (rows.some(row => row.startsAt < baseSplit && row.availableAt < baseSplit)) return baseSplit
-  // After a bulk replay reparse shifts ingested_at forward, advance the split only as far as strictly causal training allows while keeping >= 3 held-out days.
+  const supportedBefore = (cutoff: number): boolean => {
+    let causal = 0
+    return rows.some(row => row.startsAt < cutoff && row.availableAt < cutoff && ++causal >= MIN_MAP_MATCHES)
+  }
+  if (supportedBefore(baseSplit)) return baseSplit
+  // A reparse may shift most of the training results past the default split.
+  // Preserve at least three held-out days while looking for sufficient causal training.
   for (const day of dates) {
     if (day <= baseDay || day > latest) continue
     const candidate = day * DAY
-    let causal = 0
-    for (const row of rows) if (row.startsAt < candidate && row.availableAt < candidate && ++causal >= MIN_MAP_MATCHES) return candidate
+    if (supportedBefore(candidate)) return candidate
   }
   return baseSplit
+}
+
+function contextEvidenceBefore(row: ContextMatch, cutoff: number): ContextMatch {
+  if ((row.missionAvailableAt ?? row.availableAt) >= cutoff) return { ...row, mission: null, level: null, side: null }
+  if (row.side !== null && (row.sideAvailableAt ?? row.availableAt) >= cutoff) return { ...row, side: null }
+  return row
 }
 
 /** Fit complete matches in start order through the given snapshot time. Optional cross-cap rows train and validate BR-proximity-weighted counter-picks. */
 export function fitSetupMatchContext(rows: readonly ContextMatch[], now: number, cap: number, clanNames: readonly string[],
   counterRows?: readonly ContextMatch[]): SetupMatchContextModel {
   const split = validationStart(rows, now)
-  const training = rows.filter(row => row.startsAt < split && row.availableAt < split)
-  const recent = rows.filter(row => row.startsAt >= split)
+  const training = rows.filter(row => row.startsAt < split && row.availableAt < split).map(row => contextEvidenceBefore(row, split))
+  const recent = rows.filter(row => row.startsAt >= split && row.availableAt < now).map(row => contextEvidenceBefore(row, now))
   const capAppearances = roleCounts(training, split)
   const strengthFeatures = (row: ContextMatch) => [row.opposition[1]!, row.opposition[0]! - row.opposition[1]!]
   const strengths = fit(training, split, 2, strengthFeatures, () => 0, 12, 3)
@@ -446,14 +465,15 @@ export function fitSetupMatchContext(rows: readonly ContextMatch[], now: number,
   const crossSource = counterRows && counterRows.length > 0 ? counterRows : undefined
   const crossSplit = crossSource ? validationStart(crossSource, now) : split
   const crossTraining = crossSource ? crossSource.filter(row => row.startsAt < crossSplit && row.availableAt < crossSplit) : []
-  const crossRecent = crossSource ? crossSource.filter(row => row.startsAt >= crossSplit) : []
+  const crossRecent = crossSource ? crossSource.filter(row => row.startsAt >= crossSplit && row.availableAt < now) : []
   const useCrossCounters = crossTraining.length > 0
   let counterAppearances = capAppearances
   let counters: number[]
   let enemyValidation: ContextComparison
 
   if (useCrossCounters) {
-    const rawWeight = (row: ContextMatch) => recency(row, crossSplit) * 2 ** (-Math.abs((row.cap ?? cap) - cap) / COUNTER_BR_HALF_LIFE)
+    const proximity = (row: ContextMatch) => 2 ** (-Math.abs((row.cap ?? cap) - cap) / COUNTER_BR_HALF_LIFE)
+    const rawWeight = (row: ContextMatch) => recency(row, crossSplit) * proximity(row)
     const sumRaw = crossTraining.reduce((sum, row) => sum + rawWeight(row), 0)
     const sumRec = crossTraining.reduce((sum, row) => sum + recency(row, crossSplit), 0)
     const scale = sumRaw > 0 ? sumRec / sumRaw : 1
@@ -478,7 +498,7 @@ export function fitSetupMatchContext(rows: readonly ContextMatch[], now: number,
       const second = observedMix(row.firstRoles.slice(0, count), counterAppearances, crossMarginal)
       return counterScore(counters, row.firstMix, first, crossMarginal, MAX_COUNTER_EFFECT)
         - counterScore(counters, row.secondMix, second, crossMarginal, MAX_COUNTER_EFFECT)
-    }, 400)
+      }, 400, proximity)
   } else {
     const capMarginal = averageCounterBasis(capAppearances)
     counters = fit(training, split, 5, row => {
@@ -525,7 +545,7 @@ export function fitSetupMatchContext(rows: readonly ContextMatch[], now: number,
     }, 400)
   }
   return { cap, sampledAt: now, matches: rows.length, trainingMatches: training.length,
-    sideMatches: rows.filter(row => row.side !== null).length, pool, appearances, missions, opponentMixes, counters,
+    sideMatches: rows.filter(row => contextEvidenceBefore(row, now).side !== null).length, pool, appearances, missions, opponentMixes, counters,
     validation: { pool: poolValidation, mission: missionValidation, side: sideValidation, opponent: opponentValidation, enemy: enemyValidation } }
 }
 
@@ -581,13 +601,16 @@ export async function readSetupMatchContext(database: DatabaseSync, vehicles: Ve
     if (firstRoles.length !== PLATOON_SIZE || secondRoles.length !== PLATOON_SIZE || !knownMix(firstMix) || !knownMix(secondMix)) continue
     const mission = row.mission && row.mission.length <= 200 && MISSION.test(row.mission) ? row.mission : null
     const level = row.level && row.level.length <= 180 ? row.level : null
+    const missionAvailableAt = row.missionAvailableAt ?? row.availableAt
+    const sideAvailableAt = Math.max(missionAvailableAt, row.ingestedAt ?? now)
     const match: ContextMatch = { cap: rowCap, mission, level, side: null, firstRoles, secondRoles, firstMix, secondMix,
       firstClan: clanNumber(firstClan), secondClan: clanNumber(secondClan), startsAt: row.startTime,
-      availableAt: row.availableAt, won: Number(row.winner === 1), opposition: [logOdds(ratings.expected), logOdds(ratings.lineupExpected)] }
+      availableAt: row.availableAt, missionAvailableAt, sideAvailableAt, won: Number(row.winner === 1),
+      opposition: [logOdds(ratings.expected), logOdds(ratings.lineupExpected)] }
     allRows.push(match)
     if (rowCap !== cap) continue
     rows.push(match)
-    if (mission && row.ingestedAt !== undefined) {
+    if (mission && row.ingestedAt !== undefined && sideAvailableAt < now) {
       const seen = ++sideCandidate
       const index = seen <= SIDE_SCAN_LIMIT ? seen - 1 : sample(seen)
       if (index < SIDE_SCAN_LIMIT) {
@@ -597,7 +620,8 @@ export async function readSetupMatchContext(database: DatabaseSync, vehicles: Ve
     }
   }
   const split = validationStart(rows, now)
-  const sideMissions = new Set([...groupBy(rows.filter(row => row.startsAt < split && row.availableAt < split), row => row.mission)]
+  const sideMissions = new Set([...groupBy(rows.filter(row => row.startsAt < split && row.availableAt < split
+    && (row.missionAvailableAt ?? row.availableAt) < split), row => row.mission)]
     .flatMap(([mission, group]) => supported(group, MIN_SIDE_MATCHES) ? [mission] : []))
   if (sideMissions.size) {
     // Sample across dates before spending the bounded decode budget, including the holdout.
@@ -629,31 +653,55 @@ export async function readSetupMatchContext(database: DatabaseSync, vehicles: Ve
   return fitSetupMatchContext(rows, now, cap, [...clans.keys()], allRows)
 }
 
+function contextPrior(model: SetupMatchContextModel, observation?: SetupMatchObservation) {
+  const mission = observation?.mission && Object.hasOwn(model.missions, observation.mission) ? model.missions[observation.mission] : undefined
+  const side = model.validation.side.accepted && (observation?.side === 'A' || observation?.side === 'B') ? observation.side : null
+  const counts = mission?.appearances ?? model.appearances
+  const tag = model.validation.opponent.accepted && observation?.opponent ? plainClanTag(observation.opponent) : ''
+  const opponent = tag && Object.hasOwn(model.opponentMixes, tag) ? model.opponentMixes[tag] : undefined
+  return { mission, side, neutral: averageCounterBasis(counts), prior: opponentCounts(counts, opponent), hasOpponent: !!opponent }
+}
+
+function contextRoleScore(model: SetupMatchContextModel, mix: number, mission: MissionEffects | undefined,
+  side: Team | null, neutral: readonly number[], expected?: readonly number[], limit = MAX_EFFECT): number {
+  const base = model.validation.mission.accepted && mission ? mapScore(mission, mix)
+    : model.validation.pool.accepted ? model.pool[mix]! : 0
+  const physical = side ? sideScore(mission, mix, side) : 0
+  const opposition = expected ? counterScore(model.counters, mix, expected, neutral, limit) : 0
+  return limited(base + physical + opposition, limit)
+}
+
 export function setupContextRoleMix(model: SetupMatchContextModel | undefined, vehicles: VehicleDict,
   observation?: SetupMatchObservation): readonly number[] | undefined {
   if (!model) return undefined
-  const mission = observation?.mission && Object.hasOwn(model.missions, observation.mission) ? model.missions[observation.mission] : undefined
-  const side = model.validation.side.accepted && (observation?.side === 'A' || observation?.side === 'B') ? observation.side : null
+  const { mission, side, neutral, prior, hasOpponent } = contextPrior(model, observation)
   const ids = observation?.enemyVehicles ?? []
   const verified = model.validation.enemy.accepted && ids.length > 0 && ids.length <= PLATOON_SIZE
     ? ids.map(id => vehicleRole(id, model.cap, vehicles, vehicles[id]?.groundRbBr)) : []
   const roles = verified.filter((role): role is number => role !== null)
-  const useEnemy = roles.length > 0 && roles.length === verified.length && knownMix(mixOf(roles))
-  const counts = mission?.appearances ?? model.appearances
-  const neutral = averageCounterBasis(counts)
-  const tag = model.validation.opponent.accepted && observation?.opponent ? plainClanTag(observation.opponent) : ''
-  const opponent = tag && Object.hasOwn(model.opponentMixes, tag) ? model.opponentMixes[tag] : undefined
-  const prior = opponentCounts(counts, opponent)
-  const known = opponent ? averageCounterBasis(prior) : neutral
-  const expected = useEnemy ? observedMix(roles, prior, known) : known
-  const useMap = model.validation.mission.accepted && !!mission
+  const useEnemy = roles.length > 0 && knownMix(mixOf(roles))
+  const known = hasOpponent ? averageCounterBasis(prior) : neutral
+  const expected = useEnemy ? observedMix(roles, prior, known) : hasOpponent ? known : undefined
   const limit = useEnemy ? MAX_COUNTER_EFFECT : MAX_EFFECT
-  const result = Array.from({ length: SETUP_ROLE_MIX_SIZE }, (_, mix) => {
-    if (!knownMix(mix)) return 0
-    const base = useMap ? mapScore(mission, mix) : model.validation.pool.accepted ? model.pool[mix]! : 0
-    const physical = side ? sideScore(mission, mix, side) : 0
-    const opposition = useEnemy || opponent ? counterScore(model.counters, mix, expected, neutral, limit) : 0
-    return limited(base + physical + opposition, limit)
-  })
+  const result = Array.from({ length: SETUP_ROLE_MIX_SIZE }, (_, mix) => knownMix(mix)
+    ? contextRoleScore(model, mix, mission, side, neutral, expected, limit) : 0)
   return result.some(Boolean) ? result : undefined
+}
+
+/** Reuse the validated enemy adjustment when planning reserves before any enemy vehicle is observed. */
+export function setupCounterScenarios(model: SetupMatchContextModel | undefined, neuralRoleMix?: readonly number[],
+  observation?: SetupMatchObservation): readonly SetupCounterScenario[] | undefined {
+  if (!model?.validation.enemy.accepted || observation?.enemyVehicles?.length) return undefined
+  const { mission, side, neutral, prior } = contextPrior(model, observation)
+  const mass = prior.reduce((sum, count) => sum + count, 0)
+  if (mass <= 0) return undefined
+  return prior.flatMap((count, enemy): SetupCounterScenario[] => {
+    if (count <= 0 || !knownMix(enemy)) return []
+    return [{
+      air: Math.floor(enemy / STRIDE), spaa: enemy % STRIDE, weight: count / mass,
+      adjustments: COUNTER_BASIS.map((_, own) => knownMix(own)
+        ? (neuralRoleMix?.[own] ?? 0) + contextRoleScore(model, own, mission, side, neutral, COUNTER_BASIS[enemy]!, MAX_COUNTER_EFFECT)
+        : 0),
+    }]
+  })
 }

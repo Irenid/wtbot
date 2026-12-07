@@ -55,7 +55,7 @@ test('a server holds each setting once and at most its limit; removal and cleanu
     assert.equal(settings.forgetGuildChannels({ guildId: 'g' }), settings.MAX_GUILD_CHANNELS.voice - 1)
     assert.deepEqual([...settings.watchedVoiceChannels('h')], ['h0'])
     unsubscribe()
-    assert.ok(changes.length >= 3 && changes.every((kind) => ['voice', 'battles', 'scout'].includes(kind)))
+    assert.ok(changes.length >= 3 && changes.every((kind) => ['voice', 'battles', 'scout', 'news'].includes(kind)))
   } finally {
     db.closeDb()
   }

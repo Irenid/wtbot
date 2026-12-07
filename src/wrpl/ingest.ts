@@ -31,7 +31,7 @@ import {
 import { ExecTimeoutBudget } from '../workers/exec-timeout-budget.js'
 import { dropBattleArtifacts } from './battle-media.js'
 import {
-  dropReplayCache,
+  archiveParsedReplay,
   invalidateReplayPart,
   ReplayPartRequestError,
   replayCdnNotBefore,
@@ -68,19 +68,9 @@ import {
 import { IngestReadyQueue } from './ingest-ready-queue.js'
 
 /**
- * Фоновый разбор боёв (ingest).
- *
- * Парсер wt-replays кладёт в items только ответ сайта (карта, время, ники) —
- * фрагов, очков, техники и победителя там нет. Всё это лежит в самом файле
- * реплея на CDN, который живёт ~2 недели. Воркер берёт ещё не разобранные
- * записи, скачивает части, разбирает results-BLK и пакетный поток и
- * раскладывает бой по нормализованным таблицам (battles / battle_players /
- * battle_kills / battle_chat). После успеха части реплея с диска удаляются —
- * данные уже в БД, реплей больше не нужен.
- *
- * Это разбирает и накопленный бэклог (все item'ы, что собраны до включения
- * воркера), и новые бои по мере их появления. Новые (больший id) идут
- * первыми: их части точно ещё живы на CDN.
+ * The replay listing supplies battle metadata. Ingest parses the results-BLK
+ * and packet stream, archives the original parts, and persists the battle in SQLite.
+ * New listings take priority over the backlog because CDN parts expire.
  */
 
 const STAGED_INITIAL_DOWNLOADERS = 4
@@ -88,7 +78,7 @@ const STAGED_INITIAL_DOWNLOADERS = 4
 const TICK_MS = 10_000
 /** Attempt limit for errors outside the replay download retry path. */
 export const INGEST_MAX_ATTEMPTS = BATTLE_INGEST_MAX_ATTEMPTS
-/** Минимальный интервал между стартами загрузки разных боёв — вежливость к CDN. */
+/** Minimum interval between replay download starts. */
 const PAUSE_MS = 500
 const LIVE_REPLAY_MAX_AGE_MS = 10 * 60_000
 const TELEMETRY_LOG_MS = 60_000
@@ -268,10 +258,11 @@ async function ingestOne(
     }
     let prepared = input?.prepared
     const priority = replayFetchPriority(item)
+    const fallbackSessionId = item.externalId
     if (!prepared) {
-      const plan = await planReplayPartDownloads(parts, { signal, priority })
+      const plan = await planReplayPartDownloads(parts, { signal, priority, fallbackSessionId })
       tailProbeError = plan.tailProbeError
-      prepared = await prepareBattleData(plan.urls, signal, onPhase, priority)
+      prepared = await prepareBattleData(plan.urls, signal, onPhase, priority, { fallbackSessionId })
     }
     const realNames = realNamesFromItem(data)
     const meta = {
@@ -281,8 +272,10 @@ async function ingestOne(
       listedUserIds: listedUserIdsFromItem(data),
       fakeNames: fakeNamesFromItem(data),
     }
+    let parsedPartCount = 0
     const parse = (replay: PreparedBattleData): Promise<LoadedBattle> => {
       ecsHashesUsed = replay.ecsHashesJson
+      parsedPartCount = replay.parts.length
       return parsePreparedBattleData(replay, realNames, meta, 'background', signal, undefined, onPhase)
     }
     const listedSec = listedDurationSec(item)
@@ -294,11 +287,11 @@ async function ingestOne(
       throw error
     })
     if (input?.listedOnly && (loaded === null || !isFinal(loaded))) {
-      const plan = await planReplayPartDownloads(parts, { signal, priority, retryRateLimited: false })
+      const plan = await planReplayPartDownloads(parts, { signal, priority, retryRateLimited: false, fallbackSessionId })
       tailProbeError = plan.tailProbeError
       if (plan.urls.length > parts.length) {
         telemetry.startDownload()
-        loaded = await parse(await prepareBattleData(plan.urls, signal, onPhase, priority, { retryRateLimited: false }))
+        loaded = await parse(await prepareBattleData(plan.urls, signal, onPhase, priority, { retryRateLimited: false, fallbackSessionId }))
       }
     }
     parsing = false
@@ -310,7 +303,7 @@ async function ingestOne(
     if (loaded && loaded.battle.sessionId !== item.externalId) {
       throw new Error('The downloaded replay belongs to a different session')
     }
-    // Wait for the results from the final packet segment before committing and removing the cache.
+    // Wait for final results before archiving the replay and committing the battle.
     if (!loaded || !isFinal(loaded)) {
       const message = loaded
         ? `Only intermediate results are available (${Math.round(loaded.results.timePlayed)} s`
@@ -323,6 +316,7 @@ async function ingestOne(
     }
     const dbPath = ingestDbPath
     if (!dbPath) throw new Error('Missing SQLite path for ingest')
+    await archiveParsedReplay(loaded.header.sessionIdHex, parsedPartCount, signal)
     const sqliteQueuedAt = performance.now()
     const eventsBlob = transferableBuffer(loaded.battle.eventsBlob)
     telemetry.persistQueued(eventsBlob.byteLength)
@@ -370,7 +364,6 @@ async function ingestOne(
       )
     }
     emitBattleLifecycle({ kind: 'committed', sessionId: item.externalId })
-    await dropReplayCache(loaded.header.sessionIdHex)
     const events = loaded.summary
     console.log(
       `[ingest] Battle ${item.externalId} (${item.title.trim()}): ` +
@@ -496,13 +489,14 @@ async function prepareIngest(
     const priority = replayFetchPriority(item)
     // Stored archive replays can prove finality without asking the CDN for a missing part.
     const listedOnly = priority === 'background' && hasBattle(item.externalId)
+    const fallbackSessionId = item.externalId
     const plan = listedOnly ? { urls: parts } : await planReplayPartDownloads(parts, {
-      signal, priority, retryRateLimited: false,
+      signal, priority, retryRateLimited: false, fallbackSessionId,
     })
     return {
       prepared: await prepareBattleData(plan.urls, signal, (event) => {
         if (event.phase === 'replay-ready') telemetry.replayReady(event.replay, event.atMs)
-      }, priority, { retryRateLimited: false, reusePartRedirect: listedOnly }),
+      }, priority, { retryRateLimited: false, reusePartRedirect: listedOnly, fallbackSessionId }),
       listedOnly,
       ...(plan.tailProbeError ? { tailProbeError: plan.tailProbeError } : {}),
     }

@@ -1,7 +1,11 @@
-import type { MapSpawn, TacticalMapModel, Team, WorldRect } from '../tactical-map/model.js'
+import type { MapSpawn, TacticalMapModel, Team } from '../tactical-map/model.js'
 import { isAiDrivenSlot, vehicleIdOfModel } from '../wrpl/player-events.js'
 import type { ReplayEvents, ReplayKill, ReplayUnitPath, SpaceTime } from '../wrpl/replay-events.js'
 import type { VehicleClass } from '../wrpl/vehicles.js'
+import {
+  OFF_MAP_GROUND_CELL, SCOUT_GROUND_RADIUS_M, scoutGroundCell, scoutGroundGrid, scoutGroundPoint, scoutGroundPointEstimator,
+  scoutGroundTeamCounts, type ScoutGroundGrid,
+} from './ground-position-grid.js'
 import type { ScoutClass, VehicleChance } from './model.js'
 
 export const SCOUT_POSITION_HORIZONS = [60, 90, 120] as const
@@ -72,9 +76,18 @@ export interface ScoutPositionForecastInput {
 }
 
 export interface ScoutGroundSector {
-  bounds: WorldRect
+  point: ScoutPositionPoint
+  /** Joint team occupancy within SCOUT_GROUND_RADIUS_M of the point. */
   atLeastOne: number
   atLeastTwo: number
+}
+
+export interface ScoutGroundVehiclePosition {
+  /** Null conditions on a ground start of any model. */
+  vehicleId: string | null
+  point: ScoutPositionPoint
+  /** Chance within SCOUT_GROUND_RADIUS_M, conditional on an active first ground track. */
+  chance: number
 }
 
 export interface ScoutGroundPlayerPosition {
@@ -82,8 +95,7 @@ export interface ScoutGroundPlayerPosition {
   groundChance: number
   referenceTracks: number
   referencePlayerTracks: number
-  /** Cell probabilities conditional on an active first ground track. */
-  cells: { bounds: WorldRect; chance: number }[]
+  points: ScoutGroundVehiclePosition[]
 }
 
 export interface ScoutAirPosition {
@@ -144,7 +156,8 @@ const AIR_SPAWN_DISTANCE_M = 3000
 const SIDE_VOTE_WINDOW_MS = 45_000
 const AIR_CENTRE_DISTANCE_M = 2000
 const MAX_TEAM_SECTORS = 6
-const MAX_PLAYER_CELLS = 3
+const MAX_GROUND_VEHICLE_POINTS = 2
+const MIN_GROUND_VEHICLE_CHANCE = 0.05
 const MAX_AIR_SECTORS = 2
 
 const isGround = (cls: VehicleClass): cls is GroundClass => cls === 'T' || cls === 'L' || cls === 'AA'
@@ -413,8 +426,7 @@ export function extractScoutPositionHistory(
   return { br, teams }
 }
 
-type Cell = string
-const OFF_MAP_CELL = ''
+type Cell = number
 interface Histogram<T> {
   count: number
   values: Map<T, number>
@@ -467,30 +479,6 @@ function recordOccupancy(result: Occupancy, cells: ReadonlyMap<Cell, number>, gr
   }
 }
 
-function gridCell(at: ScoutPositionPoint, map: ScoutPositionMap, scale: number): Cell {
-  const step = map.grid.step * scale
-  return `${Math.floor((at[0] - map.grid.zeroX) / step)},${Math.floor((map.grid.zeroZ - at[1]) / step)}`
-}
-
-function cellBounds(cell: Cell, map: ScoutPositionMap, scale: number): WorldRect | null {
-  if (cell === OFF_MAP_CELL) return null
-  const separator = cell.indexOf(',')
-  const column = Number(cell.slice(0, separator))
-  const row = Number(cell.slice(separator + 1))
-  const step = map.grid.step * scale
-  const x = map.grid.zeroX + column * step
-  const z = map.grid.zeroZ - row * step
-  const x0 = Math.max(x, map.view.x0)
-  const z0 = Math.max(z - step, map.view.z0)
-  const x1 = Math.min(x + step, map.view.x1)
-  const z1 = Math.min(z, map.view.z1)
-  return x0 < x1 && z0 < z1 ? { x0, z0, x1, z1 } : null
-}
-
-function onGroundMap(at: ScoutPositionPoint, { view }: ScoutPositionMap): boolean {
-  return at[0] >= view.x0 && at[0] < view.x1 && at[1] > view.z0 && at[1] <= view.z1
-}
-
 type Distribution<T> = readonly (readonly [T, number])[]
 
 function distribution<T>(summary: Histogram<T>): Distribution<T> {
@@ -540,7 +528,7 @@ function mixVehiclePositions<T>(
   return [...mixed]
 }
 
-function historyForHorizon(input: ScoutPositionForecastInput, side: Team, tags: ReadonlySet<string>, index: number) {
+function historyForHorizon(input: ScoutPositionForecastInput, side: Team, tags: ReadonlySet<string>, index: number, grid: ScoutGroundGrid | null) {
   const team = occupancy()
   const squadron = occupancy()
   const ground = histogram<Cell>()
@@ -559,12 +547,13 @@ function historyForHorizon(input: ScoutPositionForecastInput, side: Team, tags: 
   const users = new Set(input.players.slice(0, TEAM_SIZE).map(p => p.userId))
   const options = new Set(input.players.slice(0, TEAM_SIZE).flatMap(p => [...p.vehicles, ...(p.newVehicles ?? [])]).map(p => p.vehicleId))
   const axes = { F: airAxis(side, 'F', input.groundMap, input.airMap), H: airAxis(side, 'H', input.groundMap, input.airMap) }
+  const cellsInRadius = new Map<Cell, number>()
   for (const battle of input.history) {
     const atCap = input.br !== null && input.br === battle.br
     for (const past of battle.teams) {
       if (past.side !== side) continue
       const sameSquadron = past.clanTag !== null && tags.has(tagKey(past.clanTag))
-      const cells = new Map<Cell, number>()
+      const groundCells: Cell[] = []
       let complete = past.players.length === TEAM_SIZE
       let groundSpawns = 0
       for (const player of past.players) {
@@ -576,12 +565,8 @@ function historyForHorizon(input: ScoutPositionForecastInput, side: Team, tags: 
             if (sample !== 'unspawned' && sample !== 'destroyed') complete = false
             continue
           }
-          const onMap = onGroundMap(sample, input.groundMap)
-          const fine = onMap ? gridCell(sample, input.groundMap, 1) : OFF_MAP_CELL
-          if (onMap) {
-            const broad = gridCell(sample, input.groundMap, 2)
-            cells.set(broad, (cells.get(broad) ?? 0) + 1)
-          }
+          const fine = grid ? scoutGroundCell(grid, sample) : OFF_MAP_GROUND_CELL
+          if (fine !== OFF_MAP_GROUND_CELL) groundCells.push(fine)
           record(ground, fine)
           recordGroup(groundClasses, player.cls, fine)
           if (atCap) {
@@ -606,8 +591,9 @@ function historyForHorizon(input: ScoutPositionForecastInput, side: Team, tags: 
         }
       }
       if (complete) {
-        recordOccupancy(team, cells, groundSpawns)
-        if (sameSquadron) recordOccupancy(squadron, cells, groundSpawns)
+        if (grid) scoutGroundTeamCounts(grid, groundCells, cellsInRadius)
+        recordOccupancy(team, cellsInRadius, groundSpawns)
+        if (sameSquadron) recordOccupancy(squadron, cellsInRadius, groundSpawns)
       }
     }
   }
@@ -623,9 +609,9 @@ function expectedGroundCount(classes: ScoutPositionForecastInput['expectedClasse
   return Math.abs(total - TEAM_SIZE) <= 0.1 ? ground.reduce((sum, count) => sum + count, 0) : null
 }
 
-const bySectorChance = (a: ScoutGroundSector, b: ScoutGroundSector): number => b.atLeastOne - a.atLeastOne || b.atLeastTwo - a.atLeastTwo || a.bounds.z0 - b.bounds.z0 || a.bounds.x0 - b.bounds.x0
+const bySectorChance = (a: ScoutGroundSector, b: ScoutGroundSector): number => b.atLeastOne - a.atLeastOne || b.atLeastTwo - a.atLeastTwo || b.point[1] - a.point[1] || a.point[0] - b.point[0]
 
-function teamSectors(all: Occupancy, squadron: Occupancy, map: ScoutPositionMap, expectedGround: number | null): ScoutGroundSector[] {
+function teamSectors(all: Occupancy, squadron: Occupancy, grid: ScoutGroundGrid, expectedGround: number | null): ScoutGroundSector[] {
   if (all.count < MIN_TEAM_HISTORY) return []
   const priorWeight = 12
   const useSquadron = squadron.count >= MIN_SQUADRON_HISTORY
@@ -636,8 +622,7 @@ function teamSectors(all: Occupancy, squadron: Occupancy, map: ScoutPositionMap,
     : 0.25 * (expectedGround - mean) * all.count / (all.count + 80) / variance
   const candidates: { baseline: ScoutGroundSector; forecast: ScoutGroundSector }[] = []
   for (const [cell, counts] of all.values) {
-    const bounds = cellBounds(cell, map, 2)
-    if (!bounds) continue
+    const point = scoutGroundPoint(grid, cell)
     const p1 = counts.one / all.count
     const p2 = counts.two / all.count
     const squad = squadron.values.get(cell)
@@ -645,14 +630,21 @@ function teamSectors(all: Occupancy, squadron: Occupancy, map: ScoutPositionMap,
     const baseTwo = useSquadron ? (priorWeight * p2 + (squad?.two ?? 0)) / (priorWeight + squadron.count) : p2
     const atLeastOne = boundedChance(baseOne + correction * (counts.groundWithOne / all.count - mean * p1))
     const atLeastTwo = Math.min(atLeastOne, boundedChance(baseTwo + correction * (counts.groundWithTwo / all.count - mean * p2)))
-    candidates.push({ baseline: { bounds, atLeastOne: baseOne, atLeastTwo: baseTwo }, forecast: { bounds, atLeastOne, atLeastTwo } })
+    candidates.push({ baseline: { point, atLeastOne: baseOne, atLeastTwo: baseTwo }, forecast: { point, atLeastOne, atLeastTwo } })
   }
-  return candidates.sort((a, b) => bySectorChance(a.baseline, b.baseline)).slice(0, MAX_TEAM_SECTORS).map(candidate => candidate.forecast).sort(bySectorChance)
+  const sectors: ScoutGroundSector[] = []
+  for (const { forecast } of candidates.sort((a, b) => bySectorChance(a.baseline, b.baseline))) {
+    // Keep distinct circles when adjacent centres describe the same concentration.
+    if (sectors.some(sector => distance(sector.point, forecast.point) < 2 * SCOUT_GROUND_RADIUS_M)) continue
+    sectors.push(forecast)
+    if (sectors.length === MAX_TEAM_SECTORS) break
+  }
+  return sectors.sort(bySectorChance)
 }
 
 type HorizonHistory = ReturnType<typeof historyForHorizon>
 
-function likelyGroundCells(input: ScoutPositionForecastInput, history: HorizonHistory): ScoutGroundPlayerPosition[] {
+function likelyGroundPoints(input: ScoutPositionForecastInput, history: HorizonHistory, grid: ScoutGroundGrid): ScoutGroundPlayerPosition[] {
   if (history.ground.count < MIN_GROUND_TRACKS) return []
   const baseline = shrink(distribution(history.ground), history.capGround, 120)
   const classes = new Map<GroundClass, Distribution<Cell>>()
@@ -665,6 +657,7 @@ function likelyGroundCells(input: ScoutPositionForecastInput, history: HorizonHi
   }
   const players: ScoutGroundPlayerPosition[] = []
   const vehicleDistributions = new Map<string, Distribution<Cell>>()
+  const estimate = scoutGroundPointEstimator(grid)
   for (const player of input.players.slice(0, TEAM_SIZE)) {
     const classesOf = GROUND_CLASSES.map(cls => ({ cls, chance: boundedChance(player.classChances[cls]) }))
     const groundChance = classesOf.reduce((total, row) => total + row.chance, 0)
@@ -675,11 +668,14 @@ function likelyGroundCells(input: ScoutPositionForecastInput, history: HorizonHi
       for (const [cell, chance] of distribution) cells.set(cell, (cells.get(cell) ?? 0) + chance * weight / groundChance)
     }
     const explicit = vehicleWeights(player)
+    const personalVehicles = new Map<string, Distribution<Cell>>()
+    const personalClasses = new Map<GroundClass, Distribution<Cell>>()
     for (const { cls, chance } of classesOf) {
       if (chance <= 0) continue
       const parent = classes.get(cls)!
       const personal = history.playerClasses.get(classKey(player.userId, cls))
       const residual = shrink(parent, personal, 10)
+      personalClasses.set(cls, residual)
       const directions = mixVehiclePositions(chance, residual, explicit, vehicleId => {
         if (input.classOf(vehicleId) !== cls || !history.vehicles.has(vehicleId)) return null
         let vehicle = vehicleDistributions.get(vehicleId)
@@ -688,20 +684,32 @@ function likelyGroundCells(input: ScoutPositionForecastInput, history: HorizonHi
           vehicleDistributions.set(vehicleId, vehicle)
         }
         const individual = history.playerVehicles.get(vehicleKey(player.userId, vehicleId)) ?? personal
-        return shrink(vehicle, individual, 10)
+        const result = shrink(vehicle, individual, 10)
+        personalVehicles.set(vehicleId, result)
+        return result
       })
       include(directions, chance)
     }
-    const ranked = [...cells].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).flatMap(([cell, chance]) => {
-      const bounds = cellBounds(cell, input.groundMap, 1)
-      return bounds ? [{ bounds, chance }] : []
-    }).slice(0, MAX_PLAYER_CELLS)
-    if (ranked.length) players.push({
+    const points: ScoutGroundVehiclePosition[] = []
+    for (const [vehicleId, chance] of [...explicit].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))) {
+      if (chance < MIN_GROUND_VEHICLE_CHANCE) break
+      const cls = input.classOf(vehicleId)
+      if (!isGround(cls)) continue
+      const locations = personalVehicles.get(vehicleId) ?? personalClasses.get(cls)
+      const point = locations && estimate(locations)
+      if (point) points.push({ vehicleId, ...point })
+      if (points.length === MAX_GROUND_VEHICLE_POINTS) break
+    }
+    if (points.length === 0) {
+      const point = estimate([...cells])
+      if (point) points.push({ vehicleId: null, ...point })
+    }
+    if (points.length) players.push({
       nick: player.nick,
       groundChance: Math.min(1, groundChance),
       referenceTracks: history.ground.count,
       referencePlayerTracks: history.playerTracks.get(player.userId) ?? 0,
-      cells: ranked,
+      points,
     })
   }
   return players
@@ -748,22 +756,22 @@ function likelyAircraft(input: ScoutPositionForecastInput, history: HorizonHisto
 export function predictScoutPositions(input: ScoutPositionForecastInput): ScoutPositionForecast {
   const sides: readonly Team[] = input.enemySide ? [input.enemySide] : ['A', 'B']
   const tags = new Set((input.squadronTags ?? []).map(tagKey).filter(Boolean))
-  const validMap = Number.isFinite(input.groundMap.grid.step) && input.groundMap.grid.step > 0
+  const grid = scoutGroundGrid(input.groundMap)
   const expectedGround = expectedGroundCount(input.expectedClasses)
   return {
     enemySide: input.enemySide,
     alternatives: sides.map(side => ({
       side,
       horizons: SCOUT_POSITION_HORIZONS.map((seconds, index): ScoutPositionHorizonForecast => {
-        const history = historyForHorizon(input, side, tags, index)
+          const history = historyForHorizon(input, side, tags, index, grid)
         const referenceTeams = history.team.count
         return {
           seconds,
           referenceTeams,
           referenceSquadronTeams: history.squadron.count,
           confidence: referenceTeams >= 120 ? 'high' : referenceTeams >= 50 ? 'medium' : 'low',
-          sectors: validMap ? teamSectors(history.team, history.squadron, input.groundMap, expectedGround) : [],
-          players: validMap ? likelyGroundCells(input, history) : [],
+            sectors: grid ? teamSectors(history.team, history.squadron, grid, expectedGround) : [],
+            players: grid ? likelyGroundPoints(input, history, grid) : [],
           ...likelyAircraft(input, history),
         }
       }),

@@ -142,6 +142,7 @@ export function modeLabel(mode: string | null | undefined): string {
 
 export function sourceLabel(source: string): string {
   switch (source) {
+    case 'char-userstat': return t('source.char-userstat')
     case 'statshark': return t('source.statshark')
     case 'official-profile': return t('source.official-profile')
     case 'companion-profile': return t('source.companion-profile')

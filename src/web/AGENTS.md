@@ -34,8 +34,16 @@ Detailed subsystem specs: [docs/bot-and-site.md](../../docs/bot-and-site.md),
 - **External player stats & ID lookup (`src/player-stats/`)**:
   - `POST /api/player-stats`: known nick/id only, 24 h TTL, stale fallback,
     5 min → 6 h backoff on errors/429. Never sum replay and account coverage.
-  - **Source precedence**: **Gaijin companion API → warthunder.com profile →
-    StatShark** (fresh `ok` within TTL first, else first snapshot).
+  - **Source precedence**: **CHAR `ano_get_public_userstat` → Gaijin companion
+    API → warthunder.com profile → StatShark** (fresh `ok` within TTL first,
+    else first snapshot).
+  - Public read routes added in `site.ts` / `player-stats.ts`:
+    `GET /api/players/autocomplete` (local DB + cached anonymous Assistant
+    prefix search), `GET /api/tournaments`, `GET /api/tournaments/:id`, and
+    `GET /api/game-status` (version, Steam online, World War, store discounts).
+  - Private telemetry bridge on `squadron-setup.ts` (requires `WEB_TOKEN`
+    outside loopback): `POST/GET /api/squadron-setup/telemetry` for optional
+    captain-side `127.0.0.1:8111` match context (`wt:companion`).
   - `POST /api/player-id` (known nicks) and `/api/player-id/external`
     (`WEB_TOKEN`, rulebot) use `WtUserIdResolver` (1 at a time, ≤ 32 queued,
     stores identity only on exact unique case-folded match).

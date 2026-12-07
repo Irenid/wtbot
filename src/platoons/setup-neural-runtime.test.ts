@@ -98,3 +98,19 @@ test('a newer packaged fit supersedes older saved weights only within its valida
     rmSync(directory, { recursive: true, force: true })
   }
 })
+
+test('a saved cross-BR nightly hybrid cannot override the validated shared model', () => {
+  const directory = mkdtempSync(path.join(tmpdir(), 'wtbot-setup-hybrid-cap-'))
+  const validatedThrough = sharedSeed.validatedThrough + 86_400
+  const saved = { ...sharedSeed, validatedThrough }
+  try {
+    initDb(path.join(directory, 'saved.db'), { allowCreate: true })
+    setBotState('platoon-neural:fixture', JSON.stringify({ checkedAt: validatedThrough, model: saved }))
+    for (const cap of [7.3, 8.7, 9.7]) {
+      assert.deepEqual(activeSetupNeuralModel('fixture', validatedThrough, cap), sharedSeed)
+    }
+  } finally {
+    closeDb()
+    rmSync(directory, { recursive: true, force: true })
+  }
+})

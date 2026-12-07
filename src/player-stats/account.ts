@@ -229,12 +229,16 @@ function rankEntry(value: unknown, valueKey: string): { value: number; place: nu
   return metricValue === null || idx === null ? null : { value: metricValue, place: idx + 1 }
 }
 
-function statSharkRanks(leaderboard: unknown): PlayerAccountRank[] {
+/**
+ * Extracts exact 1-based WT leaderboard ranks from the standard CHAR/StatShark
+ * `{ [mode]: { value_total: { [metric]: { value_total, idx } } } }` structure.
+ */
+export function extractLeaderboardRanks(leaderboard: unknown): PlayerAccountRank[] {
   const modes = asRecord(leaderboard)
   if (modes === null) return []
   const ranks: PlayerAccountRank[] = []
   for (const mode of PLAYER_RANK_MODES) {
-    // В старых снимках режим бывает просто `true` — такой пропускаем.
+    // Legacy snapshots may store a boolean `true` placeholder; skip non-objects.
     const metrics = asRecord(asRecord(modes[mode])?.['value_total'])
     if (metrics === null) continue
     const seen = new Set<PlayerRankMetric>()
@@ -247,6 +251,10 @@ function statSharkRanks(leaderboard: unknown): PlayerAccountRank[] {
     }
   }
   return ranks
+}
+
+function statSharkRanks(leaderboard: unknown): PlayerAccountRank[] {
+  return extractLeaderboardRanks(leaderboard)
 }
 
 function statSharkRankHistory(value: unknown): PlayerAccountRankPoint[] {

@@ -14,13 +14,14 @@ import { vehicleIdOfModel } from '../wrpl/player-events.js'
 import { loadCachedVehicleDict, type VehicleDict } from '../wrpl/vehicles.js'
 import { vehicleCatalogAt } from '../wrpl/vehicle-ratings.js'
 import { HISTORY_SEC, parseLineup } from './rate.js'
-import { setupContextRoleMix, type SetupMatchContextModel, type SetupMatchObservation } from './setup-match-context.js'
+import { setupContextRoleMix, setupCounterScenarios, type SetupMatchContextModel, type SetupMatchObservation } from './setup-match-context.js'
 import { setupEquipmentProvider } from './setup-equipment-runtime.js'
 import { SETUP_NEURAL_TEAM_ROWS } from './setup-neural-features.js'
 import { supportsSetupNeuralCap, usesSetupNeuralBrHistory, usesSetupOpening, type SetupNeuralModel } from './setup-neural-model.js'
 import { activeSetupNeuralModel, transferSetupNeuralModel } from './setup-neural-runtime.js'
 import { decodeSetupOpening, encodeSetupOpening, type SetupOpeningPlayer } from './setup-opening.js'
-import { SETUP_OPPONENT_REFRESH_SEC, SETUP_PRIOR_REFRESH_SEC, setupPreviousOpponent, setupPriorSampleAt, type SetupOpponentHistory } from './setup-meta.js'
+import { SETUP_OPPONENT_REFRESH_SEC, SETUP_PRIOR_REFRESH_SEC, setupOpponentSampleAt, setupPreviousOpponent, setupPriorSampleAt,
+  type SetupOpponentHistory } from './setup-meta.js'
 import { prepareSquadronSetups, recommendSquadronSetups, setupLoadoutGap, SETUP_NEAR_TIE_SCORE_GAP,
   type SetupContext, type SetupReplay, type SetupRequest, type SetupResponse, type VehicleCombat } from './setup.js'
 import { buildVoiceSetupPlan, type VoiceSetupPlan, type VoiceSetupRequest } from './setup-voice.js'
@@ -41,7 +42,7 @@ interface SetupPeerBattle {
 let openingCachePath: string | undefined
 const openingCache = new Map<string, { revision: string; results: Map<string, number> }>()
 
-function addSetupOpeningHistory(battles: ReadonlyMap<string, SetupPeerBattle>, vehicles: VehicleDict, deadline: number,
+function addSetupOpeningHistory(battles: ReadonlyMap<string, SetupPeerBattle>, vehicles: VehicleDict, now: number, deadline: number,
   database?: DatabaseSync, dbPath?: string): boolean {
   if (battles.size === 0) return true
   if (battles.size > OPENING_CACHE_REPLAYS) return false
@@ -53,6 +54,7 @@ function addSetupOpeningHistory(battles: ReadonlyMap<string, SetupPeerBattle>, v
   let reads = 0
   let bytes = 0
   for (const [sessionId, { ingestedAt, revision, peers }] of battles) {
+    if (ingestedAt >= now) continue
     const cached = openingCache.get(sessionId)
     let results = cached && cached.revision === revision ? cached.results : undefined
     if (!results) {
@@ -148,7 +150,8 @@ function readSetupContext(
     const history = rowsByAccount.get(row.userId) ?? []
     const played = parseLineup(row.playedVehicles)
     let combat: Map<string, VehicleCombat> | undefined
-    if (history.length < COMBAT_REPLAYS_PER_PLAYER && row.killCount > 0 && played.length > 0) {
+    const eventsAt = row.eventsUpdatedAt ?? row.ingestedAt
+    if (history.length < COMBAT_REPLAYS_PER_PLAYER && eventsAt < now && row.killCount > 0 && played.length > 0) {
       combat = new Map(played.map(id => [id, { kills: 0, airKills: 0, deaths: 0 }]))
       const battle = combatByBattle.get(row.sessionId) ?? new Map()
       battle.set(row.userId, combat)
@@ -174,7 +177,7 @@ function readSetupContext(
       const count = decidedByAccount.get(row.userId) ?? 0
       if (count < SETUP_NEURAL_TEAM_ROWS) {
         decidedByAccount.set(row.userId, count + 1)
-        const battle = peersByBattle.get(row.sessionId) ?? { ingestedAt: row.ingestedAt, revision: row.sceneRevision, peers: [] }
+        const battle = peersByBattle.get(row.sessionId) ?? { ingestedAt: eventsAt, revision: row.sceneRevision, peers: [] }
         battle.peers.push({ userId: row.userId, team: row.team, replay })
         peersByBattle.set(row.sessionId, battle)
       }
@@ -187,7 +190,7 @@ function readSetupContext(
   }
   // When the cold read reaches its budget, rank every candidate using the established scorer.
   const openingReady = !readPeers || !usesSetupOpening(neuralModel)
-    || addSetupOpeningHistory(peersByBattle, vehicles, openingDeadline, database, dbPath)
+    || addSetupOpeningHistory(peersByBattle, vehicles, now, openingDeadline, database, dbPath)
   for (const { sessionId, kill, enemyKill } of getPlatoonSetupCombat(combatByBattle.keys(), database)) {
     const battle = combatByBattle.get(sessionId)!
     const victimId = vehicleIdOfModel(kill.victim_model)
@@ -211,8 +214,11 @@ function readSetupContext(
     ? getPlatoonRatings(ratingNicks.flatMap(nick => nick === null ? [] : [nick]), season.startsAt, database, now, clan) : []
   const ratings = new Map(recent.map(({ nick, rating }) => [nick, rating]))
   const selectionCatalog = at < now ? vehicleCatalogAt(vehicles, at) : vehicles
-  const contextRoleMix = scoring?.model?.cap === cap && scoring.model.sampledAt <= now
-    ? setupContextRoleMix(scoring.model, selectionCatalog, scoring.observation) : undefined
+  const matchModel = scoring?.model?.cap === cap && scoring.model.sampledAt <= now ? scoring.model : undefined
+  const contextRoleMix = setupContextRoleMix(matchModel, selectionCatalog, scoring?.observation)
+  const neuralRoleMix = openingReady ? neuralModel?.roleMix : undefined
+  const counterScenarios = scoring?.observedAt === undefined
+    ? setupCounterScenarios(matchModel, neuralRoleMix, scoring?.observation) : undefined
   const equipmentFor = setupEquipmentProvider(cap, now, stages, rows, vehicles, database, opponents)
   const context: SetupContext = {
     now, cap, stages, vehicles,
@@ -242,6 +248,7 @@ function readSetupContext(
     ...(opponents?.crossVehicleMeta ? { crossVehicleMeta: opponents.crossVehicleMeta } : {}),
     ...(neuralModel === undefined || !openingReady ? {} : { neuralModel }),
     ...(contextRoleMix ? { contextRoleMix } : {}),
+    ...(counterScenarios ? { counterScenarios } : {}),
     ...(equipmentFor ? { equipmentFor } : {}),
   }
   // Refresh the accounts with least replay evidence first. A later request can use the new snapshot.
@@ -313,12 +320,13 @@ function currentOpponentHistory(dbPath: string, now: number): SetupOpponentHisto
   if (now < cache.sampledAt) return undefined
   if (!cache.pending && now >= cache.refreshAt) {
     const entry = cache
+    const sampleAt = setupOpponentSampleAt(now)
     entry.pending = true
-    void runWorkerTask({ kind: 'read-setup-opponent-history', input: { dbPath, now: now - 1 } }, { priority: 'background', timeoutMs: 30_000 })
+    void runWorkerTask({ kind: 'read-setup-opponent-history', input: { dbPath, now: sampleAt - 1 } }, { priority: 'background', timeoutMs: 30_000 })
       .then(values => {
         entry.values = values
-        entry.sampledAt = now
-        entry.refreshAt = now + SETUP_OPPONENT_REFRESH_SEC
+        entry.sampledAt = sampleAt
+        entry.refreshAt = sampleAt + SETUP_OPPONENT_REFRESH_SEC
       }).catch((error: unknown) => {
         entry.refreshAt = now + 60
         if (!isWorkerPoolSchedulingError(error)) console.warn('[platoons] opponent strength unavailable:', error)

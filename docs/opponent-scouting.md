@@ -40,6 +40,14 @@ spawn preserves its client version's rating. Starts under a different vehicle
 BR contribute less to the decayed vehicle frequency. The same rules apply to
 the scouting backtests.
 
+History counts human squadron slots and uses observed opening vehicles. A
+saved lineup can provide candidate vehicles when the opening is unknown.
+Spawns from a previous BR stage are eligible when that stage contains the
+battle start and the replay became available by the prediction cutoff. In the
+December 7 database, the November BR 10.7 and 9.7 stages provided 224,591 and
+200,352 eligible starts respectively after delayed reparses. Using either
+stage's end as its ingest cutoff would discard every one of those starts.
+
 - **Squadrons requeue at once.** Gap between a squadron's battles
   p10/p50/p90 0/1/10 min; 93.4% within 30 min (one session). The previous
   battle is parsed by the next one's start + 30 s in 92.5%. The enemy's latest
@@ -474,16 +482,32 @@ available. Positions at 60, 90 and 120 seconds are measured from the first
 human deployment. Destroyed and late-spawning units are distinct from missing
 coordinates.
 
-The chart colours six sectors with the greatest historical chance of seeing
-at least one ground vehicle. It also gives the chance of two or more when
-that chance is large enough to display. Joint occupancy comes from complete
-historical teams, with adjustments for supported squadron history and the
-predicted number of ground vehicles. Player cells combine class and likely
-vehicle histories with that player's earlier tracks when available. Air
-estimates are broad directions relative to the departure side and the
-objectives. Named cells and directions are conditional on the type of first
-vehicle shown in that field. A missing mission or a thin replay sample can
-leave the vehicle forecast as the only result.
+The ground estimator subdivides the in-game grid into cells of up to 25 m on
+typical maps. It evaluates a 100 m circle around each candidate centre. The
+chart marks up to six distinct circles for the chance of at least one ground
+vehicle, and shows the chance of two or more when there is enough probability
+to display it. Counts come from complete historical teams so two or more is a
+joint observation. The estimates adjust for supported squadron history and
+the predicted number of ground vehicles.
+
+For each likely first ground vehicle, the player forecast combines the class,
+vehicle and player's own tracks on this spawn side. It picks the centre with
+the most probability mass within 100 m. Off-map observations contribute to
+the denominator. At 90 s, the reply gives the in-game cell, world X/Z in metres
+and the chance for the named model. A number on the map marks the point for
+the first listed model. When the forecast has no likely ground model to name,
+the point combines first ground vehicles. Air estimates are broad
+directions relative to departure and the objectives. A missing mission or a
+thin replay sample can leave the vehicle forecast as the only result.
+
+On 28 mission variants, the December 2–6, 2026 holdout contained 1,355 battles.
+At 90 s, the top point was within 100 m of at least one ground vehicle for
+43.34% of 2,644 complete teams, versus 18.49% for the centre of the best old
+2×2 sector and 34.19% for the best in-game cell. Given the actual first
+vehicle model and a tracked on-map position, the individual forecast hit
+within 100 m on 18.21% of 12,891 starts, versus 13.16% for the in-game cell
+and 15.05% for half-size cells. Each comparison used the same physical radius
+and history available before the holdout began.
 
 For the local map on the PC running the game, use the collector while the map
 is loaded. Save the full Tab as PNG or JPEG, then run this within 30 seconds.
@@ -1144,6 +1168,45 @@ Key diagnostic slices on the strict Nov 9–29 OOS holdout:
 - **Calibration & latency**: `full, no flags` setup said `47.1%` / happened `47.1%`;
   `/scout squadron` any-air calibration flattened from `21.3% → 10.4%` (`0.10–0.30`
   band) to `17.8% → 18.1%`; live `predictKnownTeam` latency stays ~10–15 ms p50.
+
+### Screenshot accuracy check, 2026-12-07
+
+The known-team replay check uses recorded ingest times and historical
+leaderboard crawls. Prior stages contribute only starts known at the
+forecast time, and StatShark snapshots fetched later are excluded. Fitting
+labels must be settled before the split. `--until` sets the exclusive end
+of the data available to the run. The first-vehicle refit samples unfamiliar
+starts across the whole training period to stay within its memory budget.
+
+The report keeps the screenshot-time BR catalog when a late prior replay
+arrives. Each history row uses its own replay's ratings. An occupied row
+with independent visual evidence can contribute an unknown player to the
+team forecast even when OCR misses the nickname. For players with current-BR
+history, the display groups them by summed class probability while preserving
+the individual vehicle ordering. On 52,386 such held-out seats the grouping
+gave 45,764 correct classes, up from 45,742 without flags. With flags it gave
+47,001, up from 46,985.
+
+The archived screenshot check matches reports only to unambiguous active
+battles, deduplicates repeated uploads, and scores verified first spawns.
+Initial replies and refinements have separate metrics. The historical
+pre-spawn sample with no flags had 398 reports. First vehicle accuracy was
+77.72% among shown predictions and 74.50% across the verified starters.
+This sample covers earlier forecast versions.
+
+A separate pre-spawn odds calibration lowered air log loss from 0.1469
+to 0.1442 on 6,862 held-out teams from December 4–6. On the earlier December
+2–4 window the same fitting procedure increased loss by 0.00450 on 3,550
+teams. That result supports retaining the bundled air calibration.
+
+On the December 4–6 holdout, the first-vehicle refit got 43,369 of 54,415
+starters right without flags, against 43,411 for the bundle. With all flags
+it got 45,596 against 45,692. These refitted vehicle heads were not adopted.
+The full refit used 51,998 earlier teams and got 43,307 no-flags starters
+right. Its air log loss was 0.1784 against 0.1469 for the bundle. Replacing
+only the team factor graph and its calibration also increased no-flags
+air and first-vehicle loss on matching rows. The deployed-weight candidate
+therefore remains the repository's v7 bundle.
 
 ## Guessing the enemy from server data
 

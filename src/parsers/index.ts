@@ -7,7 +7,7 @@ import {
 } from '../db/index.js'
 import { emitBattleLifecycle } from '../battle-lifecycle.js'
 import { runWorkerTask } from '../workers/pool.js'
-import { sources } from './sources/index.js'
+import { configuredSources } from './sources/index.js'
 import { commitReplayRecovery } from './sources/wt-replays.js'
 import type { ParserSource } from './types.js'
 
@@ -177,7 +177,7 @@ export async function runParserNow(name: string): Promise<boolean> {
   return ok
 }
 
-export function startParsers(sourceList: readonly ParserSource[] = sources): void {
+export function startParsers(sourceList: readonly ParserSource[] = configuredSources()): void {
   const names = new Set<string>()
   for (const source of sourceList) {
     if (names.has(source.name)) throw new Error(`Повторяющееся имя parser source: ${source.name}`)

@@ -3,11 +3,13 @@ import { Link, useNavigate } from 'react-router-dom'
 import {
   fetchBattles,
   fetchClans,
+  fetchGameStatus,
   fetchSiteStats,
   searchPlayers,
   SiteApiError,
   type BattleListEntry,
   type ClanListEntry,
+  type GameStatusSnapshot,
   type PlayerSearchEntry,
   type SiteStats,
 } from '../api'
@@ -141,6 +143,7 @@ export function HomePage() {
   const [recentError, setRecentError] = useState<unknown>(null)
   const [stats, setStats] = useState<SiteStats | null>(null)
   const [statsError, setStatsError] = useState<unknown>(null)
+  const [gameStatus, setGameStatus] = useState<GameStatusSnapshot | null>(null)
   // Suggestion request generation: stale answers are dropped.
   const suggestSeq = useRef(0)
 
@@ -157,6 +160,9 @@ export function HomePage() {
     fetchSiteStats()
       .then((body) => { if (!cancelled) setStats(body) })
       .catch((err) => { if (!cancelled) setStatsError(err) })
+    fetchGameStatus()
+      .then((body) => { if (!cancelled) setGameStatus(body) })
+      .catch(() => { /* Optional telemetry badge: ignore if unavailable. */ })
     return () => { cancelled = true }
   }, [])
 
@@ -207,12 +213,28 @@ export function HomePage() {
   return (
     <>
       <section className="hero">
-        {stats?.lastBattleAt != null && (
-          <div className="live-badge">
-            <span className="dot" />
-            {t('home.lastBattle', { when: fmtDateTime(stats.lastBattleAt) })}
-          </div>
-        )}
+        {(() => {
+          const statusParts: string[] = []
+          if (gameStatus?.versions.production?.version) {
+            statusParts.push(t('home.status.version', { version: gameStatus.versions.production.version }))
+          }
+          if (gameStatus?.online.steam != null) {
+            statusParts.push(t('home.status.online', { count: fmtInt(gameStatus.online.steam) }))
+          }
+          if (gameStatus?.worldWar?.active) {
+            statusParts.push(t('home.status.worldwar'))
+          }
+          if (stats?.lastBattleAt == null && statusParts.length === 0) return null
+          return (
+            <div className="live-badge">
+              <span className="dot" />
+              {[
+                ...(stats?.lastBattleAt != null ? [t('home.lastBattle', { when: fmtDateTime(stats.lastBattleAt) })] : []),
+                ...statusParts,
+              ].join(' · ')}
+            </div>
+          )
+        })()}
         <h1>{t('home.title.before')} <span className="gold">War Thunder</span><br />{t('home.title.after')}</h1>
         <p>{t('home.subtitle')}</p>
         <div className="hero-search">
